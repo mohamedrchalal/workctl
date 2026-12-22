@@ -411,6 +411,16 @@ fn a_repository_without_rust_goes_from_claim_to_publication() -> Result<()> {
 
     // Verify: nothing runs until the operator has approved the commands.
     shop.review_claim("CART-1")?;
+    let review_expires = || -> Result<i64> {
+        Ok(shop.db()?.query_row(
+            "SELECT expires_at FROM integration_leases WHERE task_id = 'CART-1'",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    ensure!(review_expires()? == T0 + 45 * 60);
+    shop.at(T0 + 60).review("heartbeat", "CART-1", "1")?;
+    ensure!(review_expires()? == T0 + 60 + 45 * 60);
     let reviewer = shop.at(T0).dir(&tree);
     reviewer.refused(&review("verify", "CART-1", "1"), &["workctl trust"])?;
     ensure!(
@@ -976,6 +986,53 @@ fn programs_come_from_path_or_an_explicit_place_in_the_checkout() -> Result<()> 
     Ok(())
 }
 
+// @spec WCTL-CHECK-001, WCTL-BUILD-002, WCTL-TRUST-001
+#[test]
+fn a_rust_repository_keeps_cargo_isolation_for_its_own_checks() -> Result<()> {
+    let shop = Shop::new()?;
+    shop.land(&format!(
+        "schema_version = 1\nprofile = \"rust\"\n{}",
+        shop.checks(&["unit"])
+    ))?;
+    shop.at(T0).ok(&["init", "--target", "develop"])?;
+    shop.add("CART-1", "src/**", false)?;
+    let tree = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    shop.review_claim("CART-1")?;
+    let reviewer = shop.at(T0).dir(&tree);
+    // The profile does not make a repository's commands trusted.
+    reviewer.refused(&review("verify", "CART-1", "1"), &["workctl trust"])?;
+    ensure!(shop.logged().is_empty());
+    shop.trust()?;
+    reviewer.review("verify", "CART-1", "1")?;
+    let log = shop.logged().replace('\\', "/");
+    ensure!(log.contains("wt-cart-1/target]"), "{log}");
+    Ok(())
+}
+
+// @spec WCTL-CHECK-001, WCTL-INT-002
+#[test]
+fn a_check_that_changes_the_candidate_proves_nothing() -> Result<()> {
+    let shop = Shop::new()?;
+    shop.land(&format!(
+        "{GENERIC}checks = [[\"git\", \"mv\", \"src/a.js\", \"src/b.js\"], [\"git\", \"config\", \"ran.after\", \"yes\"]]\n"
+    ))?;
+    shop.at(T0).ok(&["init", "--target", "develop"])?;
+    shop.trust()?;
+    shop.add("CART-1", "src/**", false)?;
+    let tree = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    shop.review_claim("CART-1")?;
+    shop.at(T0)
+        .dir(&tree)
+        .refused(&review("verify", "CART-1", "1"), &["clean"])?;
+    ensure!(
+        tree.join("src/b.js").exists(),
+        "the first check did not run"
+    );
+    ensure!(git(&shop.repo, &["config", "--get", "ran.after"]).is_err());
+    ensure!(shop.phase("CART-1")?.0 == "claimed");
+    Ok(())
+}
+
 // @spec WCTL-CHECK-001, WCTL-CFG-009, WCTL-CFG-010, WCTL-SPEC-001
 #[test]
 fn a_generic_repository_has_no_rust_steps_and_no_silent_ones() -> Result<()> {
@@ -1138,6 +1195,14 @@ fn claims_and_reviews_from_an_older_ledger_keep_the_built_in_rules() -> Result<(
     write(&tree.join("Cargo.toml"), "\n")?;
     git(&tree, &["add", "."])?;
     holder.refused(&["verify-write"], &["hotspot file `Cargo.toml`"])?;
+    // An old binary that claims a task again leaves the rules of the earlier claim behind.
+    shop.db()?.execute(
+        "UPDATE tasks SET claim_rules = ?1 WHERE id = 'OLD-2'",
+        [r#"{"fence":0,"lease_secs":60,"protected_files":[]}"#],
+    )?;
+    let renewed = holder.ok(&["heartbeat", "OLD-2", "--agent", "ada"])?;
+    ensure!(renewed.contains(&expected.to_string()), "{renewed}");
+    holder.refused(&["verify-write"], &["hotspot file `Cargo.toml`"])?;
     shop.at(T0 + 60).review("heartbeat", "OLD-1", "1")?;
     let expires: i64 = shop.db()?.query_row(
         "SELECT expires_at FROM integration_leases WHERE task_id = 'OLD-1'",
@@ -1157,6 +1222,8 @@ fn the_target_branch_is_chosen_explicitly_and_never_guessed() -> Result<()> {
     git(&shop.repo, &["branch", "-f", "main", "develop"])?;
     shop.at(T0).ok(&["init"])?;
     shop.add("CART-1", "src/**", false)?;
+    // A task branch that exists is still not a target.
+    git(&shop.repo, &["branch", "task/x", "develop"])?;
     let hint = "workctl init --target develop";
     shop.at(T0).refused(&["config"], &[hint])?;
     shop.at(T0)
@@ -1165,7 +1232,7 @@ fn the_target_branch_is_chosen_explicitly_and_never_guessed() -> Result<()> {
     for (branch, part) in [
         ("nope", "does not exist"),
         ("main", "develop"),
-        ("task/x", "task"),
+        ("task/x", "is a task branch"),
         ("-x", ""),
         ("a..b", ""),
         ("", ""),
@@ -1198,7 +1265,8 @@ fn the_target_branch_is_chosen_explicitly_and_never_guessed() -> Result<()> {
         &["mark-done", "CART-1"],
         &["gc-worktrees"],
     ] {
-        shop.at(T0).refused(args, &["develop"])?;
+        shop.at(T0)
+            .refused(args, &["`develop` does not exist", "init --target"])?;
     }
     Ok(())
 }
@@ -1270,9 +1338,33 @@ fn checkouts_inside_the_repository_must_be_ignored_by_git() -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-CFG-004, WCTL-INT-004
+#[test]
+fn a_review_for_one_target_is_never_credited_to_another() -> Result<()> {
+    let shop = Shop::new()?;
+    shop.land(&format!("{GENERIC}{}", shop.checks(&["unit"])))?;
+    git(&shop.repo, &["branch", "-f", "main", "develop"])?;
+    shop.at(T0).ok(&["init"])?;
+    shop.trust()?;
+    shop.add("CART-1", "src/**", false)?;
+    let tree = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    shop.review_claim("CART-1")?;
+    shop.at(T0).dir(&tree).review("verify", "CART-1", "1")?;
+
+    // The review for main expires, the operator moves on, and the work lands on develop by hand.
+    let later = shop.at(T0 + HOUR);
+    later.ok(&["init", "--target", "develop"])?;
+    git(&shop.repo, &["merge", "-q", "--ff-only", "task/cart-1"])?;
+    later.ok(&["mark-done", "CART-1"])?;
+    ensure!(later.json(&["doctor", "--json"])?["error_count"] == 0);
+    // Closed as a manual completion, not as `published`.
+    ensure!(shop.phase("CART-1")? == ("released".to_owned(), 1));
+    Ok(())
+}
+
 // @spec WCTL-CFG-004, WCTL-GC-003
 #[test]
-fn collection_follows_the_target_even_when_it_is_not_checked_out() -> Result<()> {
+fn collection_and_new_work_follow_a_target_that_is_not_checked_out() -> Result<()> {
     let shop = Shop::with(GENERIC)?;
     shop.add("CART-1", "src/**", false)?;
     let tree = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
@@ -1280,6 +1372,15 @@ fn collection_follows_the_target_even_when_it_is_not_checked_out() -> Result<()>
     shop.at(T0).ok(&["mark-done", "CART-1"])?;
     // Only main is checked out, and main does not contain the work.
     git(&shop.repo, &["switch", "-q", "main"])?;
+    // While someone uses the finished checkout for the target itself, nobody suggests removing it.
+    for (branch, collectable) in [("develop", 0), ("task/cart-1", 1)] {
+        git(&tree, &["switch", "-q", branch])?;
+        let doctor = shop.at(T0).json(&["doctor", "--json"])?;
+        let listed = doctor["worktrees"]["prunable_done_worktrees"].as_array();
+        ensure!(listed.map(Vec::len) == Some(collectable), "{doctor:#}");
+        let preview = shop.at(T0).ok(&["gc-worktrees"])?;
+        ensure!(preview.contains("protected branch (develop)") == (collectable == 0));
+    }
     let report = shop.at(T0).ok(&["gc-worktrees", "--apply"])?;
     ensure!(report.contains("REMOVED") && !tree.exists(), "{report}");
     ensure!(git(&shop.repo, &["branch", "--list", "task/*"])?.is_empty());
@@ -1289,6 +1390,12 @@ fn collection_follows_the_target_even_when_it_is_not_checked_out() -> Result<()>
         |row| row.get(0),
     )?;
     ensure!(recorded == 1);
+
+    // New work starts from the target as well, not from what is checked out here.
+    shop.add("CART-2", "src/**", false)?;
+    let (_, tree, _) = shop.claim("CART-2", T0)?;
+    ensure!(git(&tree, &["rev-parse", "HEAD"])? == shop.tip("develop")?);
+    ensure!(shop.tip("develop")? != shop.tip("main")?);
     Ok(())
 }
 
