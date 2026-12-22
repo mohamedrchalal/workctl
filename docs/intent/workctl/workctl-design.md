@@ -74,10 +74,10 @@ Commands are lists of arguments. workctl starts the program directly and adds no
 
 - **A claim keeps the rules it started with.** Lease length and protected files are stored with the claim. Renewal and write checks use them, so neither a stricter list nor a broken file on the target can stop an agent from finishing. The price is that a newly protected file is enforced from the next claim on.
 - **A checkout stays where it is.** The path recorded for a task wins over `worktree_path`. The new location applies to tasks that have no checkout yet.
-- **An interrupted first claim is still found.** Before creating a worktree, `claim` writes the chosen path to `<git-common-dir>/workctl-provision/<id>`. If the process dies before the ledger records the path and the setting then changes, the next claim finds the note and continues there. The note only says where to look. The directory must still pass every identity check.
+- **An interrupted first claim is still found.** Before creating a worktree, `claim` writes the chosen path to `<git-common-dir>/workctl-provision/wt-<id>`. If the process dies before the ledger records the path and the setting then changes, the next claim finds the note and continues there. The note only says where to look. The directory must still pass every identity check.
 - **A review keeps its lease length and target.** The target branch is stored with the review.
 - **The target cannot move under a publication.** `init --target` is refused while a review lease is live or a publication has not finished updating its checkout.
-- **An invalid file blocks new ownership only.** `claim`, `recover --resume`, `integrate claim` and `integrate verify` need the rules and stop. Renewal, write checks, finishing, inspection, publication of an already verified candidate and every read-only view keep working. The operator repairs the file on the target branch.
+- **An invalid file blocks new ownership only.** `claim`, `recover --resume`, `integrate claim` and `integrate verify` need the rules and stop. So do `spec-check` and `exec-build`, whose behavior depends on the profile. Renewal, write checks, finishing, inspection, publication of an already verified candidate and every read-only view keep working. The operator repairs the file on the target branch.
 
 The shared evaluator reports an unusable configuration as a `config` blocker on every task that could otherwise be claimed, so the CLI and the dashboard give the same answer. `doctor` reports it as an error, and untrusted or missing checks as a warning.
 
