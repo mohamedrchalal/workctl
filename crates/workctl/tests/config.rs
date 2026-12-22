@@ -252,8 +252,14 @@ impl Shop {
         self.root.join("checks.log")
     }
 
+    /// What the project tool logged. `cmd.exe` writes the directory in the console's code page, so
+    /// the log need not be UTF-8. Only a missing log means that nothing ran.
     fn logged(&self) -> String {
-        fs::read_to_string(self.log()).unwrap_or_default()
+        match fs::read(self.log()) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => format!("unreadable log: {error}"),
+        }
     }
 
     /// A `checks` line that runs the project tool once per label.
