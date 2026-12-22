@@ -92,6 +92,7 @@ function recoveryText(block) {
 }
 function blockLabel(block) {
   if (block.kind === "recovery") return recoveryText(block);
+  if (block.kind === "config") return "Configuration needs repair";
   if (block.kind === "dependency") return "Waiting on " + block.task_id;
   if (block.kind === "scope") return "Scope held by " + block.task_id;
   if (block.kind === "hotspot") return "Hotspot held by " + block.task_id;
