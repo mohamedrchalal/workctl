@@ -3,6 +3,7 @@
 mod build_lock;
 mod build_target;
 mod checkout;
+mod checks;
 mod command;
 mod config;
 mod dashboard;
@@ -348,12 +349,14 @@ fn run_integration(action: IntegrationCommand) -> Result<()> {
             integration::release(&mut conn, &o.id, &o.agent, o.fence)?;
         }
         IntegrationCommand::Verify(o) => {
-            let target_dir = integration::verify(&mut conn, &o.id, &o.agent, o.fence)?;
-            println!(
-                "Verified candidate for {} (cargo_target_dir={})",
-                o.id,
-                target_dir.display()
-            );
+            match integration::verify(&mut conn, &o.id, &o.agent, o.fence)? {
+                Some(dir) => println!(
+                    "Verified candidate for {} (cargo_target_dir={})",
+                    o.id,
+                    dir.display()
+                ),
+                None => println!("Verified candidate for {}", o.id),
+            }
         }
         IntegrationCommand::Publish(o) => {
             integration::publish(&mut conn, &o.id, &o.agent, o.fence)?;

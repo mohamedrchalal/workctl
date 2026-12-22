@@ -6,12 +6,27 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::build_target::CARGO_TARGET_DIR_ENV;
+use crate::checks;
+use crate::config::{Checks, DEFAULT_TARGET};
 use crate::git::{
     checked_git_output, git_output, repo_root, run_git, run_git_input, spawn_inherited_with_env,
 };
 
-const MAIN: &str = "refs/heads/main";
-const PENDING: &str = "refs/workctl/pending-main/";
+/// Everything below this prefix marks a publication whose checkout may not be updated yet.
+const PENDING: &str = "refs/workctl/pending";
+
+fn full_ref(branch: &str) -> String {
+    format!("refs/heads/{branch}")
+}
+
+/// Keeps the marker that earlier versions used for `main`, so that they can finish each other's work.
+fn pending_prefix(branch: &str) -> String {
+    if branch == DEFAULT_TARGET {
+        format!("{PENDING}-{DEFAULT_TARGET}/")
+    } else {
+        format!("{PENDING}/{branch}/")
+    }
+}
 
 /// Returns `true` while any publication still has to update a checkout.
 // @spec WCTL-CFG-004
@@ -20,9 +35,7 @@ pub fn pending_publication(root: &Path) -> Result<bool> {
         Some(root),
         &["for-each-ref", "--format=%(refname)", "refs/workctl/"],
     )?;
-    Ok(refs
-        .lines()
-        .any(|name| name.starts_with("refs/workctl/pending")))
+    Ok(refs.lines().any(|name| name.starts_with(PENDING)))
 }
 
 /// Resolves a revision to its full commit object ID, including annotated tags.
@@ -94,87 +107,107 @@ fn ensure_candidate(root: &Path, candidate: &str) -> Result<()> {
     ensure_clean(root)
 }
 
-/// Runs both repository checks from the clean, pinned candidate worktree with an explicit
-/// checkout-isolated `CARGO_TARGET_DIR`.
-// @spec WCTL-INT-002, WCTL-BUILD-001, WCTL-BUILD-002
-pub fn check_candidate(root: &Path, oid: &str, target_dir: &Path) -> Result<()> {
+/// Runs the repository checks from the clean, pinned candidate worktree. In the `rust` profile they
+/// get an explicit checkout-isolated `CARGO_TARGET_DIR`.
+// @spec WCTL-INT-002, WCTL-BUILD-001, WCTL-BUILD-002, WCTL-CHECK-001
+pub fn check_candidate(
+    root: &Path,
+    oid: &str,
+    checks: &Checks,
+    target_dir: Option<&Path>,
+) -> Result<()> {
     ensure_candidate(root, oid)?;
-    let envs = [(CARGO_TARGET_DIR_ENV, target_dir.as_os_str())];
-    for recipe in ["check", "test"] {
-        let args = [
-            "--justfile".to_owned(),
-            "justfile".to_owned(),
-            recipe.to_owned(),
-        ];
-        let status = spawn_inherited_with_env(Some(root), "just", &args, &envs)?;
-        ensure!(
-            status.success(),
-            "just {recipe} failed ({status}, cargo_target_dir={})",
-            target_dir.display()
-        );
-        ensure_candidate(root, oid)?;
+    match checks {
+        Checks::BuiltIn => {
+            for recipe in ["check", "test"] {
+                run_recipe(root, recipe, target_dir)?;
+                ensure_candidate(root, oid)?;
+            }
+        }
+        Checks::Repository(commands) => {
+            for command in commands {
+                checks::run(root, command, target_dir)?;
+                ensure_candidate(root, oid)?;
+            }
+        }
+        Checks::Missing => bail!("no checks are configured"),
     }
     Ok(())
 }
 
-/// Fast-forwards only local main against its verified old object ID.
-// @spec WCTL-INT-003
-pub fn publish_local(
-    base: &str,
-    candidate: &str,
-    source_ref: &str,
-    source_oid: &str,
-) -> Result<()> {
-    publish_at(&repo_root()?, base, candidate, source_ref, source_oid)
+fn run_recipe(root: &Path, recipe: &str, target_dir: Option<&Path>) -> Result<()> {
+    let args = ["--justfile", "justfile", recipe].map(str::to_owned);
+    let envs: Vec<_> = target_dir
+        .iter()
+        .map(|dir| (CARGO_TARGET_DIR_ENV, dir.as_os_str()))
+        .collect();
+    let status = spawn_inherited_with_env(Some(root), "just", &args, &envs)?;
+    ensure!(
+        status.success(),
+        "just {recipe} failed ({status}, cargo_target_dir={})",
+        target_dir.map_or_else(|| "-".into(), Path::to_string_lossy)
+    );
+    Ok(())
 }
 
-fn publish_at(
-    root: &Path,
+/// Fast-forwards only the local target branch against its verified old object ID.
+// @spec WCTL-INT-003, WCTL-CFG-004
+pub fn publish_local(
+    target: &str,
     base: &str,
     candidate: &str,
     source_ref: &str,
     source_oid: &str,
 ) -> Result<()> {
-    recover_pending(root)?;
-    ensure!(
-        run_git(Some(root), &["rev-parse", "--verify", MAIN])? == base,
-        "local main moved from pinned base {base}"
-    );
-    ensure!(
-        ancestor_at(Some(root), base, candidate)?,
-        "candidate does not fast-forward local main"
-    );
-    for tree in main_checkouts(root)? {
-        ensure_clean(&tree)?;
-        protect_untracked(&tree, base, candidate)?;
-    }
-    land_refs(
-        root,
+    publish_at(
+        &repo_root()?,
+        target,
         base,
         candidate,
         source_ref,
         source_oid,
-        &format!("{PENDING}{base}"),
-    )?;
-    recover_pending(root)
+    )
 }
 
-fn main_checkouts(root: &Path) -> Result<Vec<PathBuf>> {
+fn publish_at(
+    root: &Path,
+    target: &str,
+    base: &str,
+    candidate: &str,
+    source_ref: &str,
+    source_oid: &str,
+) -> Result<()> {
+    recover_pending(root, target)?;
+    ensure!(
+        run_git(Some(root), &["rev-parse", "--verify", &full_ref(target)])? == base,
+        "local {target} moved from pinned base {base}"
+    );
+    ensure!(
+        ancestor_at(Some(root), base, candidate)?,
+        "candidate does not fast-forward local {target}"
+    );
+    for tree in target_checkouts(root, target)? {
+        ensure_clean(&tree)?;
+        protect_untracked(&tree, base, candidate)?;
+    }
+    land_refs(root, target, base, candidate, source_ref, source_oid)?;
+    recover_pending(root, target)
+}
+
+fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
+    let wanted = format!("branch {}", full_ref(target));
     let args = ["worktree", "list", "--porcelain", "-z"];
     let out = git_output(Some(root), &args)?;
     checked_git_output(&out, &args)?;
     let records = std::str::from_utf8(&out.stdout)?.split("\0\0");
     let mut trees = Vec::new();
     for record in records {
-        if record
-            .split('\0')
-            .any(|field| field == "branch refs/heads/main")
-        {
+        if record.split('\0').any(|field| field == wanted) {
             let path = record
                 .split('\0')
                 .next()
                 .and_then(|field| field.strip_prefix("worktree "))
-                .context("missing checked-out main path")?;
+                .context("missing path of a target checkout")?;
             trees.push(PathBuf::from(path));
         }
     }
@@ -233,15 +266,18 @@ fn protect_untracked(root: &Path, old: &str, new: &str) -> Result<()> {
 
 fn land_refs(
     root: &Path,
+    target: &str,
     base: &str,
     candidate: &str,
     source_ref: &str,
     source_oid: &str,
-    marker: &str,
 ) -> Result<()> {
+    let target_ref = full_ref(target);
+    let marker = format!("{}{base}", pending_prefix(target));
     run_git(Some(root), &["check-ref-format", source_ref])?;
+    run_git(Some(root), &["check-ref-format", &target_ref])?;
     ensure!(
-        source_ref.starts_with("refs/heads/") && source_ref != MAIN,
+        source_ref.starts_with("refs/heads/") && source_ref != target_ref,
         "expected a submission branch"
     );
     ensure!(
@@ -251,7 +287,7 @@ fn land_refs(
         "invalid pinned Git object ID"
     );
     let transaction = format!(
-        "start\nverify {source_ref} {source_oid}\nupdate {MAIN} {candidate} {base}\ncreate {marker} {candidate}\nprepare\ncommit\n"
+        "start\nverify {source_ref} {source_oid}\nupdate {target_ref} {candidate} {base}\ncreate {marker} {candidate}\nprepare\ncommit\n"
     );
     run_git_input(
         root,
@@ -271,14 +307,15 @@ fn is_object_id(oid: &str) -> bool {
 
 /// Finishes an interrupted local checkout before the queue records completion.
 // @spec WCTL-INT-003, WCTL-INT-004
-pub fn recover_local_checkout() -> Result<()> {
-    recover_pending(&repo_root()?)
+pub fn recover_local_checkout(target: &str) -> Result<()> {
+    recover_pending(&repo_root()?, target)
 }
 
-fn recover_pending(root: &Path) -> Result<()> {
+fn recover_pending(root: &Path, target: &str) -> Result<()> {
+    let prefix = pending_prefix(target);
     let listing = run_git(
         Some(root),
-        &["for-each-ref", "--format=%(refname) %(objectname)", PENDING],
+        &["for-each-ref", "--format=%(refname) %(objectname)", &prefix],
     )?;
     if listing.is_empty() {
         return Ok(());
@@ -287,25 +324,26 @@ fn recover_pending(root: &Path) -> Result<()> {
         .split_once(' ')
         .context("malformed pending-checkout marker")?;
     let base = marker
-        .strip_prefix(PENDING)
+        .strip_prefix(&prefix)
         .context("invalid pending-checkout ref")?;
     ensure!(
         is_object_id(base) && is_object_id(candidate),
         "ambiguous pending-checkout marker"
     );
-    for tree in main_checkouts(root)? {
-        materialize_main(&tree, base, candidate)?;
+    for tree in target_checkouts(root, target)? {
+        materialize(&tree, target, base, candidate)?;
     }
     run_git(Some(root), &["update-ref", "-d", marker, candidate])?;
     Ok(())
 }
 
-fn materialize_main(tree: &Path, base: &str, candidate: &str) -> Result<()> {
+fn materialize(tree: &Path, target: &str, base: &str, candidate: &str) -> Result<()> {
+    let target_ref = full_ref(target);
     ensure!(
-        run_git(Some(tree), &["symbolic-ref", "-q", "HEAD"])? == MAIN,
-        "main checkout changed during integration"
+        run_git(Some(tree), &["symbolic-ref", "-q", "HEAD"])? == target_ref,
+        "{target} checkout changed during integration"
     );
-    let head = run_git(Some(tree), &["rev-parse", "--verify", MAIN])?;
+    let head = run_git(Some(tree), &["rev-parse", "--verify", &target_ref])?;
     let index = run_git(Some(tree), &["write-tree"])?;
     let head_tree = run_git(
         Some(tree),
@@ -317,7 +355,7 @@ fn materialize_main(tree: &Path, base: &str, candidate: &str) -> Result<()> {
     }
     ensure!(
         head == candidate,
-        "main moved while a checkout was pending; preserve and reconcile the current checkout"
+        "{target} moved while a checkout was pending; preserve and reconcile the current checkout"
     );
     let base_tree = run_git(
         Some(tree),
@@ -325,7 +363,7 @@ fn materialize_main(tree: &Path, base: &str, candidate: &str) -> Result<()> {
     )?;
     ensure!(
         index == base_tree,
-        "main index has staged edits; pending checkout preserved"
+        "{target} index has staged edits; pending checkout preserved"
     );
     let diff = run_git(
         Some(tree),
@@ -333,7 +371,7 @@ fn materialize_main(tree: &Path, base: &str, candidate: &str) -> Result<()> {
     )?;
     ensure!(
         diff.is_empty(),
-        "main has unstaged edits; pending checkout preserved"
+        "{target} has unstaged edits; pending checkout preserved"
     );
     protect_untracked(tree, base, candidate)?;
     run_git(Some(tree), &["read-tree", "-u", "-m", base, candidate])?;
@@ -385,7 +423,16 @@ mod tests {
         check_hidden_edit(root, &base)?;
 
         write_text_file(&artifact, "operator data")?;
-        let publish = || publish_at(root, &base, &candidate, "refs/heads/candidate", &candidate);
+        let publish = || {
+            publish_at(
+                root,
+                "main",
+                &base,
+                &candidate,
+                "refs/heads/candidate",
+                &candidate,
+            )
+        };
         assert!(publish().is_err());
         assert_eq!(std::fs::read(&artifact)?, b"operator data");
         std::fs::remove_file(&artifact)?;
@@ -407,37 +454,23 @@ mod tests {
         fs::remove_file(hook)?;
         // The checkout marker and main advance are one transaction. Simulate a stop
         // after that transaction, while the primary still has the base index.
-        let marker = format!("{PENDING}{base}");
-        assert!(
-            land_refs(
-                root,
-                &base,
-                &candidate,
-                "refs/heads/candidate",
-                &base,
-                &marker
-            )
-            .is_err()
-        );
+        let marker = format!("refs/workctl/pending-main/{base}");
+        let land =
+            |tip: &str| land_refs(root, "main", &base, &candidate, "refs/heads/candidate", tip);
+        assert!(land(&base).is_err());
         assert_eq!(git(&["rev-parse", "HEAD"])?, base);
-        land_refs(
-            root,
-            &base,
-            &candidate,
-            "refs/heads/candidate",
-            &candidate,
-            &marker,
-        )?;
+        land(&candidate)?;
+        assert!(pending_publication(root)?);
         write_text_file(&artifact, "edit during interruption")?;
-        assert!(recover_pending(root).is_err());
+        assert!(recover_pending(root, "main").is_err());
         assert_eq!(std::fs::read(&artifact)?, b"edit during interruption");
         assert_eq!(git(&["rev-parse", &marker])?, candidate);
         fs::remove_file(&artifact)?;
-        recover_pending(root)?;
+        recover_pending(root, "main")?;
         assert_eq!(std::fs::read(&artifact)?, b"reviewed");
-        assert_eq!(git(&["for-each-ref", PENDING])?, "");
+        assert_eq!(git(&["for-each-ref", "refs/workctl"])?, "");
         assert_eq!(git(&["status", "--porcelain"])?, "");
-        recover_pending(root)?;
+        recover_pending(root, "main")?;
         Ok(())
     }
 

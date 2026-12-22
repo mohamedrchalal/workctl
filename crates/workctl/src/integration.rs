@@ -1,4 +1,4 @@
-//! Fenced integration reviews pin a task submission, its candidate and the local main revision.
+//! Fenced integration reviews pin a task submission, its candidate and the local target revision.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -6,19 +6,20 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::build_target::{TargetResolutionPolicy, resolve_for_checkout};
+use crate::config::{ClaimRules, DEFAULT_TARGET, Profile};
 use crate::db::{
-    TaskRecord, append_event, fetch_task, now_epoch_secs, pin_legacy_submission, reviewed_source,
+    TaskRecord, add_missing_columns, append_event, fetch_task, now_epoch_secs,
+    pin_legacy_submission, reviewed_source,
 };
 use crate::git::repo_root;
 use crate::integration_git::{
     check_candidate, is_ancestor, publish_local, recover_local_checkout, resolve,
 };
-
-const MAIN: &str = "refs/heads/main";
-const LEASE_TTL_SECS: i64 = 30 * 60;
+use crate::rules::{self, Rules, Target};
+use crate::trust;
 
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -28,10 +29,16 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             source_branch TEXT NOT NULL, source_oid TEXT NOT NULL,
             base_oid TEXT NOT NULL, candidate_oid TEXT NOT NULL, expires_at INTEGER NOT NULL,
             phase TEXT NOT NULL CHECK (phase IN ('claimed','checking','verified','released','published')),
-            attempt INTEGER NOT NULL
+            attempt INTEGER NOT NULL,
+            target_branch TEXT,
+            lease_secs INTEGER
         );"
     )?;
-    Ok(())
+    add_missing_columns(
+        conn,
+        "integration_leases",
+        &[("target_branch", "TEXT"), ("lease_secs", "INTEGER")],
+    )
 }
 
 #[derive(Debug)]
@@ -47,6 +54,62 @@ struct Lease {
     expires_at: i64,
     phase: String,
     attempt: i64,
+    /// Branch that this review publishes to.
+    target: String,
+    duration_secs: i64,
+}
+
+/// What a verification runs, decided before it starts.
+#[derive(Debug)]
+struct Plan {
+    rules: Rules,
+    cargo_target_dir: Option<PathBuf>,
+}
+
+impl Plan {
+    /// Reads the rules from the pinned base, never from the candidate, and requires trust.
+    // @spec WCTL-CFG-003, WCTL-TRUST-001, WCTL-CFG-010
+    fn load(conn: &Connection, root: &Path, lease: &Lease) -> Result<Self> {
+        let target = Target {
+            branch: lease.target.clone(),
+            recorded: true,
+        };
+        let rules = rules::at_commit(root, target, lease.base.clone())?;
+        trust::require(conn, &rules)?;
+        let cargo_target_dir = match rules.config.profile {
+            Profile::Rust => Some(
+                resolve_for_checkout(root, Some(root), TargetResolutionPolicy::StrictCheckoutBase)?
+                    .target_dir,
+            ),
+            Profile::Generic => None,
+        };
+        Ok(Self {
+            rules,
+            cargo_target_dir,
+        })
+    }
+
+    fn run(&self, root: &Path, candidate: &str) -> Result<()> {
+        rules::check_candidate_file(root, &self.rules, candidate)?;
+        check_candidate(
+            root,
+            candidate,
+            &self.rules.config.checks,
+            self.cargo_target_dir.as_deref(),
+        )
+    }
+
+    /// Fields that verification events add to the audit record.
+    fn evidence(&self) -> Value {
+        let mut fields = json!({
+            "checks": self.rules.config.checks.commands(),
+            "config_oid": self.rules.blob,
+        });
+        if let Some(dir) = &self.cargo_target_dir {
+            fields["cargo_target_dir"] = json!(dir.display().to_string());
+        }
+        fields
+    }
 }
 
 impl Lease {
@@ -63,6 +126,13 @@ impl Lease {
             expires_at: row.get("expires_at")?,
             phase: row.get("phase")?,
             attempt: row.get("attempt")?,
+            // Reviews from before targets and lease lengths were stored had the built-in ones.
+            target: row
+                .get::<_, Option<String>>("target_branch")?
+                .unwrap_or_else(|| DEFAULT_TARGET.to_owned()),
+            duration_secs: row
+                .get::<_, Option<i64>>("lease_secs")?
+                .unwrap_or_else(|| ClaimRules::builtin().lease_secs),
         })
     }
 
@@ -129,34 +199,32 @@ impl Lease {
 
     fn check_base(&self) -> Result<()> {
         ensure!(
-            resolve(MAIN)? == self.base,
-            "main moved since review claim for {}; release and prepare a fresh candidate",
+            branch_tip(&self.target)? == self.base,
+            "{} moved since review claim for {}; release and prepare a fresh candidate",
+            self.target,
             self.id
         );
         Ok(())
     }
 
     fn log(&self, tx: &Transaction<'_>, event: &str, detail: Option<&str>, now: i64) -> Result<()> {
-        self.log_with_target(tx, event, detail, None, now)
+        self.log_with(tx, event, detail, None, now)
     }
 
-    fn log_with_target(
+    fn log_with(
         &self,
         tx: &Transaction<'_>,
         event: &str,
         detail: Option<&str>,
-        cargo_target_dir: Option<&Path>,
+        extra: Option<&Value>,
         now: i64,
     ) -> Result<()> {
         let mut evidence = json!({"integration_fence":self.fence,"task_fence":self.task_fence,
             "source_branch":self.branch,"source_oid":self.source,"base_oid":self.base,
             "candidate_oid":self.candidate,"phase":self.phase,"attempt":self.attempt,
-            "expires_at":self.expires_at,"detail":detail});
-        if let (Some(target), Some(obj)) = (cargo_target_dir, evidence.as_object_mut()) {
-            obj.insert(
-                "cargo_target_dir".to_owned(),
-                json!(target.display().to_string()),
-            );
+            "expires_at":self.expires_at,"detail":detail,"target_branch":self.target});
+        if let (Some(Value::Object(extra)), Some(fields)) = (extra, evidence.as_object_mut()) {
+            fields.extend(extra.clone());
         }
         append_event(
             tx,
@@ -176,15 +244,15 @@ impl Lease {
         detail: Option<&str>,
         now: i64,
     ) -> Result<()> {
-        self.save_with_target(tx, event, detail, None, now)
+        self.save_with(tx, event, detail, None, now)
     }
 
-    fn save_with_target(
+    fn save_with(
         &self,
         tx: &Transaction<'_>,
         event: &str,
         detail: Option<&str>,
-        cargo_target_dir: Option<&Path>,
+        extra: Option<&Value>,
         now: i64,
     ) -> Result<()> {
         let changed = tx.execute(
@@ -199,7 +267,7 @@ impl Lease {
             ],
         )?;
         ensure!(changed == 1, "integration lease changed for {}", self.id);
-        self.log_with_target(tx, event, detail, cargo_target_dir, now)
+        self.log_with(tx, event, detail, extra, now)
     }
 }
 
@@ -234,19 +302,28 @@ fn branch_tip(name: &str) -> Result<String> {
     resolve(&format!("refs/heads/{name}"))
 }
 
+/// Revisions and terms pinned by a review claim.
+#[derive(Debug, Clone, Copy)]
+struct Pins<'a> {
+    source: &'a str,
+    base: &'a str,
+    candidate: &'a str,
+    target: &'a str,
+    lease_secs: i64,
+}
+
+// @spec WCTL-INT-001, WCTL-CFG-006
 fn grant(
     tx: &Transaction<'_>,
     task: &TaskRecord,
-    source: &str,
-    base: &str,
-    candidate: &str,
+    pins: Pins<'_>,
     agent: &str,
     now: i64,
 ) -> Result<Lease> {
     let previous = lookup(tx, &task.id)?;
     if let Some(old) = previous.as_ref().filter(|old| old.matches_task(task)) {
         ensure!(
-            old.source == source,
+            old.source == pins.source,
             "task {} has a different source at the same task fence; reopen and resubmit",
             task.id
         );
@@ -268,58 +345,64 @@ fn grant(
         fence,
         task_fence: task.fence_token,
         branch: branch(task)?.to_owned(),
-        source: source.to_owned(),
-        base: base.to_owned(),
-        candidate: candidate.to_owned(),
-        expires_at: now + LEASE_TTL_SECS,
+        source: pins.source.to_owned(),
+        base: pins.base.to_owned(),
+        candidate: pins.candidate.to_owned(),
+        expires_at: now + pins.lease_secs,
         phase: "claimed".to_owned(),
         attempt: 0,
+        target: pins.target.to_owned(),
+        duration_secs: pins.lease_secs,
     };
     tx.execute("INSERT INTO integration_leases
-        (task_id,agent,fence,task_fence,source_branch,source_oid,base_oid,candidate_oid,expires_at,phase,attempt)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'claimed',0)
+        (task_id,agent,fence,task_fence,source_branch,source_oid,base_oid,candidate_oid,expires_at,phase,attempt,target_branch,lease_secs)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'claimed',0,?10,?11)
         ON CONFLICT(task_id) DO UPDATE SET agent=excluded.agent,fence=excluded.fence,
         task_fence=excluded.task_fence,source_branch=excluded.source_branch,source_oid=excluded.source_oid,
         base_oid=excluded.base_oid,candidate_oid=excluded.candidate_oid,expires_at=excluded.expires_at,
-        phase='claimed',attempt=0",
-        params![lease.id,lease.agent,fence,lease.task_fence,lease.branch,source,base,candidate,lease.expires_at])?;
+        phase='claimed',attempt=0,target_branch=excluded.target_branch,lease_secs=excluded.lease_secs",
+        params![lease.id,lease.agent,fence,lease.task_fence,lease.branch,lease.source,lease.base,lease.candidate,lease.expires_at,lease.target,lease.duration_secs])?;
     lease.log(tx, "integration_claimed", None, now)?;
     Ok(lease)
 }
 
-// @spec WCTL-INT-001
+// @spec WCTL-INT-001, WCTL-CFG-002, WCTL-CFG-004
 pub fn claim(conn: &mut Connection, id: &str, agent: &str, candidate: Option<&str>) -> Result<i64> {
     ensure!(!agent.trim().is_empty(), "integration agent is required");
     pin_legacy_submission(conn, id)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let task = submission(&tx, id)?;
     let source = reviewed_source(&tx, &task)?;
-    let base = resolve(MAIN)?;
-    let target = match candidate {
+    let rules = rules::load(Some(&tx), &repo_root()?)?;
+    let branch_name = rules.target.branch.as_str();
+    let base = match rules.commit {
+        Some(commit) => commit,
+        None => branch_tip(branch_name)?,
+    };
+    let revision = match candidate {
         Some(revision) => resolve(revision)?,
         None => source.clone(),
     };
     ensure!(
-        is_ancestor(&source, &target)?,
+        is_ancestor(&source, &revision)?,
         "candidate does not contain submitted task {id}"
     );
     ensure!(
-        is_ancestor(&base, &target)?,
-        "candidate does not contain current main; prepare a candidate on {base}"
+        is_ancestor(&base, &revision)?,
+        "candidate does not contain current {branch_name}; prepare a candidate on {base}"
     );
     ensure!(
-        branch_tip(branch(&task)?)? == source && resolve(MAIN)? == base,
-        "submission or main changed while claiming {id}"
+        branch_tip(branch(&task)?)? == source && branch_tip(branch_name)? == base,
+        "submission or {branch_name} changed while claiming {id}"
     );
-    let lease = grant(
-        &tx,
-        &task,
-        &source,
-        &base,
-        &target,
-        agent,
-        now_epoch_secs()?,
-    )?;
+    let pins = Pins {
+        source: &source,
+        base: &base,
+        candidate: &revision,
+        target: branch_name,
+        lease_secs: rules.config.lease_secs(),
+    };
+    let lease = grant(&tx, &task, pins, agent, now_epoch_secs()?)?;
     tx.commit()?;
     Ok(lease.fence)
 }
@@ -345,7 +428,7 @@ pub fn heartbeat(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Re
     let now = now_epoch_secs()?;
     let mut lease = owned(&tx, id, agent, fence, now)?;
     lease.check_source()?;
-    lease.expires_at = now + LEASE_TTL_SECS;
+    lease.expires_at = now + lease.duration_secs;
     lease.save(&tx, "integration_heartbeat", None, now)?;
     tx.commit()?;
     Ok(())
@@ -369,7 +452,7 @@ fn start_attempt(
     id: &str,
     agent: &str,
     fence: i64,
-    cargo_target_dir: Option<&Path>,
+    evidence: Option<&Value>,
     now: i64,
 ) -> Result<Lease> {
     let mut lease = owned(tx, id, agent, fence, now)?;
@@ -378,34 +461,27 @@ fn start_attempt(
         .attempt
         .checked_add(1)
         .context("integration attempt overflow")?;
-    lease.save_with_target(
-        tx,
-        "integration_verify_started",
-        None,
-        cargo_target_dir,
-        now,
-    )?;
+    lease.save_with(tx, "integration_verify_started", None, evidence, now)?;
     Ok(lease)
 }
 
-// @spec WCTL-INT-002, WCTL-BUILD-001, WCTL-BUILD-002
-pub fn verify(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Result<PathBuf> {
+/// Runs the checks for a pinned candidate and returns the Cargo target directory it used, if any.
+// @spec WCTL-INT-002, WCTL-BUILD-001, WCTL-BUILD-002, WCTL-TRUST-001
+pub fn verify(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Result<Option<PathBuf>> {
     let root = repo_root()?;
-    let target_dir = resolve_for_checkout(
-        &root,
-        Some(&root),
-        TargetResolutionPolicy::StrictCheckoutBase,
-    )?
-    .target_dir;
+    // A review's base and target never change under one fence, so they can be read ahead.
+    let pinned = owned(conn, id, agent, fence, now_epoch_secs()?)?;
+    let plan = Plan::load(conn, &root, &pinned)?;
+    let evidence = plan.evidence();
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let attempt = start_attempt(&tx, id, agent, fence, Some(&target_dir), now_epoch_secs()?)?;
+    let attempt = start_attempt(&tx, id, agent, fence, Some(&evidence), now_epoch_secs()?)?;
     tx.commit()?;
 
     let checks = attempt
         .check_source()
         .and_then(|()| attempt.check_base())
-        .and_then(|()| check_candidate(&root, &attempt.candidate, &target_dir));
+        .and_then(|()| plan.run(&root, &attempt.candidate));
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_epoch_secs()?;
@@ -425,21 +501,21 @@ pub fn verify(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resul
     match &result {
         Ok(()) => {
             current.phase = "verified".into();
-            current.save_with_target(&tx, "integration_verified", None, Some(&target_dir), now)?;
+            current.save_with(&tx, "integration_verified", None, Some(&evidence), now)?;
         }
         Err(error) => {
             current.phase = "claimed".into();
-            current.save_with_target(
+            current.save_with(
                 &tx,
                 "integration_verify_failed",
                 Some(&error.to_string()),
-                Some(&target_dir),
+                Some(&evidence),
                 now,
             )?;
         }
     }
     tx.commit()?;
-    result.map(|()| target_dir)
+    result.map(|()| plan.cargo_target_dir)
 }
 
 fn complete(
@@ -487,11 +563,12 @@ pub fn publish(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resu
     let task = fetch_task(&tx, id)?.with_context(|| format!("unknown task {id}"))?;
     let mut lease = lookup(&tx, id)?.with_context(|| format!("no integration lease for {id}"))?;
     lease.check_owner(agent, fence)?;
-    let main = resolve(MAIN)?;
+    let target = lease.target.clone();
+    let main = branch_tip(&target)?;
     if task.state == "done" && lease.phase == "published" {
         ensure!(
             is_ancestor(&lease.candidate, &main)?,
-            "published revision is no longer reachable from main"
+            "published revision is no longer reachable from {target}"
         );
         return Ok(());
     }
@@ -501,32 +578,33 @@ pub fn publish(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resu
     // before commit, including when the clock crosses the deadline during Git's CAS.
     lease.admit(&task, now_epoch_secs()?)?;
     if already_landed {
-        recover_local_checkout()?;
+        recover_local_checkout(&target)?;
     } else {
         ensure!(
             main == lease.base,
-            "main moved since review claim; release and verify a fresh candidate"
+            "{target} moved since review claim; release and verify a fresh candidate"
         );
         publish_local(
+            &target,
             &lease.base,
             &lease.candidate,
             &format!("refs/heads/{}", lease.branch),
             &lease.source,
         )?;
     }
-    let main = resolve(MAIN)?;
+    let main = branch_tip(&target)?;
     ensure!(
         is_ancestor(&lease.candidate, &main)?,
-        "verified candidate is not in main after publication"
+        "verified candidate is not in {target} after publication"
     );
     lease.check_source()?;
     let now = now_epoch_secs()?;
     let detail = if already_landed {
-        "already reachable in main"
+        format!("already reachable in {target}")
     } else {
-        "fast-forward"
+        "fast-forward".to_owned()
     };
-    record_publication(&tx, &mut lease, &task, &main, detail, now)?;
+    record_publication(&tx, &mut lease, &task, &main, &detail, now)?;
     tx.commit()?;
     Ok(())
 }
@@ -546,17 +624,22 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<()> {
     );
     let branch = branch(&task)?;
     let source = reviewed_source(&tx, &task)?;
-    let main = resolve(MAIN)?;
+    let chosen = rules::target(Some(&tx))?;
+    rules::target_tip(&repo_root()?, &chosen)?;
+    let target = chosen.branch;
+    let main = branch_tip(&target)?;
     ensure!(
         is_ancestor(&source, &main)?,
-        "submitted revision {source} is not reachable from main"
+        "submitted revision {source} is not reachable from {target}"
     );
-    recover_local_checkout()?;
+    recover_local_checkout(&target)?;
     let now = now_epoch_secs()?;
     let mut recorded = lookup(&tx, id)?;
     let reconciled = if let Some(lease) = &mut recorded {
-        let matches =
-            lease.phase == "verified" && lease.matches_task(&task) && lease.source == source;
+        let matches = lease.phase == "verified"
+            && lease.matches_task(&task)
+            && lease.source == source
+            && lease.target == target;
         if matches && is_ancestor(&lease.candidate, &main)? {
             record_publication(&tx, lease, &task, &main, "reconciled by mark-done", now)?;
             true
@@ -573,8 +656,8 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<()> {
         complete(&tx, &task, None, &source, &main, now)?;
     }
     ensure!(
-        branch_tip(branch)? == source && resolve(MAIN)? == main,
-        "submission or main changed during mark-done"
+        branch_tip(branch)? == source && branch_tip(&target)? == main,
+        "submission or {target} changed during mark-done"
     );
     tx.commit()?;
     Ok(())
@@ -651,6 +734,16 @@ mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task};
 
+    fn pins(source: &str) -> Pins<'_> {
+        Pins {
+            source,
+            base: "base",
+            candidate: "candidate",
+            target: "main",
+            lease_secs: 1800,
+        }
+    }
+
     fn fixture() -> Result<Connection> {
         let mut conn = Connection::open_in_memory()?;
         crate::db::init_schema(&conn)?;
@@ -682,32 +775,19 @@ mod tests {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let a = submission(&tx, "T-A")?;
         let b = submission(&tx, "T-B")?;
-        let first = grant(&tx, &a, "a", "base", "candidate", "alice", 1)?;
+        let first = grant(&tx, &a, pins("a"), "alice", 1)?;
         assert_eq!(first.fence, 1);
-        assert!(grant(&tx, &a, "a", "base", "candidate", "bob", 2).is_err());
-        assert_eq!(grant(&tx, &b, "b", "base", "candidate", "bob", 2)?.fence, 1);
-        let second = grant(&tx, &a, "a", "base", "candidate", "bob", first.expires_at)?;
+        assert!(grant(&tx, &a, pins("a"), "bob", 2).is_err());
+        assert_eq!(grant(&tx, &b, pins("b"), "bob", 2)?.fence, 1);
+        let second = grant(&tx, &a, pins("a"), "bob", first.expires_at)?;
         assert_eq!(second.fence, 2);
         assert!(owned(&tx, "T-A", "alice", first.fence, first.expires_at).is_err());
-        assert!(
-            grant(
-                &tx,
-                &a,
-                "revised",
-                "base",
-                "candidate",
-                "alice",
-                second.expires_at
-            )
-            .is_err()
-        );
+        assert!(grant(&tx, &a, pins("revised"), "alice", second.expires_at).is_err());
         tx.execute("UPDATE tasks SET fence_token=2 WHERE id='T-A'", [])?;
         let replacement = grant(
             &tx,
             &submission(&tx, "T-A")?,
-            "revised",
-            "base",
-            "candidate",
+            pins("revised"),
             "alice",
             first.expires_at,
         )?;
@@ -722,7 +802,7 @@ mod tests {
         let mut conn = fixture()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = submission(&tx, "T-A")?;
-        let mut prior = grant(&tx, &task, "a", "base", "candidate", "alice", 1)?;
+        let mut prior = grant(&tx, &task, pins("a"), "alice", 1)?;
         prior.phase = "verified".into();
         prior.save(&tx, "integration_verified", None, 2)?;
         let first = start_attempt(&tx, "T-A", "alice", 1, None, 5)?;
@@ -738,10 +818,7 @@ mod tests {
         )?;
         assert!(owned(&tx, "T-A", "alice", 1, 8).is_err());
         let current = submission(&tx, "T-A")?;
-        assert_eq!(
-            grant(&tx, &current, "a", "base", "candidate", "bob", 8)?.fence,
-            2
-        );
+        assert_eq!(grant(&tx, &current, pins("a"), "bob", 8)?.fence, 2);
         tx.commit()?;
         Ok(())
     }
@@ -752,7 +829,7 @@ mod tests {
         let mut conn = fixture()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = submission(&tx, "T-A")?;
-        let mut lease = grant(&tx, &task, "a", "base", "candidate", "alice", 1)?;
+        let mut lease = grant(&tx, &task, pins("a"), "alice", 1)?;
         assert!(lease.admit(&task, 2).is_err());
         lease.phase = "verified".into();
         lease.save(&tx, "integration_verified", None, 2)?;
