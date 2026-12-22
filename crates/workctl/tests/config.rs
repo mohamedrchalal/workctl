@@ -5,6 +5,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/unreadable.rs"]
+mod unreadable;
 
 use std::ffi::OsString;
 use std::fs;
@@ -18,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+
+use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const T0: i64 = 1_800_000_000;
@@ -983,6 +987,64 @@ fn programs_come_from_path_or_an_explicit_place_in_the_checkout() -> Result<()> 
     shop.at(T0)
         .dir(&tree)
         .refused(&review("verify", "CART-2", "1"), &["no-such-tool", "PATH"])?;
+    Ok(())
+}
+
+/// Submits `files` for review and verifies them, ready to be published.
+fn verified(shop: &Shop, id: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
+    shop.add(id, "**", false)?;
+    let (identity, tree, _) = shop.claim(id, T0)?;
+    for (name, text) in files {
+        write(&tree.join(name), text)?;
+        git(&tree, &["add", "--force", name])?;
+    }
+    shop.at(T0)
+        .dir(&tree)
+        .claim(&identity)
+        .ok(&["verify-write"])?;
+    git(&tree, &["commit", "-qm", id])?;
+    shop.finish(id, &identity)?;
+    shop.review_claim(id)?;
+    shop.at(T0).dir(&tree).review("verify", id, "1")?;
+    Ok(tree)
+}
+
+/// A shop that ignores `*.local` files, with trusted checks.
+fn shop_with_local_files() -> Result<Shop> {
+    let shop = Shop::new()?;
+    write(
+        &shop.repo.join(".gitignore"),
+        ".worktree-lease.json\n*.local\n",
+    )?;
+    git(&shop.repo, &["commit", "-qam", "ignore local files"])?;
+    shop.land(&format!("{GENERIC}{}", shop.checks(&["unit"])))?;
+    shop.at(T0).ok(&["init", "--target", "develop"])?;
+    shop.trust()?;
+    Ok(shop)
+}
+
+// @spec WCTL-INT-002, WCTL-INT-003
+#[test]
+fn a_checkout_that_git_cannot_read_is_neither_verified_nor_published_into() -> Result<()> {
+    let shop = shop_with_local_files()?;
+    git(&shop.repo, &["config", "core.longpaths", "false"])?;
+    let tree = verified(&shop, "CART-1", &[("src/a.js", "a\n")])?;
+    let before = shop.tip("develop")?;
+    if let Some(hidden) = Unreadable::inside(&shop.repo.join("src"))? {
+        shop.at(T0).refused(
+            &review("publish", "CART-1", "1"),
+            &["could not inspect", "deep"],
+        )?;
+        ensure!(shop.tip("develop")? == before && !shop.repo.join("src/a.js").exists());
+        hidden.check()?;
+    }
+    if let Some(hidden) = Unreadable::inside(&tree.join("src"))? {
+        shop.at(T0).dir(&tree).refused(
+            &review("verify", "CART-1", "1"),
+            &["could not inspect", "deep"],
+        )?;
+        hidden.check()?;
+    }
     Ok(())
 }
 

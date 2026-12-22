@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::command;
 use crate::db::TaskRecord;
 use crate::gc::{WorktreeEntry, WorktreeRole, list_worktrees, same_path};
-use crate::git::{checked_git_output, git_output, hash_bytes, run_git};
+use crate::git::{checked_git_output, complete_git_output, git_output, hash_bytes, run_git};
 use crate::lease::WorktreeLease;
 use crate::readiness::is_active_task_claim;
 use crate::rules::{self, Rules};
@@ -775,7 +775,8 @@ pub fn peek_lease_file(root: &Path) -> LeaseFile {
     read_lease_file(root).unwrap_or(LeaseFile::Unreadable)
 }
 
-/// Runs `git status` without refreshing the index and without repository-supplied helpers.
+/// Runs `git status` without refreshing the index and without repository-supplied helpers. Fails
+/// if Git could not look into every folder.
 // @spec WCTL-REC-001, WCTL-DOC-004
 pub fn status_output(root: &Path, format: &[&str]) -> Result<Vec<u8>> {
     let mut args = vec![
@@ -788,9 +789,7 @@ pub fn status_output(root: &Path, format: &[&str]) -> Result<Vec<u8>> {
         "--ignore-submodules=none",
     ];
     args.extend_from_slice(format);
-    let output = git_output(Some(root), &args)?;
-    checked_git_output(&output, &args)?;
-    Ok(output.stdout)
+    complete_git_output(root, &args)
 }
 
 fn read_status(checkout: &mut Checkout, root: &Path, git_dir: &Path) -> Result<()> {

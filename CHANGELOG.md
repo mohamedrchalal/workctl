@@ -27,7 +27,7 @@
 - `summary` prints a fifth section, `recover`.
 - **`workctl.toml` is a protected file in every repository**, with or without one. A task needs `--hotspot` to add or change it.
 - **A repository that already has an unrelated `workctl.toml`** at its root on `main` must rename it. workctl now reads it and refuses to continue if it is invalid.
-- `doctor --json` has a new `config` object, and its findings a new `config` category. Clients that reject unknown fields or blocker kinds must be updated.
+- `doctor --json` has a new `config` object, and its findings a new `config` category. It also lists `unreadable_worktrees`, with a `worktree_unreadable` error. Clients that reject unknown fields or blocker kinds must be updated.
 - Integration events record `target_branch`. Verification events also record `checks` and `config_oid`, and have `cargo_target_dir` only under the `rust` profile.
 
 ### Fixed
@@ -35,6 +35,8 @@
 - `verify-write` ignored the old path of a rename, so a move could remove a file outside the task's scope. It also ignored files whose type changed, and rejected valid names that Git prints quoted.
 - `doctor` and `gc-worktrees` could refresh a worktree's Git index while claiming to be read-only.
 - A failed claim no longer clears the previous owner. The ledger now changes last.
+- **Unfinished work in a folder that Git cannot open was reported as clean**, for example past the path limit on Windows. `claim`, `recover --resume`, `integrate verify`, `integrate publish` and `gc-worktrees` now refuse or skip such a checkout and show Git's message. On Windows, `git config core.longpaths true` usually makes it readable.
+- One unreadable worktree no longer stops `doctor` and `gc-worktrees` from reporting the others.
 
 ### Compatibility
 

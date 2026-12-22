@@ -4,6 +4,8 @@
 mod command;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/unreadable.rs"]
+mod unreadable;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -13,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
+
+use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
@@ -408,6 +412,44 @@ fn safety_guards_skip_claimed_in_review_dirty_unmerged_open_lease_and_main() -> 
             fs::read(fx.dirty_edit.join("t-dirty-edit.txt"))? == b"unsaved local edit\n",
             "dirty edit contents must be preserved"
         );
+        Ok(())
+    })
+}
+
+// @spec WCTL-GC-002, WCTL-GC-003
+#[test]
+fn a_worktree_that_git_cannot_read_is_kept_and_does_not_stop_the_others() -> Result<()> {
+    temp_repo(true, |repo| {
+        ok(repo, "git", &["config", "core.longpaths", "false"])?;
+        let mut trees = Vec::new();
+        for id in ["T-1", "T-2"] {
+            let tree = add_and_claim(repo, id)?;
+            commit_task_file(&tree, id, "completed work\n")?;
+            finish_merge_and_mark_done(repo, id)?;
+            trees.push(tree);
+        }
+        let Some(hidden) = Unreadable::inside(&trees[0])? else {
+            return Ok(());
+        };
+        for (args, other) in [
+            (&["gc-worktrees"][..], "ELIGIBLE"),
+            (&["gc-worktrees", "--apply"], "REMOVED"),
+        ] {
+            let out = ok(repo, WORKCTL, args)?;
+            ensure!(
+                out.lines()
+                    .any(|line| line.contains("task/t-1") && line.contains("cannot be inspected")),
+                "{out}"
+            );
+            ensure!(
+                out.lines()
+                    .any(|line| line.contains("task/t-2") && line.contains(other)),
+                "{out}"
+            );
+        }
+        hidden.check()?;
+        ensure!(trees[0].join(".worktree-lease.json").is_file() && !trees[1].exists());
+        ensure!(branch_exists(repo, "task/t-1")? && !branch_exists(repo, "task/t-2")?);
         Ok(())
     })
 }

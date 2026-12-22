@@ -4,6 +4,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/unreadable.rs"]
+mod unreadable;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
+
+use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const T0: i64 = 1_800_000_000;
@@ -1126,6 +1130,90 @@ fn a_linked_lease_file_is_never_followed() -> Result<()> {
         .ok(&resume("DEMO-1", "agent-b", "1", &state))?;
     ensure!(fs::read(&victim)? == before);
     ensure!(!lease.is_symlink());
+    Ok(())
+}
+
+// @spec WCTL-REC-001, WCTL-REC-004, WCTL-DOC-004
+#[test]
+fn work_that_git_cannot_read_is_never_reported_as_clean() -> Result<()> {
+    let lab = Lab::new()?;
+    // The user's own settings may allow long paths.
+    git(&lab.repo, &["config", "core.longpaths", "false"])?;
+    lab.add("DEMO-1", "demo/**")?;
+    lab.claim("DEMO-1", "agent-a", T0)?;
+    let tree = lab.tree("DEMO-1");
+    let Some(hidden) = Unreadable::inside(&tree.join("demo"))? else {
+        return Ok(());
+    };
+    let before = lab.ledger()?;
+
+    let doc = lab.inspect("DEMO-1")?;
+    ensure!(
+        doc["blockers"][0]["code"] == "unreadable_checkout"
+            && doc["resumable"] == false
+            && doc["state_digest"].is_null(),
+        "{doc:#}"
+    );
+    let detail = doc["blockers"][0]["detail"].as_str().context("detail")?;
+    ensure!(detail.contains("deep"), "{detail}");
+    for args in [
+        vec!["claim", "DEMO-1", "--agent", "agent-b"],
+        resume("DEMO-1", "agent-b", "1", "0123456789abcdef"),
+    ] {
+        let error = lab.at(LATER).refused(&args)?;
+        ensure!(error.contains(detail), "{error}");
+    }
+    ensure!(lab.ledger()? == before);
+    hidden.check()?;
+
+    // One unreadable checkout does not stop the reports about everything else.
+    for args in [&["summary"][..], &["ready", "--all"], &["status"]] {
+        lab.at(LATER).ok(args)?;
+    }
+    let doctor = lab.at(LATER).json(&["doctor", "--json"])?;
+    let findings = doctor["findings"].as_array().context("findings")?;
+    ensure!(
+        findings
+            .iter()
+            .any(|f| f["code"] == "worktree_unreadable" && f["task_id"] == "DEMO-1"),
+        "{doctor:#}"
+    );
+    Ok(())
+}
+
+// @spec WCTL-REC-002
+#[test]
+fn an_ignored_folder_that_git_cannot_read_does_not_block() -> Result<()> {
+    let lab = Lab::new()?;
+    git(&lab.repo, &["config", "core.longpaths", "false"])?;
+    write(
+        &lab.repo.join(".gitignore"),
+        b".worktree-lease.json\n/build/\n",
+    )?;
+    git(&lab.repo, &["commit", "-qam", "ignore build output"])?;
+    lab.add("DEMO-1", "demo/**")?;
+    lab.claim("DEMO-1", "agent-a", T0)?;
+    let Some(hidden) = Unreadable::inside(&lab.tree("DEMO-1").join("build"))? else {
+        return Ok(());
+    };
+    lab.claim("DEMO-1", "agent-b", LATER)?;
+    hidden.check()
+}
+
+// @spec WCTL-REC-002
+#[test]
+fn git_trace_output_is_not_taken_for_a_warning() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.add("DEMO-1", "demo/**")?;
+    lab.claim("DEMO-1", "agent-a", T0)?;
+    let out = command::at(Some(&lab.repo), WORKCTL)
+        .args(["recover", "DEMO-1", "--json"])
+        .env("WORKCTL_FIXTURE_NOW", LATER.to_string())
+        .env("GIT_TRACE", "1")
+        .env("GIT_TRACE_SETUP", "1")
+        .output()?;
+    let doc: Value = serde_json::from_slice(&out.stdout)?;
+    ensure!(doc["checkout"]["status"] == "clean", "{doc:#}");
     Ok(())
 }
 

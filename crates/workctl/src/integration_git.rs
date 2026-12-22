@@ -9,7 +9,8 @@ use crate::build_target::CARGO_TARGET_DIR_ENV;
 use crate::checks;
 use crate::config::{Checks, DEFAULT_TARGET};
 use crate::git::{
-    checked_git_output, git_output, repo_root, run_git, run_git_input, spawn_inherited_with_env,
+    checked_git_output, complete_git_output, git_output, repo_root, run_git, run_git_input,
+    spawn_inherited_with_env,
 };
 
 /// Everything below this prefix marks a publication whose checkout may not be updated yet.
@@ -72,15 +73,16 @@ fn ancestor_at(root: Option<&Path>, older: &str, newer: &str) -> Result<bool> {
 }
 
 fn ensure_clean(root: &Path) -> Result<()> {
-    let status = run_git(
-        Some(root),
+    let status = complete_git_output(
+        root,
         &[
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
             "--ignore-submodules=none",
         ],
-    )?;
+    )
+    .with_context(|| format!("worktree {} cannot be inspected", root.display()))?;
     ensure!(
         status.is_empty(),
         "worktree {} must be clean",
@@ -240,8 +242,8 @@ fn protect_untracked(root: &Path, old: &str, new: &str) -> Result<()> {
             };
             if !metadata.is_dir() || prefix == Path::new(name) {
                 let arg = prefix.to_str().context("non-UTF-8 checkout path")?;
-                let others = run_git(
-                    Some(root),
+                let others = complete_git_output(
+                    root,
                     &[
                         "--literal-pathspecs",
                         "ls-files",

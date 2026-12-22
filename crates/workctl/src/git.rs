@@ -33,6 +33,34 @@ pub fn checked_git_output(output: &Output, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Returns the output of an inspection only if Git could inspect everything.
+///
+/// Git skips a folder that it cannot open, prints a warning and still succeeds. Any message
+/// therefore means that the answer may be incomplete, whatever language it is in. Trace output that
+/// the user asked for would look the same, so it is turned off here.
+// @spec WCTL-REC-004
+pub fn complete_git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut command = command::at(Some(root), "git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_TRACE") {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to execute git {}", args.join(" ")))?;
+    checked_git_output(&output, args)?;
+    let warning = String::from_utf8_lossy(&output.stderr);
+    if !warning.trim().is_empty() {
+        bail!(
+            "Git could not inspect everything, so unfinished or local work may be hidden: {}",
+            warning.trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
 /// Runs `git` with `args` and returns trimmed stdout.
 pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     checked_git_output(&git_output(cwd, args)?, args)

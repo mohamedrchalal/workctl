@@ -98,6 +98,15 @@ pub struct DirtyWorktree {
     pub path: String,
 }
 
+/// Existing worktree that Git could not inspect completely, so it may hold unfinished work.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct UnreadableWorktree {
+    pub task_id: Option<String>,
+    pub branch: Option<String>,
+    pub path: String,
+    pub reason: String,
+}
+
 /// Active (`claimed` or `in_review`) task whose recorded `worktree_path` does not exist on disk.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct MissingActiveWorktree {
@@ -116,6 +125,7 @@ pub struct MissingActiveWorktree {
 pub struct WorktreeDiagnostics {
     pub prunable_done_worktrees: Vec<PrunableDoneWorktree>,
     pub dirty_worktrees: Vec<DirtyWorktree>,
+    pub unreadable_worktrees: Vec<UnreadableWorktree>,
     pub missing_active_worktrees: Vec<MissingActiveWorktree>,
 }
 
@@ -210,6 +220,8 @@ struct ObservedWorktree {
     entry: WorktreeEntry,
     exists_on_disk: bool,
     is_clean: Option<bool>,
+    /// Why Git could not tell whether it is clean.
+    unreadable: Option<String>,
     /// Whether it has the target branch, `main` or `master` checked out.
     is_protected: bool,
 }
@@ -242,7 +254,7 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
     let checkouts = observe(current_root, conn, &tasks, now);
     let raw_worktrees = list_worktrees(current_root)?;
     let primary_root = select_primary_root(&raw_worktrees, current_root);
-    let observed = observe_worktrees(raw_worktrees, &rules::target(Some(conn))?)?;
+    let observed = observe_worktrees(raw_worktrees, &rules::target(Some(conn))?);
     let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
     report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root);
     let mut report = evaluate_report(
@@ -314,18 +326,19 @@ fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf 
         .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
 }
 
-fn observe_worktrees(
-    entries: Vec<WorktreeEntry>,
-    target: &Target,
-) -> Result<Vec<ObservedWorktree>> {
+fn observe_worktrees(entries: Vec<WorktreeEntry>, target: &Target) -> Vec<ObservedWorktree> {
     let mut observed = Vec::with_capacity(entries.len());
     for entry in entries {
         let exists_on_disk = entry.path.is_dir();
-        let is_clean = if entry.is_prunable || !exists_on_disk || entry.head == WorktreeHead::Bare {
-            None
-        } else {
-            Some(is_worktree_clean_except_lease(&entry.path)?)
-        };
+        let (is_clean, unreadable) =
+            if entry.is_prunable || !exists_on_disk || entry.head == WorktreeHead::Bare {
+                (None, None)
+            } else {
+                match is_worktree_clean_except_lease(&entry.path) {
+                    Ok(clean) => (Some(clean), None),
+                    Err(error) => (None, Some(format!("{error:#}"))),
+                }
+            };
         observed.push(ObservedWorktree {
             is_protected: entry
                 .branch_name()
@@ -333,9 +346,10 @@ fn observe_worktrees(
             entry,
             exists_on_disk,
             is_clean,
+            unreadable,
         });
     }
-    Ok(observed)
+    observed
 }
 
 // @spec WCTL-DOC-002
@@ -460,6 +474,7 @@ fn diagnose_worktrees(
     let tasks_by_branch = index_tasks_by_branch(by_id);
     let mut prunable_done = BTreeSet::new();
     let mut dirty = BTreeSet::new();
+    let mut unreadable = BTreeSet::new();
 
     for observed in worktrees {
         let matched_task =
@@ -467,6 +482,15 @@ fn diagnose_worktrees(
         let path_str = observed.entry.path.to_string_lossy().into_owned();
         let branch = observed.entry.branch_name().map(ToOwned::to_owned);
 
+        if let Some(reason) = &observed.unreadable {
+            unreadable.insert(UnreadableWorktree {
+                task_id: matched_task.map(|task| task.id.clone()),
+                branch,
+                path: path_str,
+                reason: reason.clone(),
+            });
+            continue;
+        }
         if observed.is_clean == Some(false) {
             dirty.insert(DirtyWorktree {
                 task_id: matched_task.map(|task| task.id.clone()),
@@ -491,6 +515,7 @@ fn diagnose_worktrees(
     WorktreeDiagnostics {
         prunable_done_worktrees: prunable_done.into_iter().collect(),
         dirty_worktrees: dirty.into_iter().collect(),
+        unreadable_worktrees: unreadable.into_iter().collect(),
         missing_active_worktrees: missing_active,
     }
 }
@@ -831,6 +856,16 @@ fn append_worktree_findings(
             ),
         });
     }
+    for item in &worktrees.unreadable_worktrees {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Worktree,
+            code: "worktree_unreadable".to_owned(),
+            task_id: item.task_id.clone(),
+            path: Some(item.path.clone()),
+            detail: format!("worktree `{}`: {}", item.path, item.reason),
+        });
+    }
     for item in &worktrees.prunable_done_worktrees {
         findings.insert(DiagnosticFinding {
             severity: DiagnosticSeverity::Warning,
@@ -1102,6 +1137,7 @@ mod tests {
             },
             exists_on_disk: true,
             is_clean: Some(true),
+            unreadable: None,
             is_protected: false,
         };
         let report = evaluate_db(&conn, &[primary], NOW, &BTreeSet::new())?;
@@ -1210,6 +1246,7 @@ mod tests {
                 },
                 exists_on_disk: true,
                 is_clean: Some(true),
+                unreadable: None,
                 is_protected: false,
             },
             ObservedWorktree {
@@ -1222,6 +1259,7 @@ mod tests {
                 },
                 exists_on_disk: true,
                 is_clean: Some(false),
+                unreadable: None,
                 is_protected: false,
             },
         ];

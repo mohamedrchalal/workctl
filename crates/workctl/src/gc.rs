@@ -347,10 +347,16 @@ fn check_git_clean_and_merged(
     ctx: &EvalContext,
     branch: &str,
 ) -> Result<std::result::Result<String, String>> {
-    if !is_worktree_clean_except_lease(wt_path)? {
-        return Ok(Err(
-            "dirty working tree (uncommitted or untracked changes)".to_owned()
-        ));
+    match is_worktree_clean_except_lease(wt_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Ok(Err(
+                "dirty working tree (uncommitted or untracked changes)".to_owned()
+            ));
+        }
+        Err(error) => {
+            return Ok(Err(format!("working tree cannot be inspected: {error:#}")));
+        }
     }
     let tip = run_git(
         Some(&ctx.git_cwd),
