@@ -54,7 +54,8 @@ pub(super) fn dispatch(
         return error(405, "Only GET is supported");
     }
     match target {
-        "/" => asset(
+        "/favicon.svg" => asset("image/svg+xml", include_bytes!("assets/favicon.svg")),
+        "/" | "/?demo" => asset(
             "text/html; charset=utf-8",
             include_bytes!("assets/index.html"),
         ),
@@ -65,6 +66,43 @@ pub(super) fn dispatch(
         "/app.js" => asset(
             "text/javascript; charset=utf-8",
             include_bytes!("assets/app.js"),
+        ),
+        "/tokens.css" => asset(
+            "text/css; charset=utf-8",
+            include_bytes!("assets/tokens.css"),
+        ),
+        "/flow.js" => asset(
+            "text/javascript; charset=utf-8",
+            include_bytes!("assets/flow.js"),
+        ),
+        "/demo.js" => asset(
+            "text/javascript; charset=utf-8",
+            include_bytes!("assets/demo.js"),
+        ),
+        "/flow.css" => asset("text/css; charset=utf-8", include_bytes!("assets/flow.css")),
+        "/fonts/azeret-mono-latin-600-normal.woff2" => asset(
+            "font/woff2",
+            include_bytes!("assets/fonts/azeret-mono-latin-600-normal.woff2"),
+        ),
+        "/fonts/azeret-mono-latin-700-normal.woff2" => asset(
+            "font/woff2",
+            include_bytes!("assets/fonts/azeret-mono-latin-700-normal.woff2"),
+        ),
+        "/fonts/barlow-condensed-latin-700-normal.woff2" => asset(
+            "font/woff2",
+            include_bytes!("assets/fonts/barlow-condensed-latin-700-normal.woff2"),
+        ),
+        "/fonts/barlow-condensed-latin-800-normal.woff2" => asset(
+            "font/woff2",
+            include_bytes!("assets/fonts/barlow-condensed-latin-800-normal.woff2"),
+        ),
+        "/fonts/instrument-sans-latin-400-normal.woff2" => asset(
+            "font/woff2",
+            include_bytes!("assets/fonts/instrument-sans-latin-400-normal.woff2"),
+        ),
+        "/fonts/instrument-sans-latin-600-normal.woff2" => asset(
+            "font/woff2",
+            include_bytes!("assets/fonts/instrument-sans-latin-600-normal.woff2"),
         ),
         "/api/state" => api(context, None),
         path if path.starts_with("/api/tasks/") => match decode_id(&path["/api/tasks/".len()..]) {
