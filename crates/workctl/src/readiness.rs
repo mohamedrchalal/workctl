@@ -1,0 +1,1164 @@
+//! Single authoritative read-only readiness and blocker evaluator shared across
+//! `claim`, `ready`, `explain`, `summary`, and `dashboard`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use serde::Serialize;
+
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, table_exists};
+use crate::scope::find_all_scope_overlaps;
+
+/// Open integration lease row observed from `integration_leases`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenIntegrationLease {
+    pub task_id: String,
+    pub agent: String,
+    pub fence: i64,
+    pub task_fence: i64,
+    pub phase: String,
+    pub expires_at: i64,
+}
+
+/// Kind of active lease holding a conflicting scope or hotspot lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseKind {
+    Task,
+    Integration,
+}
+
+impl LeaseKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Integration => "integration",
+        }
+    }
+}
+
+/// Overall claimability classification for a task at a single observation epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessStatus {
+    Ready,
+    ExpiredReclaimable,
+    Blocked,
+    ActiveLease,
+    InReview,
+    Done,
+}
+
+impl ReadinessStatus {
+    const fn as_label(self) -> &'static str {
+        match self {
+            Self::Ready => "READY",
+            Self::ExpiredReclaimable => "EXPIRED-RECLAIMABLE",
+            Self::Blocked => "BLOCKED",
+            Self::ActiveLease => "ACTIVE-LEASE",
+            Self::InReview => "IN-REVIEW",
+            Self::Done => "DONE",
+        }
+    }
+
+    const fn as_snake(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::ExpiredReclaimable => "expired_reclaimable",
+            Self::Blocked => "blocked",
+            Self::ActiveLease => "active_lease",
+            Self::InReview => "in_review",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Overlapping glob pair between a target task and an active lease holder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ScopeOverlap {
+    pub task_scope: String,
+    pub conflicting_scope: String,
+}
+
+/// Authoritative blocker explaining why a task cannot currently be claimed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReadinessBlocker {
+    State {
+        state: String,
+        agent: Option<String>,
+        fence_token: Option<i64>,
+        lease_expires_at: Option<i64>,
+        lease_remaining_seconds: Option<i64>,
+        detail: String,
+    },
+    Dependency {
+        task_id: String,
+        state: String,
+        agent: Option<String>,
+        detail: String,
+    },
+    Scope {
+        task_id: String,
+        lease_kind: LeaseKind,
+        agent: Option<String>,
+        fence_token: i64,
+        lease_expires_at: i64,
+        lease_remaining_seconds: i64,
+        integration_phase: Option<String>,
+        overlaps: Vec<ScopeOverlap>,
+        detail: String,
+    },
+    Hotspot {
+        task_id: String,
+        lease_kind: LeaseKind,
+        agent: Option<String>,
+        fence_token: i64,
+        lease_expires_at: i64,
+        lease_remaining_seconds: i64,
+        integration_phase: Option<String>,
+        detail: String,
+    },
+}
+
+/// Complete read-only readiness evaluation for one task at a single observation epoch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskReadiness {
+    pub now_epoch: i64,
+    pub id: String,
+    pub segment: String,
+    pub title: String,
+    pub state: String,
+    pub status: ReadinessStatus,
+    pub claimable: bool,
+    pub expired: bool,
+    pub allow_hotspot: bool,
+    pub scope_paths: Vec<String>,
+    pub depends_on: Vec<String>,
+    pub agent: Option<String>,
+    pub fence_token: i64,
+    pub lease_expires_at: Option<i64>,
+    pub lease_remaining_seconds: Option<i64>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub blockers: Vec<ReadinessBlocker>,
+}
+
+/// Deterministic JSON envelope emitted by `workctl ready [--all] --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyReport {
+    pub now_epoch: i64,
+    pub include_all: bool,
+    pub tasks: Vec<TaskReadiness>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveHolder<'a> {
+    task: &'a TaskRecord,
+    lease_kind: LeaseKind,
+    agent: Option<&'a str>,
+    fence_token: i64,
+    expires_at: i64,
+    integration_phase: Option<&'a str>,
+}
+
+/// Returns `true` when `task` holds an active unexpired claim lease at `now`.
+// @spec WCTL-READY-001, WCTL-READY-003
+#[must_use]
+pub fn is_active_task_claim(task: &TaskRecord, now: i64) -> bool {
+    task.state == "claimed" && task.lease_expires_at.is_some_and(|exp| exp > now)
+}
+
+/// Loads open integration leases (`claimed`, `checking`, `verified`) without mutating the database.
+/// Returns an empty list if `integration_leases` does not exist yet.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegrationLease>> {
+    if !table_exists(conn, "integration_leases")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT task_id, agent, fence, task_fence, phase, expires_at
+         FROM integration_leases
+         WHERE phase IN ('claimed', 'checking', 'verified')
+         ORDER BY task_id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(OpenIntegrationLease {
+            task_id: row.get(0)?,
+            agent: row.get(1)?,
+            fence: row.get(2)?,
+            task_fence: row.get(3)?,
+            phase: row.get(4)?,
+            expires_at: row.get(5)?,
+        })
+    })?;
+    let mut open = Vec::new();
+    for row in rows {
+        open.push(row?);
+    }
+    Ok(open)
+}
+
+/// Evaluates readiness for all tasks in `conn` at the current system epoch second inside one snapshot.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn evaluate_queue(conn: &Connection) -> Result<(i64, Vec<TaskReadiness>)> {
+    let now = now_epoch_secs()?;
+    let evaluations = evaluate_queue_at(conn, now)?;
+    Ok((now, evaluations))
+}
+
+/// Evaluates readiness for all tasks in `conn` at `now` inside one consistent read snapshot.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn evaluate_queue_at(conn: &Connection, now: i64) -> Result<Vec<TaskReadiness>> {
+    in_read_snapshot(conn, || {
+        let tasks = list_tasks(conn)?;
+        let integrations = load_open_integration_leases(conn)?;
+        Ok(evaluate_all(&tasks, &integrations, now))
+    })
+}
+
+/// Evaluates readiness for one task by ID at the current system epoch second inside one snapshot.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn explain_task(conn: &Connection, id: &str) -> Result<TaskReadiness> {
+    explain_task_at(conn, id, now_epoch_secs()?)
+}
+
+/// Evaluates readiness for one task by ID at `now` inside one consistent read snapshot.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn explain_task_at(conn: &Connection, id: &str, now: i64) -> Result<TaskReadiness> {
+    let all = evaluate_queue_at(conn, now)?;
+    all.into_iter()
+        .find(|eval| eval.id == id)
+        .with_context(|| format!("task `{id}` not found"))
+}
+
+/// Evaluates all tasks deterministically ordered by `id ASC`.
+// @spec WCTL-READY-001, WCTL-READY-003
+#[must_use]
+pub fn evaluate_all(
+    tasks: &[TaskRecord],
+    integrations: &[OpenIntegrationLease],
+    now: i64,
+) -> Vec<TaskReadiness> {
+    let by_id: BTreeMap<&str, &TaskRecord> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let open_by_task: BTreeMap<&str, &OpenIntegrationLease> = integrations
+        .iter()
+        .map(|il| (il.task_id.as_str(), il))
+        .collect();
+    let holders = collect_active_holders(&by_id, &open_by_task, now);
+    by_id
+        .values()
+        .map(|task| evaluate_one(task, &by_id, &open_by_task, &holders, now))
+        .collect()
+}
+
+/// Evaluates a single task against the full queue snapshot at `now`.
+// @spec WCTL-READY-001, WCTL-READY-003
+#[must_use]
+pub fn evaluate_task(
+    task: &TaskRecord,
+    all_tasks: &[TaskRecord],
+    integrations: &[OpenIntegrationLease],
+    now: i64,
+) -> TaskReadiness {
+    let by_id: BTreeMap<&str, &TaskRecord> = all_tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let open_by_task: BTreeMap<&str, &OpenIntegrationLease> = integrations
+        .iter()
+        .map(|il| (il.task_id.as_str(), il))
+        .collect();
+    let holders = collect_active_holders(&by_id, &open_by_task, now);
+    evaluate_one(task, &by_id, &open_by_task, &holders, now)
+}
+
+pub(crate) fn in_read_snapshot<T>(
+    conn: &Connection,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if !conn.is_autocommit() {
+        return read();
+    }
+    let tx = conn.unchecked_transaction()?;
+    let value = read()?;
+    tx.commit()?;
+    Ok(value)
+}
+
+fn collect_active_holders<'a>(
+    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
+    open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
+    now: i64,
+) -> Vec<ActiveHolder<'a>> {
+    let mut holders = Vec::new();
+    for task in by_id.values() {
+        if let Some(holder) = active_holder_for_task(task, open_by_task, now) {
+            holders.push(holder);
+        }
+    }
+    holders
+}
+
+fn active_holder_for_task<'a>(
+    task: &'a TaskRecord,
+    open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
+    now: i64,
+) -> Option<ActiveHolder<'a>> {
+    if is_active_task_claim(task, now) {
+        let expires_at = task.lease_expires_at?;
+        return Some(ActiveHolder {
+            task,
+            lease_kind: LeaseKind::Task,
+            agent: task.agent.as_deref(),
+            fence_token: task.fence_token,
+            expires_at,
+            integration_phase: None,
+        });
+    }
+    let il = live_integration_for_task(task, open_by_task, now)?;
+    Some(ActiveHolder {
+        task,
+        lease_kind: LeaseKind::Integration,
+        agent: Some(il.agent.as_str()),
+        fence_token: il.fence,
+        expires_at: il.expires_at,
+        integration_phase: Some(il.phase.as_str()),
+    })
+}
+
+pub(crate) fn live_integration_for_task<'a>(
+    task: &TaskRecord,
+    open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
+    now: i64,
+) -> Option<&'a OpenIntegrationLease> {
+    if task.state != "in_review" {
+        return None;
+    }
+    let il = open_by_task.get(task.id.as_str()).copied()?;
+    let open_phase = matches!(il.phase.as_str(), "claimed" | "checking" | "verified");
+    if open_phase && il.task_fence == task.fence_token && il.expires_at > now {
+        Some(il)
+    } else {
+        None
+    }
+}
+
+fn evaluate_one(
+    task: &TaskRecord,
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    open_by_task: &BTreeMap<&str, &OpenIntegrationLease>,
+    holders: &[ActiveHolder<'_>],
+    now: i64,
+) -> TaskReadiness {
+    let expired = task.state == "claimed" && !is_active_task_claim(task, now);
+    let mut blockers = Vec::new();
+    let eligible_state = task.state == "ready" || expired;
+
+    if !eligible_state {
+        blockers.push(build_state_blocker(task, open_by_task, now));
+    }
+    if eligible_state || task.state == "blocked" {
+        append_dependency_blockers(task, by_id, &mut blockers);
+        append_lease_conflict_blockers(task, holders, now, &mut blockers);
+    }
+
+    let claimable = eligible_state && blockers.is_empty();
+    let status = classify_status(task, expired, claimable);
+    let lease_remaining_seconds = task
+        .lease_expires_at
+        .map(|exp| exp.saturating_sub(now).max(0));
+
+    TaskReadiness {
+        now_epoch: now,
+        id: task.id.clone(),
+        segment: task.segment.clone(),
+        title: task.title.clone(),
+        state: task.state.clone(),
+        status,
+        claimable,
+        expired,
+        allow_hotspot: task.allow_hotspot,
+        scope_paths: task.scope_paths.clone(),
+        depends_on: task.depends_on.clone(),
+        agent: task.agent.clone(),
+        fence_token: task.fence_token,
+        lease_expires_at: task.lease_expires_at,
+        lease_remaining_seconds,
+        branch: task.branch.clone(),
+        worktree_path: task.worktree_path.clone(),
+        blockers,
+    }
+}
+
+fn classify_status(task: &TaskRecord, expired: bool, claimable: bool) -> ReadinessStatus {
+    if claimable {
+        if expired {
+            return ReadinessStatus::ExpiredReclaimable;
+        }
+        return ReadinessStatus::Ready;
+    }
+    match task.state.as_str() {
+        "claimed" if !expired => ReadinessStatus::ActiveLease,
+        "in_review" => ReadinessStatus::InReview,
+        "done" => ReadinessStatus::Done,
+        _ => ReadinessStatus::Blocked,
+    }
+}
+
+fn build_state_blocker(
+    task: &TaskRecord,
+    open_by_task: &BTreeMap<&str, &OpenIntegrationLease>,
+    now: i64,
+) -> ReadinessBlocker {
+    match task.state.as_str() {
+        "claimed" => {
+            let ttl = task
+                .lease_expires_at
+                .map(|exp| exp.saturating_sub(now).max(0));
+            let agent = task.agent.as_deref().unwrap_or("-");
+            let ttl_text = ttl.map_or_else(|| "-".to_owned(), |secs| format!("{secs}s"));
+            ReadinessBlocker::State {
+                state: task.state.clone(),
+                agent: task.agent.clone(),
+                fence_token: Some(task.fence_token),
+                lease_expires_at: task.lease_expires_at,
+                lease_remaining_seconds: ttl,
+                detail: format!(
+                    "task has active lease held by {agent} (fence={}, ttl={ttl_text})",
+                    task.fence_token
+                ),
+            }
+        }
+        "in_review" => build_in_review_state_blocker(task, open_by_task, now),
+        "done" => ReadinessBlocker::State {
+            state: task.state.clone(),
+            agent: task.agent.clone(),
+            fence_token: Some(task.fence_token),
+            lease_expires_at: None,
+            lease_remaining_seconds: None,
+            detail: "task is already done".to_owned(),
+        },
+        "blocked" => ReadinessBlocker::State {
+            state: task.state.clone(),
+            agent: task.agent.clone(),
+            fence_token: Some(task.fence_token),
+            lease_expires_at: None,
+            lease_remaining_seconds: None,
+            detail: "task state is blocked; reopen before claiming".to_owned(),
+        },
+        other => ReadinessBlocker::State {
+            state: other.to_owned(),
+            agent: task.agent.clone(),
+            fence_token: Some(task.fence_token),
+            lease_expires_at: task.lease_expires_at,
+            lease_remaining_seconds: None,
+            detail: format!("task is in non-claimable state `{other}`"),
+        },
+    }
+}
+
+fn build_in_review_state_blocker(
+    task: &TaskRecord,
+    open_by_task: &BTreeMap<&str, &OpenIntegrationLease>,
+    now: i64,
+) -> ReadinessBlocker {
+    if let Some(il) = live_integration_for_task(task, open_by_task, now) {
+        let ttl = il.expires_at.saturating_sub(now).max(0);
+        return ReadinessBlocker::State {
+            state: task.state.clone(),
+            agent: Some(il.agent.clone()),
+            fence_token: Some(il.fence),
+            lease_expires_at: Some(il.expires_at),
+            lease_remaining_seconds: Some(ttl),
+            detail: format!(
+                "task is in_review under integration lease (phase={}, agent={}, fence={}, ttl={ttl}s)",
+                il.phase, il.agent, il.fence
+            ),
+        };
+    }
+    ReadinessBlocker::State {
+        state: task.state.clone(),
+        agent: task.agent.clone(),
+        fence_token: Some(task.fence_token),
+        lease_expires_at: None,
+        lease_remaining_seconds: None,
+        detail: "task is in_review awaiting integration".to_owned(),
+    }
+}
+
+fn append_dependency_blockers(
+    task: &TaskRecord,
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    blockers: &mut Vec<ReadinessBlocker>,
+) {
+    let unique_deps: BTreeSet<&str> = task.depends_on.iter().map(String::as_str).collect();
+    for dep_id in unique_deps {
+        match by_id.get(dep_id).copied() {
+            None => blockers.push(ReadinessBlocker::Dependency {
+                task_id: dep_id.to_owned(),
+                state: "missing".to_owned(),
+                agent: None,
+                detail: format!("dependency `{dep_id}` is missing"),
+            }),
+            Some(dep) if dep.state != "done" => blockers.push(ReadinessBlocker::Dependency {
+                task_id: dep.id.clone(),
+                state: dep.state.clone(),
+                agent: dep.agent.clone(),
+                detail: format!("dependency `{}` is {}", dep.id, dep.state),
+            }),
+            Some(_) => {}
+        }
+    }
+}
+
+fn append_lease_conflict_blockers(
+    task: &TaskRecord,
+    holders: &[ActiveHolder<'_>],
+    now: i64,
+    blockers: &mut Vec<ReadinessBlocker>,
+) {
+    for holder in holders {
+        if holder.task.id == task.id {
+            continue;
+        }
+        let ttl = holder.expires_at.saturating_sub(now).max(0);
+        let pairs = find_all_scope_overlaps(&task.scope_paths, &holder.task.scope_paths);
+        if !pairs.is_empty() {
+            blockers.push(build_scope_blocker(holder, ttl, pairs));
+        }
+        if task.allow_hotspot && holder.task.allow_hotspot {
+            blockers.push(build_hotspot_blocker(holder, ttl));
+        }
+    }
+}
+
+fn build_scope_blocker(
+    holder: &ActiveHolder<'_>,
+    ttl: i64,
+    pairs: Vec<(String, String)>,
+) -> ReadinessBlocker {
+    let overlaps: Vec<ScopeOverlap> = pairs
+        .into_iter()
+        .map(|(task_scope, conflicting_scope)| ScopeOverlap {
+            task_scope,
+            conflicting_scope,
+        })
+        .collect();
+    let pairs_desc = format_overlap_pairs(&overlaps);
+    let agent = holder.agent.unwrap_or("-");
+    let lease_label = holder.lease_kind.as_str();
+    let detail = format!(
+        "scope overlap with active {lease_label} lease on {} (agent={agent}, ttl={ttl}s): {pairs_desc}",
+        holder.task.id
+    );
+    ReadinessBlocker::Scope {
+        task_id: holder.task.id.clone(),
+        lease_kind: holder.lease_kind,
+        agent: holder.agent.map(str::to_owned),
+        fence_token: holder.fence_token,
+        lease_expires_at: holder.expires_at,
+        lease_remaining_seconds: ttl,
+        integration_phase: holder.integration_phase.map(str::to_owned),
+        overlaps,
+        detail,
+    }
+}
+
+fn build_hotspot_blocker(holder: &ActiveHolder<'_>, ttl: i64) -> ReadinessBlocker {
+    let agent = holder.agent.unwrap_or("-");
+    let lease_label = holder.lease_kind.as_str();
+    let detail = format!(
+        "hotspot lock held by active {lease_label} lease on {} (agent={agent}, ttl={ttl}s)",
+        holder.task.id
+    );
+    ReadinessBlocker::Hotspot {
+        task_id: holder.task.id.clone(),
+        lease_kind: holder.lease_kind,
+        agent: holder.agent.map(str::to_owned),
+        fence_token: holder.fence_token,
+        lease_expires_at: holder.expires_at,
+        lease_remaining_seconds: ttl,
+        integration_phase: holder.integration_phase.map(str::to_owned),
+        detail,
+    }
+}
+
+/// Formats overlapping scope glob pairs as `left <-> right, ...`.
+#[must_use]
+pub fn format_overlap_pairs(overlaps: &[ScopeOverlap]) -> String {
+    overlaps
+        .iter()
+        .map(|pair| format!("{} overlaps {}", pair.task_scope, pair.conflicting_scope))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Formats a concise authoritative rejection reason for `workctl claim`.
+// @spec WCTL-READY-001, WCTL-READY-003
+#[must_use]
+pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
+    let Some(first) = eval.blockers.first() else {
+        return format!("task `{}` is not claimable", eval.id);
+    };
+    match first {
+        ReadinessBlocker::State { state, agent, .. } => format!(
+            "task `{}` is not claimable (state=`{state}`, agent=`{}`)",
+            eval.id,
+            agent.as_deref().unwrap_or("-")
+        ),
+        ReadinessBlocker::Dependency { task_id, state, .. } if state == "missing" => {
+            format!("task `{}` depends on unknown task `{task_id}`", eval.id)
+        }
+        ReadinessBlocker::Dependency { task_id, state, .. } => {
+            format!(
+                "task `{}` blocked by dependency `{task_id}` (state=`{state}`)",
+                eval.id
+            )
+        }
+        ReadinessBlocker::Scope {
+            task_id,
+            lease_kind,
+            agent,
+            lease_remaining_seconds,
+            overlaps,
+            ..
+        } => {
+            let pair = overlaps.first().map_or_else(
+                || "scope overlap".to_owned(),
+                |ov| format!("{} overlaps {}", ov.task_scope, ov.conflicting_scope),
+            );
+            format!(
+                "scope conflict: `{}` blocked by active {} lease on `{task_id}` ({pair}, agent=`{}`, ttl={lease_remaining_seconds}s)",
+                eval.id,
+                lease_kind.as_str(),
+                agent.as_deref().unwrap_or("-")
+            )
+        }
+        ReadinessBlocker::Hotspot {
+            task_id,
+            lease_kind,
+            agent,
+            lease_remaining_seconds,
+            ..
+        } => format!(
+            "hotspot lock conflict: `{}` blocked by active {} hotspot lease on `{task_id}` (agent=`{}`, ttl={lease_remaining_seconds}s)",
+            eval.id,
+            lease_kind.as_str(),
+            agent.as_deref().unwrap_or("-")
+        ),
+    }
+}
+
+/// Formats `workctl ready [--all]` text output.
+/// When `include_all` is `false`, preserves the legacy claimable-only line format verbatim.
+// @spec WCTL-READY-002
+pub fn format_ready_text(tasks: &[TaskReadiness], include_all: bool) -> Result<String> {
+    if !include_all {
+        return format_claimable_only_text(tasks);
+    }
+    if tasks.is_empty() {
+        return Ok("No tasks registered.\n".to_owned());
+    }
+    let mut out = String::new();
+    for eval in tasks {
+        let hotspot = if eval.allow_hotspot { " [hotspot]" } else { "" };
+        writeln!(
+            out,
+            "{} | {} | segment={}{} | {} | scope={}",
+            eval.id,
+            eval.status.as_label(),
+            eval.segment,
+            hotspot,
+            eval.title,
+            eval.scope_paths.join(",")
+        )
+        .context("failed to format readiness row")?;
+        for blocker in &eval.blockers {
+            writeln!(out, "  blocker {}", format_blocker_line(blocker))
+                .context("failed to format blocker row")?;
+        }
+    }
+    Ok(out)
+}
+
+fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
+    let claimable: Vec<&TaskReadiness> = tasks.iter().filter(|eval| eval.claimable).collect();
+    if claimable.is_empty() {
+        return Ok("No ready tasks.\n".to_owned());
+    }
+    let mut out = String::new();
+    for eval in claimable {
+        let tag = if eval.expired {
+            "EXPIRED-RECLAIMABLE"
+        } else {
+            "READY"
+        };
+        let hotspot = if eval.allow_hotspot { " [hotspot]" } else { "" };
+        writeln!(
+            out,
+            "{} | {} | segment={}{} | {} | scope={}",
+            eval.id,
+            tag,
+            eval.segment,
+            hotspot,
+            eval.title,
+            eval.scope_paths.join(",")
+        )
+        .context("failed to format ready row")?;
+    }
+    Ok(out)
+}
+
+/// Formats a single-task readiness explanation for `workctl explain <ID>` / `workctl ready --task <ID>`.
+// @spec WCTL-READY-002
+pub fn format_explain_text(eval: &TaskReadiness) -> Result<String> {
+    let mut out = String::new();
+    let deps = if eval.depends_on.is_empty() {
+        "-".to_owned()
+    } else {
+        eval.depends_on.join(", ")
+    };
+    let lease_ttl = match (eval.state.as_str(), eval.lease_remaining_seconds) {
+        ("claimed", Some(secs)) if !eval.expired => format!("{secs}s"),
+        ("claimed", _) => "EXPIRED".to_owned(),
+        _ => "-".to_owned(),
+    };
+    writeln!(out, "Task: {} — {}", eval.id, eval.title)?;
+    writeln!(out, "  segment:       {}", eval.segment)?;
+    writeln!(out, "  state:         {}", eval.state)?;
+    writeln!(out, "  status:        {}", eval.status.as_snake())?;
+    writeln!(out, "  claimable:     {}", eval.claimable)?;
+    writeln!(out, "  expired:       {}", eval.expired)?;
+    writeln!(out, "  allow_hotspot: {}", eval.allow_hotspot)?;
+    writeln!(out, "  scope_paths:   {}", eval.scope_paths.join(", "))?;
+    writeln!(out, "  depends_on:    {deps}")?;
+    writeln!(
+        out,
+        "  agent:         {}",
+        eval.agent.as_deref().unwrap_or("-")
+    )?;
+    writeln!(out, "  fence_token:   {}", eval.fence_token)?;
+    writeln!(out, "  lease_ttl:     {lease_ttl}")?;
+    writeln!(
+        out,
+        "  branch:        {}",
+        eval.branch.as_deref().unwrap_or("-")
+    )?;
+    writeln!(
+        out,
+        "  worktree_path: {}",
+        eval.worktree_path.as_deref().unwrap_or("-")
+    )?;
+    writeln!(out, "Blockers ({}):", eval.blockers.len())?;
+    if eval.blockers.is_empty() {
+        writeln!(out, "  (none — immediately claimable)")?;
+    } else {
+        for blocker in &eval.blockers {
+            writeln!(out, "  - {}", format_blocker_line(blocker))?;
+        }
+    }
+    Ok(out)
+}
+
+fn format_blocker_line(blocker: &ReadinessBlocker) -> String {
+    match blocker {
+        ReadinessBlocker::State { detail, .. } => format!("[state] {detail}"),
+        ReadinessBlocker::Dependency {
+            task_id,
+            state,
+            agent,
+            ..
+        } => {
+            let holder = agent
+                .as_deref()
+                .map_or_else(String::new, |name| format!(", agent={name}"));
+            format!("[dependency] {task_id} (state={state}{holder})")
+        }
+        ReadinessBlocker::Scope {
+            task_id,
+            lease_kind,
+            agent,
+            fence_token,
+            lease_remaining_seconds,
+            integration_phase,
+            overlaps,
+            ..
+        } => {
+            let phase = integration_phase
+                .as_deref()
+                .map_or_else(String::new, |p| format!(", phase={p}"));
+            format!(
+                "[scope] {task_id} (lease={}, agent={}, fence={fence_token}{phase}, ttl={lease_remaining_seconds}s): {}",
+                lease_kind.as_str(),
+                agent.as_deref().unwrap_or("-"),
+                format_overlap_pairs(overlaps)
+            )
+        }
+        ReadinessBlocker::Hotspot {
+            task_id,
+            lease_kind,
+            agent,
+            fence_token,
+            lease_remaining_seconds,
+            integration_phase,
+            ..
+        } => {
+            let phase = integration_phase
+                .as_deref()
+                .map_or_else(String::new, |p| format!(", phase={p}"));
+            format!(
+                "[hotspot] {task_id} (lease={}, agent={}, fence={fence_token}{phase}, ttl={lease_remaining_seconds}s)",
+                lease_kind.as_str(),
+                agent.as_deref().unwrap_or("-")
+            )
+        }
+    }
+}
+
+/// Formats `workctl ready [--all] --json` output deterministically.
+// @spec WCTL-READY-002
+pub fn format_ready_json(
+    tasks: Vec<TaskReadiness>,
+    now_epoch: i64,
+    include_all: bool,
+) -> Result<String> {
+    let filtered = if include_all {
+        tasks
+    } else {
+        tasks.into_iter().filter(|eval| eval.claimable).collect()
+    };
+    let report = ReadyReport {
+        now_epoch,
+        include_all,
+        tasks: filtered,
+    };
+    let mut rendered = serde_json::to_string_pretty(&report)?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+/// Formats `workctl explain <ID> --json` / `workctl ready --task <ID> --json` deterministically.
+// @spec WCTL-READY-002
+pub fn format_explain_json(eval: &TaskReadiness) -> Result<String> {
+    let mut rendered = serde_json::to_string_pretty(eval)?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewTaskSpec, add_task, init_schema};
+    use crate::integration;
+    use rusqlite::params;
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn open_test_db() -> Result<Connection> {
+        let conn = Connection::open_in_memory()?;
+        init_schema(&conn)?;
+        integration::init_schema(&conn)?;
+        Ok(conn)
+    }
+
+    fn seed(
+        conn: &mut Connection,
+        id: &str,
+        scopes: &[&str],
+        deps: &[&str],
+        hotspot: bool,
+    ) -> Result<()> {
+        add_task(
+            conn,
+            &NewTaskSpec {
+                id: id.to_owned(),
+                segment: "workctl".to_owned(),
+                title: format!("Task {id}"),
+                scope_paths: scopes.iter().copied().map(str::to_owned).collect(),
+                depends_on: deps.iter().copied().map(str::to_owned).collect(),
+                allow_hotspot: hotspot,
+            },
+        )
+    }
+
+    fn set_claimed(
+        conn: &Connection,
+        id: &str,
+        agent: &str,
+        fence: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE tasks
+             SET state = 'claimed', agent = ?1, fence_token = ?2, lease_expires_at = ?3
+             WHERE id = ?4",
+            params![agent, fence, expires_at, id],
+        )?;
+        Ok(())
+    }
+
+    fn set_in_review_with_lease(
+        conn: &Connection,
+        id: &str,
+        task_fence: i64,
+        reviewer: &str,
+        review_fence: i64,
+        phase: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE tasks SET state = 'in_review', fence_token = ?1 WHERE id = ?2",
+            params![task_fence, id],
+        )?;
+        conn.execute(
+            "INSERT INTO integration_leases (
+                task_id, agent, fence, task_fence, source_branch, source_oid,
+                base_oid, candidate_oid, expires_at, phase, attempt
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'src', 'base', 'cand', ?6, ?7, 1)",
+            params![
+                id,
+                reviewer,
+                review_fence,
+                task_fence,
+                format!("task/{}", id.to_lowercase()),
+                expires_at,
+                phase
+            ],
+        )?;
+        Ok(())
+    }
+
+    // @spec WCTL-READY-001, WCTL-READY-002
+    #[test]
+    fn truly_ready_task_reports_claimable_with_empty_blockers() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-DONE", &["crates/done/**"], &[], false)?;
+        conn.execute("UPDATE tasks SET state = 'done' WHERE id = 'T-DONE'", [])?;
+        seed(
+            &mut conn,
+            "T-READY",
+            &["crates/workctl/**"],
+            &["T-DONE"],
+            false,
+        )?;
+
+        let eval = explain_task_at(&conn, "T-READY", NOW)?;
+        assert!(eval.claimable);
+        assert!(!eval.expired);
+        assert_eq!(eval.status, ReadinessStatus::Ready);
+        assert_eq!(eval.blockers, Vec::new());
+        Ok(())
+    }
+
+    // @spec WCTL-READY-001, WCTL-READY-002
+    #[test]
+    fn incomplete_and_missing_dependencies_report_exact_blocker_ids_and_states() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-DEP-A", &["crates/a/**"], &[], false)?;
+        set_claimed(&conn, "T-DEP-A", "worker-a", 1, NOW + 300)?;
+        seed(&mut conn, "T-DEP-B", &["crates/b/**"], &[], false)?;
+        conn.execute(
+            "UPDATE tasks SET state = 'in_review' WHERE id = 'T-DEP-B'",
+            [],
+        )?;
+        seed(
+            &mut conn,
+            "T-TARGET",
+            &["crates/target/**"],
+            &["T-DEP-B", "T-MISSING", "T-DEP-A"],
+            false,
+        )?;
+
+        let eval = explain_task_at(&conn, "T-TARGET", NOW)?;
+        assert!(!eval.claimable);
+        assert_eq!(eval.status, ReadinessStatus::Blocked);
+        assert_eq!(eval.blockers.len(), 3);
+        // Sorted deterministically by dependency task ID.
+        assert_eq!(
+            eval.blockers,
+            vec![
+                ReadinessBlocker::Dependency {
+                    task_id: "T-DEP-A".to_owned(),
+                    state: "claimed".to_owned(),
+                    agent: Some("worker-a".to_owned()),
+                    detail: "dependency `T-DEP-A` is claimed".to_owned(),
+                },
+                ReadinessBlocker::Dependency {
+                    task_id: "T-DEP-B".to_owned(),
+                    state: "in_review".to_owned(),
+                    agent: None,
+                    detail: "dependency `T-DEP-B` is in_review".to_owned(),
+                },
+                ReadinessBlocker::Dependency {
+                    task_id: "T-MISSING".to_owned(),
+                    state: "missing".to_owned(),
+                    agent: None,
+                    detail: "dependency `T-MISSING` is missing".to_owned(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    // @spec WCTL-READY-001, WCTL-READY-002
+    #[test]
+    fn active_scope_lease_blocks_with_holder_overlaps_and_ttl() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(
+            &mut conn,
+            "T-HOLD",
+            &["crates/workctl/**", "docs/intent/workctl/**"],
+            &[],
+            true,
+        )?;
+        set_claimed(&conn, "T-HOLD", "builder-1", 2, NOW + 900)?;
+        seed(
+            &mut conn,
+            "T-SCOPE",
+            &["crates/workctl/src/*.rs", "docs/intent/workctl/**"],
+            &[],
+            false,
+        )?;
+
+        let scope_eval = explain_task_at(&conn, "T-SCOPE", NOW)?;
+        assert!(!scope_eval.claimable);
+        assert_eq!(scope_eval.status, ReadinessStatus::Blocked);
+        assert_eq!(
+            scope_eval.blockers,
+            vec![ReadinessBlocker::Scope {
+                task_id: "T-HOLD".to_owned(),
+                lease_kind: LeaseKind::Task,
+                agent: Some("builder-1".to_owned()),
+                fence_token: 2,
+                lease_expires_at: NOW + 900,
+                lease_remaining_seconds: 900,
+                integration_phase: None,
+                overlaps: vec![
+                    ScopeOverlap {
+                        task_scope: "crates/workctl/src/*.rs".to_owned(),
+                        conflicting_scope: "crates/workctl/**".to_owned(),
+                    },
+                    ScopeOverlap {
+                        task_scope: "docs/intent/workctl/**".to_owned(),
+                        conflicting_scope: "docs/intent/workctl/**".to_owned(),
+                    },
+                ],
+                detail: "scope overlap with active task lease on T-HOLD (agent=builder-1, ttl=900s): crates/workctl/src/*.rs overlaps crates/workctl/**, docs/intent/workctl/** overlaps docs/intent/workctl/**".to_owned(),
+            }]
+        );
+        Ok(())
+    }
+
+    // @spec WCTL-READY-001, WCTL-READY-002
+    #[test]
+    fn active_hotspot_lease_blocks_disjoint_hotspot_task_with_holder_and_ttl() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-HOLD", &["crates/workctl/**"], &[], true)?;
+        set_claimed(&conn, "T-HOLD", "builder-1", 2, NOW + 900)?;
+        seed(&mut conn, "T-HOTSPOT", &["Cargo.toml"], &[], true)?;
+
+        let hotspot_eval = explain_task_at(&conn, "T-HOTSPOT", NOW)?;
+        assert!(!hotspot_eval.claimable);
+        assert_eq!(hotspot_eval.status, ReadinessStatus::Blocked);
+        assert_eq!(
+            hotspot_eval.blockers,
+            vec![ReadinessBlocker::Hotspot {
+                task_id: "T-HOLD".to_owned(),
+                lease_kind: LeaseKind::Task,
+                agent: Some("builder-1".to_owned()),
+                fence_token: 2,
+                lease_expires_at: NOW + 900,
+                lease_remaining_seconds: 900,
+                integration_phase: None,
+                detail:
+                    "hotspot lock held by active task lease on T-HOLD (agent=builder-1, ttl=900s)"
+                        .to_owned(),
+            }]
+        );
+        Ok(())
+    }
+
+    // @spec WCTL-READY-001, WCTL-READY-003
+    #[test]
+    fn active_integration_lease_blocks_overlapping_scope_and_hotspot_until_expired_or_closed()
+    -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-REV", &["crates/canon/**"], &[], true)?;
+        set_in_review_with_lease(&conn, "T-REV", 1, "integrator-1", 4, "checking", NOW + 450)?;
+
+        seed(&mut conn, "T-NEXT", &["crates/canon/src/**"], &[], false)?;
+        seed(&mut conn, "T-HOT", &["AGENTS.md"], &[], true)?;
+
+        let next_eval = explain_task_at(&conn, "T-NEXT", NOW)?;
+        assert!(!next_eval.claimable);
+        assert!(matches!(
+            next_eval.blockers.as_slice(),
+            [ReadinessBlocker::Scope {
+                task_id,
+                lease_kind: LeaseKind::Integration,
+                agent: Some(agent),
+                fence_token: 4,
+                lease_remaining_seconds: 450,
+                integration_phase: Some(phase),
+                ..
+            }] if task_id == "T-REV" && agent == "integrator-1" && phase == "checking"
+        ));
+
+        let hot_eval = explain_task_at(&conn, "T-HOT", NOW)?;
+        assert!(!hot_eval.claimable);
+        assert!(matches!(
+            hot_eval.blockers.as_slice(),
+            [ReadinessBlocker::Hotspot {
+                task_id,
+                lease_kind: LeaseKind::Integration,
+                agent: Some(agent),
+                lease_remaining_seconds: 450,
+                ..
+            }] if task_id == "T-REV" && agent == "integrator-1"
+        ));
+
+        // At exact expiry timestamp (expires_at <= now), integration lease no longer blocks.
+        let at_expiry = explain_task_at(&conn, "T-NEXT", NOW + 450)?;
+        assert!(at_expiry.claimable);
+        assert_eq!(at_expiry.blockers, Vec::new());
+        let hot_at_expiry = explain_task_at(&conn, "T-HOT", NOW + 450)?;
+        assert!(hot_at_expiry.claimable);
+        assert_eq!(hot_at_expiry.blockers, Vec::new());
+        Ok(())
+    }
+
+    // @spec WCTL-READY-003
+    #[test]
+    fn expired_conflicting_task_lease_does_not_falsely_block_ready_task() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-EXP", &["crates/shared/**"], &[], true)?;
+        set_claimed(&conn, "T-EXP", "zombie-agent", 1, NOW)?;
+
+        seed(&mut conn, "T-READY", &["crates/shared/**"], &[], true)?;
+
+        let ready_eval = explain_task_at(&conn, "T-READY", NOW)?;
+        assert!(ready_eval.claimable);
+        assert_eq!(ready_eval.blockers, Vec::new());
+
+        let exp_eval = explain_task_at(&conn, "T-EXP", NOW)?;
+        assert!(exp_eval.claimable);
+        assert!(exp_eval.expired);
+        assert_eq!(exp_eval.status, ReadinessStatus::ExpiredReclaimable);
+        assert_eq!(exp_eval.blockers, Vec::new());
+        Ok(())
+    }
+
+    // @spec WCTL-READY-002
+    #[test]
+    fn legacy_database_without_integration_leases_table_evaluates_cleanly() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        init_schema(&conn)?;
+        seed(&mut conn, "T-LEGACY", &["crates/workctl/**"], &[], false)?;
+
+        let all = evaluate_queue_at(&conn, NOW)?;
+        assert_eq!(all.len(), 1);
+        assert!(all[0].claimable);
+        assert_eq!(all[0].blockers, Vec::new());
+        Ok(())
+    }
+}

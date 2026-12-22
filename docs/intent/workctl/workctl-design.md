@@ -1,0 +1,166 @@
+# `workctl` Low-Level Design (LLD)
+
+## Windows operator readiness boundary
+
+The [operator quickstart](../../operators/quickstart.md) connects the existing
+Rust CLI, segment intent, task coordination and recovery guidance. The PowerShell
+`scripts/operator-preflight.ps1` helper is administrative path inventory, not a
+second production control plane. It requires PowerShell 7, resolves only native
+applications on PATH (or explicit tool overrides), observes file and directory
+availability, and hashes the explicitly supplied compiled CLI. It does not launch
+any tool or CLI command, inspect credentials, create roots, open databases,
+contact services, or install/build/download anything. JSON and exit status
+describe path observations only; executable validity, tool versions, engine/model
+readiness and production acceptance remain unverified.
+
+Cold backup/restore is a manual operator guide. It requires all writers to be
+quiescent, retains present SQLite WAL/SHM sidecars as a set, inventories external
+artifacts and restores into a fresh directory with hash checks. Logical canon or
+research snapshots are separate exports, not complete workflow recovery images.
+
+`workctl` enforces multi-agent workstream isolation, fenced worktree leases, Hotspot file protection, authoritative read-only readiness evaluation, read-only ledger/worktree/lease diagnostics, read-only event timeline and throughput queries, `@spec` linkage verification, and cross-worktree Cargo build serialization for the `example-project` repository. Operators inspect the shared queue through `workctl ready`, `workctl explain`, `workctl summary`, `workctl dashboard`, `workctl doctor`, and `workctl timeline`.
+
+## Opt-in seam verification
+
+The `seams` nextest profile selects the default-feature workspace except the
+two named slow cases. The filter pairs exact test names
+with the exact integration binary ID. Default and CI behavior stay unchanged.
+The [operator procedure](../../operators/seam-tests.md) first compares full
+nextest JSON inventories through the shared `workctl exec-build` lock. This
+detects filter drift and preserves the injected balance tests. Discovery only
+lists tests. This profile offers no process sandbox or live qualification.
+
+## Storage & Concurrency
+- Shared SQLite WAL database at `<git-common-dir>/workctl.db` (`tasks` and append-only `events` tables).
+- All state mutations execute inside `BEGIN IMMEDIATE` transactions with a busy timeout.
+- Monotonic `fence_token` prevents zombie worktrees from committing after lease expiration and reclaim.
+- Review bounce-backs transition `in_review` (or `blocked`) tasks back to `ready` via `workctl reopen`, clearing `agent` and `lease_expires_at` while preserving `fence_token`, `branch`, and `worktree_path` so the next `claim` reuses the existing worktree with a fresh incremented `fence_token`.
+- Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
+- Build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
+
+## Checkout-isolated Cargo build targets
+
+`workctl` binds Cargo build outputs to the active checkout's canonical root path whenever it spawns verification (`workctl integrate verify`) or locked build commands (`workctl exec-build`):
+
+- By default, the checkout base target directory is `<canonical-checkout-root>/target` (stripped of Windows `\\?\` verbatim prefixes so Cargo, linkers, and shell runners accept the path cleanly).
+- When `WORKCTL_CARGO_TARGET_ROOT` is set to a non-empty directory, the checkout base target directory is `<canonical-shared-root>/<sanitized-leaf>-<fnv1a64-hex>`, where the 64-bit FNV-1a hash is computed over the canonical checkout root path (case-folded on Windows, case-sensitive on Unix). Two distinct worktrees always map to distinct directories even if they share a leaf name or share `WORKCTL_CARGO_TARGET_ROOT`, while repeated runs in the same checkout deterministically reuse that checkout's incremental cache.
+- `workctl integrate verify` always exports the checkout base target directory as `CARGO_TARGET_DIR` to every spawned `just` verification subprocess, overriding any ambient `CARGO_TARGET_DIR` (as well as global Cargo configuration) and recording `cargo_target_dir` in verification audit event JSON alongside the existing fields.
+- `workctl exec-build` preserves an ambient `CARGO_TARGET_DIR` only when it resolves to the active checkout's base target directory or a subdirectory within it; otherwise (unset, blank, relative path escaping the target root, another worktree's target directory, or an external shared directory) `exec-build` overrides `CARGO_TARGET_DIR` with the active checkout's base target directory.
+
+## Local integration
+
+Integrators sharing a Git common directory can review different tasks at the same time. A separate per-task lease pins the reviewed task revision and fence, candidate commit, current local main commit, owner, expiry and a monotonically increasing integration fence. Claim, renewal, release and verified publication are recorded in the task history. The candidate must contain the submission and the captured base. Concurrent checks use independent clean worktrees and the existing Cargo build lock.
+
+`workctl finish` records the submitted branch tip in the task history. For submissions made with older clients, the queue preserves the earliest recorded review tip, or pins the current tip on first review access if there is no historical revision. Moving a pinned branch requires reopening and resubmitting the task.
+
+`workctl integrate verify` runs the repository's `just check` and `just test` on the pinned candidate with the checkout's isolated `CARGO_TARGET_DIR` exported to every subprocess, verifies its checkout before and after each command, and records `cargo_target_dir` in the verification audit events. The newest verification attempt owns the result. Starting another attempt invalidates the previous receipt.
+
+Publication admits a verified live lease under a SQLite writer lock. A local Git ref transaction checks the submitted branch and expected main commit while advancing main and recording a pending checkout. When main is checked out, the publisher updates its files and index before recording completion in the queue. A retry resumes from the pending checkout or an already-landed commit. Conflicting local edits remain available for the operator to resolve. A failed Git ref comparison leaves the task in review.
+
+The queue coordinates trusted integrators who share this repository's Git common directory and SQLite database. Independent clones have independent queues. The `--agent` name identifies a participant in the audit history. Assignment of publication authority remains an operator decision.
+
+## Worktree garbage collection
+
+`workctl gc-worktrees [--apply]` reclaims completed sibling task worktrees and their merged local `task/*` branches without risking active, unreviewed, dirty, or unmerged work.
+
+- Default execution (without `--apply`) operates strictly read-only: it opens `workctl.db` in read-only query mode (when present), enumerates worktrees via `git worktree list --porcelain -z`, inspects working-tree status via `git status --porcelain=v1 -z`, checks merge ancestry via `git merge-base --is-ancestor`, and prints every eligible and skipped worktree with its exact skip reason while making zero filesystem, Git, or database mutations.
+- A worktree is eligible for removal only when every safety invariant holds: it is a linked (non-primary) unlocked non-prunable worktree, it is not the active current working tree and not checked out on `main` or `master`, its checked-out `task/<slug>` branch matches a registered task in `workctl.db` with `state = 'done'`, that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`, its working tree has no uncommitted or untracked changes other than `.worktree-lease.json`, and its branch commit is already an ancestor of `refs/heads/main`.
+- Apply mode (`--apply`) removes `.worktree-lease.json` if present, removes the worktree via `git worktree remove <path>` (without `--force`), deletes the merged local branch via `git branch -d <branch>`, appends a `worktree_gc` event to `events` inside `BEGIN IMMEDIATE` recording the removed path and branch, and runs `git worktree prune` once at the end if any worktrees were removed.
+
+## Authoritative readiness & blocker explanations
+
+A single shared evaluator in `readiness.rs` determines task claimability and blocker explanations for `workctl claim`, `workctl ready`, `workctl explain`, `workctl summary`, and `workctl dashboard`, so all surfaces agree 1-to-1 at a single observation epoch second `now`.
+
+A task is claimable if and only if all four invariants hold:
+- **Task state & own lease**: `state = 'ready'`, or `state = 'claimed'` with an expired lease (`lease_expires_at IS NULL OR lease_expires_at <= now`, tagged `EXPIRED-RECLAIMABLE`). Tasks in `claimed` (with `lease_expires_at > now`), `in_review`, `done`, or `blocked` are not claimable.
+- **Unsatisfied dependencies**: every task ID listed in `depends_on` exists in `tasks` and has `state = 'done'`. Any missing or non-`done` dependency produces a `dependency` blocker naming the upstream task ID, its current state (`missing` when absent), and current holder agent (if any).
+- **Overlapping active scope leases**: no other task with an active unexpired task lease (`state = 'claimed'` and `lease_expires_at > now`) or active open integration lease (`state = 'in_review'`, matching `task_fence`, `phase IN ('claimed', 'checking', 'verified')`, and `expires_at > now`) has `scope_paths` overlapping the target task's `scope_paths`. Each conflict produces a `scope` blocker listing the conflicting task ID, lease kind (`task` or `integration`), holder agent, fence, remaining TTL in seconds, integration phase (when applicable), and every overlapping `(task_scope, conflicting_scope)` glob pair. Expired, closed (`released`/`published`), or stale integration leases never block.
+- **Hotspot lock contention**: when the target task has `allow_hotspot = true`, no other task with `allow_hotspot = true` may hold an active unexpired task lease or active open integration lease. Contention produces a `hotspot` blocker listing the conflicting task ID, lease kind, holder agent, fence, and remaining TTL in seconds.
+
+Read-only CLI commands expose this evaluator without mutating `workctl.db`, creating a missing database, acquiring write locks, expiring leases, or provisioning worktrees (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` inside one consistent read snapshot):
+- `workctl ready`: preserves the compact claimable-only text listing (`READY` / `EXPIRED-RECLAIMABLE`).
+- `workctl ready --all`: lists every registered task ordered by ID with claimability classification and indented blocker details.
+- `workctl ready --task <ID>` and `workctl explain <ID>`: explain one task's full readiness classification and all active blockers.
+- `--json` on `workctl ready` or `workctl explain`: emits deterministic JSON sorted by task ID, blocker identity, and overlapping glob pairs. Missing optional tables (such as `integration_leases`) are treated as empty without schema migration.
+
+## Compact multi-agent summary
+
+`workctl summary` prints a read-only dashboard for operators watching several agents at once. It reads tasks and integration leases and writes four sections. It does not update task rows, integration leases, or the event log.
+
+- `states` reports how many tasks are in `ready`, `claimed`, `in_review`, `done`, and `blocked`, then a total of those counts.
+- `lease` lists every active task lease: `state = claimed` and `lease_expires_at` strictly after the current epoch second. Each row shows the task id, agent, fence token, remaining TTL in seconds, branch, and worktree path. A missing agent, branch, or worktree path is printed as `-`.
+- `integrate` lists every open integration lease whose phase is `claimed`, `checking`, or `verified`. Each row shows the task id, agent, integration fence, phase, and remaining TTL in seconds. When `expires_at` is at or before the current epoch second, the TTL is `EXPIRED`. Released and published leases are omitted. A missing `integration_leases` table yields an empty section.
+- `queue` lists the claimable ready queue using the same authoritative evaluator as `workctl ready` and `workctl claim`: the task is `ready` or its claim lease has expired, every dependency is `done`, its scope does not overlap an active task or open integration lease, and (when `allow_hotspot = true`) no other hotspot task holds an active lease. Rows are tagged `READY` or `EXPIRED-RECLAIMABLE` and include the segment and title.
+
+Rows in `lease`, `integrate`, and `queue` are ordered by task id ascending. An empty `lease`, `integrate`, or `queue` section prints a single `(none)` row. State counts stay on one line even when every count is zero.
+
+```
+states | ready=1 | claimed=1 | in_review=0 | done=0 | blocked=0 | total=2
+lease | T-058 | agent=grok-builder | fence=1 | ttl=1200s | branch=task/t-058 | worktree=../wt-t-058
+integrate | (none)
+queue | T-059 | READY | segment=canon | Record the ledger
+```
+
+## Human supervisor dashboard
+
+Each on-disk dashboard test reserves its own empty directory with an exclusive creation operation. Process identifiers can repeat between runs. A collision advances to a different candidate, leaving the existing database and lock untouched. The owning fixture releases its files after the database and lock handles close.
+
+Tasks in the `blocked` state keep the dependency, scope and hotspot reasons supplied by the shared readiness evaluator in both queue and detail views. The existing state field conveys the state restriction, and the existing blocker schema carries additional reasons without recomputing admission rules.
+
+`workctl dashboard --bind 127.0.0.1:4317` serves an embedded local web application and a read-only JSON view of the shared ledger. Each refresh opens the existing database read-only and reads one consistent transaction. Task claimability uses the queue's existing dependency and scope rules with one observation time. The view includes task and integration fencing, remaining lease time, blocking dependencies and scopes, recent events, and per-task history. The build lock is observed through the existing OS lock without claiming build ownership.
+
+The supervisor can switch between the task board, agent and scope view, and activity stream. Search and filters apply to live data. A task drawer shows its owner, dependency links, scope globs, worktree, submission summary and audit history. Expired leases, blocked work and reviews awaiting an integrator receive visible attention. Completed work stays available through the board and search. Connection errors retain the last successful view with a stale indicator. The application polls every five seconds while visible.
+
+The server binds only to loopback, accepts read requests only, validates local host/origin headers, and serves embedded assets with a restrictive content policy. It performs no schema migration, task mutation or provider calls.
+
+The interface uses the Chiaroscuro Telemetry dark palette, square geometry and shadowless surfaces. Assets and font fallbacks are local; no external font or script request is required.
+
+## Read-only workspace & ledger diagnostics (`workctl doctor`)
+
+`workctl doctor [--json] [--strict]` performs a strictly read-only health audit across the shared SQLite task ledger and Git worktree topology without mutating `workctl.db`, creating missing database files, running schema migrations, creating or deleting worktrees, or acquiring SQLite or Cargo build write locks.
+
+- **Read-only snapshot**: Opens `<git-common-dir>/workctl.db` via `SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only = ON`, reading tasks and open integration leases (`integration_leases`, treated as empty when absent) inside one consistent read snapshot at a single observation epoch `now`.
+- **Dependency DAG integrity** (`dag`, error-severity findings):
+  - `missing_dependencies`: declared `depends_on` task IDs that do not exist in `tasks`.
+  - `dependency_cycles`: cycles in the `task -> depends_on` directed graph detected via deterministic three-color DFS over sorted task IDs and sorted edges, canonicalized by rotating each cycle to its lexicographically smallest task ID and closing the loop (`[T-A, T-B, T-A]`).
+  - `done_with_incomplete_dependencies`: tasks in state `done` whose existing declared dependency is not in state `done`.
+- **Worktree hygiene** (`worktrees`):
+  - Inspects `git worktree list --porcelain -z` and cross-references linked and primary checkouts against task rows (matching by branch name or recorded `worktree_path`).
+  - `prunable_done_worktrees` (warning): existing, unlocked, non-prunable linked worktrees belonging to `done` tasks whose working tree has no uncommitted or untracked changes other than `.worktree-lease.json`.
+  - `dirty_worktrees` (warning): existing non-bare, non-prunable worktrees with uncommitted, staged, or untracked changes other than `.worktree-lease.json`.
+  - `missing_active_worktrees` (error): `claimed` or `in_review` tasks whose recorded `worktree_path` does not exist on disk as a directory.
+- **Lease & review health** (`leases`, warning-severity findings):
+  - `expired_claimed_leases`: `claimed` tasks whose claim lease has expired (`lease_expires_at IS NULL OR lease_expires_at <= now`), paired with their authoritative `reclaimable` status from `readiness.rs`.
+  - `unintegrated_in_review_tasks`: `in_review` tasks without an active unexpired open integration lease matching their current `fence_token`.
+  - `expired_integration_leases`: open integration leases (`phase IN ('claimed', 'checking', 'verified')`) whose `expires_at <= now`.
+- **Deterministic reporting & strict exit contract**:
+  - Every section and finding list is deterministically sorted using `BTreeMap`/`BTreeSet`.
+  - `DoctorReport` exposes `now_epoch`, `healthy` (`error_count == 0 && warning_count == 0`), `error_count`, `warning_count`, structured `dag`, `worktrees`, and `leases` sections, and a flat sorted `findings` list.
+  - Default output prints a concise human-readable diagnostic summary; `--json` emits deterministic pretty-printed JSON.
+  - Passing `--strict` exits with a non-zero exit code whenever `error_count > 0` while still printing the full report to stdout. Warnings alone exit with code `0`.
+
+## Read-only event timeline & throughput statistics (`workctl timeline`)
+
+`workctl timeline [--task <ID>] [--agent <NAME>] [--event <KIND>] [--limit <N>] [--stats] [--json]` queries the append-only `events` audit ledger and computes per-agent throughput and handoff statistics without mutating `workctl.db`, creating missing database files, running schema migrations, or acquiring SQLite or Cargo build write locks.
+
+- **Read-only snapshot**: Opens `<git-common-dir>/workctl.db` via `SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only = ON`, reading matching rows from `events` and completed task ownership from `tasks` inside one consistent read snapshot (`in_read_snapshot`). Fails closed if `workctl.db` is missing or uninitialized (without creating the file) or if `--limit 0` is supplied.
+- **Deterministic filtering & chronological windowing**: Filters `events` by exact optional `--task` (`task_id`), `--agent` (`agent`), and `--event` (`event_type`). All matching events are ordered deterministically by `events.id ASC`. When `--limit <N>` (`N >= 1`) is supplied, `workctl` retains the `N` most recent matching events (highest `id`s) and emits them in chronological order (`id ASC`), reporting both `total_matching_events` and `truncated` alongside the active filter criteria. Event payloads are decoded as structured JSON values when valid (falling back to JSON strings otherwise) so serialized keys remain deterministically sorted.
+- **Per-agent throughput & handoff stats (`AgentThroughputStats`)**: Aggregates over all matching events prior to `--limit` truncation (so display limiting never distorts throughput totals) and cross-references `tasks` where `state = 'done'` to compute per-agent `agent`, `total_events`, `event_counts` (`BTreeMap<String, usize>`), `tasks_touched` (`BTreeSet<String>`), and `tasks_done_owned` (count of `done` tasks owned by that agent in `tasks.agent`, constrained by `--task` when set). Unattributed system events (`agent IS NULL`) remain in `events` and are excluded from per-agent `agent_stats`. When `--event` is unset, any agent owning a matching `done` task is also represented in `agent_stats`; when `--event` is set, `agent_stats` lists only agents with at least one matching event. Entries are ordered deterministically by `agent ASC`.
+- **Output modes**: Default text output prints the chronological matching events and appends the `Agent Throughput Stats` table when `--stats` is passed. `--json` emits a deterministic pretty-printed `TimelineReport` JSON document containing `filters`, `total_matching_events`, `truncated`, `events`, and `agent_stats`.
+
+## Modules
+
+- `dashboard.rs` and `dashboard/`: Embedded supervisor application, consistent ledger projections, HTTP server and tests.
+- `doctor.rs`: Read-only DAG integrity, worktree hygiene, and lease/review health diagnostics (`workctl doctor`).
+- `timeline.rs`: Read-only append-only event timeline query and deterministic per-agent throughput statistics (`workctl timeline`).
+- `gc.rs`: Read-only eligibility evaluation and safe `--apply` pruning for merged `done` task worktrees.
+- `integration.rs`: Durable review leases, verification receipts, publication and recovery.
+- `integration_git.rs`: Candidate checkout verification and local Git publication.
+- `db.rs`: SQLite WAL schema, task lifecycle, dependency checks, and append-only event log.
+- `readiness.rs`: Single authoritative read-only readiness and blocker evaluator shared by `claim`, `ready`, `explain`, `summary`, and `dashboard`.
+- `scope.rs`: Path normalization, exact glob matching, glob-glob intersection DP, full overlap enumeration, and Hotspot classification.
+- `git.rs`: Minimal Git and filesystem helpers scoped to `workctl`.
+- `spec_check.rs`: Static verification that every `// @spec <ID>` in `crates/**/*.rs` resolves to `docs/intent/**/*-specs.md`.
+- `build_lock.rs`: Exclusive file-locked subprocess execution for heavy Cargo commands with checkout-isolated `CARGO_TARGET_DIR`.
+- `build_target.rs`: Deterministic canonical checkout-specific `CARGO_TARGET_DIR` resolution and cross-worktree ambient override protection.
+- `summary.rs`: Read-only compact dashboard of state counts, active task leases, open integration leases, and the ready queue.

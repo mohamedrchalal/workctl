@@ -1,0 +1,2 @@
+scripts/workctl text eol=lf
+scripts/workctl.cmd text eol=crlf

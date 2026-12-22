@@ -1,0 +1,9 @@
+/target/
+**/.worktree-lease.json
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.log
+.env
+.env.*

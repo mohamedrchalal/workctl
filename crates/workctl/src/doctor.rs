@@ -1,0 +1,1120 @@
+//! Read-only diagnostics for dependency DAG integrity, worktree hygiene, and lease health.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use serde::Serialize;
+
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
+use crate::gc::{
+    WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
+    same_path,
+};
+use crate::readiness::{
+    OpenIntegrationLease, evaluate_all, in_read_snapshot, is_active_task_claim,
+    live_integration_for_task, load_open_integration_leases,
+};
+
+/// Diagnostic finding severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+impl DiagnosticSeverity {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warning => "WARN",
+        }
+    }
+}
+
+/// High-level diagnostic category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCategory {
+    Dag,
+    Worktree,
+    Lease,
+}
+
+/// Flat structured diagnostic entry included in [`DoctorReport`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DiagnosticFinding {
+    pub severity: DiagnosticSeverity,
+    pub category: DiagnosticCategory,
+    pub code: String,
+    pub task_id: Option<String>,
+    pub path: Option<String>,
+    pub detail: String,
+}
+
+/// Missing or unregistered dependency referenced by a task.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct MissingDependency {
+    pub task_id: String,
+    pub missing_dependency_id: String,
+}
+
+/// Completed (`done`) task whose existing declared dependency is not `done`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DoneIncompleteDependency {
+    pub task_id: String,
+    pub dependency_id: String,
+    pub dependency_state: String,
+}
+
+/// Dependency DAG integrity findings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DagDiagnostics {
+    pub missing_dependencies: Vec<MissingDependency>,
+    pub dependency_cycles: Vec<Vec<String>>,
+    pub done_with_incomplete_dependencies: Vec<DoneIncompleteDependency>,
+}
+
+/// Clean linked worktree belonging to a `done` task that can be pruned.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct PrunableDoneWorktree {
+    pub task_id: String,
+    pub branch: Option<String>,
+    pub path: String,
+}
+
+/// Existing worktree containing uncommitted or untracked changes (excluding `.worktree-lease.json`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct DirtyWorktree {
+    pub task_id: Option<String>,
+    pub branch: Option<String>,
+    pub path: String,
+}
+
+/// Active (`claimed` or `in_review`) task whose recorded `worktree_path` does not exist on disk.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct MissingActiveWorktree {
+    pub task_id: String,
+    pub state: String,
+    pub agent: Option<String>,
+    pub worktree_path: String,
+}
+
+/// Git worktree hygiene findings.
+#[expect(
+    clippy::struct_field_names,
+    reason = "explicit diagnostic schema keys match workctl doctor JSON contract"
+)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WorktreeDiagnostics {
+    pub prunable_done_worktrees: Vec<PrunableDoneWorktree>,
+    pub dirty_worktrees: Vec<DirtyWorktree>,
+    pub missing_active_worktrees: Vec<MissingActiveWorktree>,
+}
+
+/// Claimed task whose lease has expired (`lease_expires_at <= now` or missing).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ExpiredClaimedLease {
+    pub task_id: String,
+    pub agent: Option<String>,
+    pub fence_token: i64,
+    pub lease_expires_at: Option<i64>,
+    pub expired_seconds: Option<i64>,
+    pub reclaimable: bool,
+}
+
+/// `in_review` task that currently has no live open integration lease.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct UnintegratedInReviewTask {
+    pub task_id: String,
+    pub agent: Option<String>,
+    pub fence_token: i64,
+    pub branch: Option<String>,
+}
+
+/// Open integration lease (`claimed`, `checking`, or `verified`) whose expiry is `<= now`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ExpiredIntegrationLease {
+    pub task_id: String,
+    pub agent: String,
+    pub fence: i64,
+    pub task_fence: i64,
+    pub phase: String,
+    pub expires_at: i64,
+    pub expired_seconds: i64,
+}
+
+/// Task and integration lease health findings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LeaseDiagnostics {
+    pub expired_claimed_leases: Vec<ExpiredClaimedLease>,
+    pub unintegrated_in_review_tasks: Vec<UnintegratedInReviewTask>,
+    pub expired_integration_leases: Vec<ExpiredIntegrationLease>,
+}
+
+/// Deterministic read-only diagnostic report emitted by `workctl doctor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    pub now_epoch: i64,
+    pub healthy: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub dag: DagDiagnostics,
+    pub worktrees: WorktreeDiagnostics,
+    pub leases: LeaseDiagnostics,
+    pub findings: Vec<DiagnosticFinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedWorktree {
+    entry: WorktreeEntry,
+    exists_on_disk: bool,
+    is_clean: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Visited,
+}
+
+/// Runs read-only diagnostics against `conn` and the repository rooted at `current_root`.
+// @spec WCTL-DOC-001
+// @spec WCTL-DOC-002
+// @spec WCTL-DOC-003
+pub fn run_doctor(conn: &Connection, current_root: &Path) -> Result<DoctorReport> {
+    let now = now_epoch_secs()?;
+    run_doctor_at(conn, current_root, now)
+}
+
+/// Runs read-only diagnostics at an explicit observation epoch `now`.
+// @spec WCTL-DOC-001
+// @spec WCTL-DOC-002
+// @spec WCTL-DOC-003
+pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result<DoctorReport> {
+    let (tasks, integrations) = in_read_snapshot(conn, || {
+        let tasks = list_tasks(conn)?;
+        let integrations = load_open_integration_leases(conn)?;
+        Ok((tasks, integrations))
+    })?;
+    let raw_worktrees = list_worktrees(current_root)?;
+    let primary_root = select_primary_root(&raw_worktrees, current_root);
+    let observed = observe_worktrees(raw_worktrees)?;
+    Ok(evaluate_report(
+        &tasks,
+        &integrations,
+        &observed,
+        &primary_root,
+        now,
+        Path::is_dir,
+    ))
+}
+
+fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf {
+    worktrees
+        .iter()
+        .find(|wt| wt.role == WorktreeRole::Primary)
+        .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
+}
+
+fn observe_worktrees(entries: Vec<WorktreeEntry>) -> Result<Vec<ObservedWorktree>> {
+    let mut observed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let exists_on_disk = entry.path.is_dir();
+        let is_clean = if entry.is_prunable || !exists_on_disk || entry.head == WorktreeHead::Bare {
+            None
+        } else {
+            Some(is_worktree_clean_except_lease(&entry.path)?)
+        };
+        observed.push(ObservedWorktree {
+            entry,
+            exists_on_disk,
+            is_clean,
+        });
+    }
+    Ok(observed)
+}
+
+// @spec WCTL-DOC-002
+// @spec WCTL-DOC-003
+fn evaluate_report(
+    tasks: &[TaskRecord],
+    integrations: &[OpenIntegrationLease],
+    worktrees: &[ObservedWorktree],
+    primary_root: &Path,
+    now: i64,
+    path_exists: impl Fn(&Path) -> bool,
+) -> DoctorReport {
+    let by_id: BTreeMap<&str, &TaskRecord> =
+        tasks.iter().map(|task| (task.id.as_str(), task)).collect();
+    let dag = diagnose_dag(&by_id);
+    let wt_diag = diagnose_worktrees(&by_id, worktrees, primary_root, path_exists);
+    let leases = diagnose_leases(tasks, &by_id, integrations, now);
+    assemble_report(now, dag, wt_diag, leases)
+}
+
+// @spec WCTL-DOC-002
+fn diagnose_dag(by_id: &BTreeMap<&str, &TaskRecord>) -> DagDiagnostics {
+    let mut missing = BTreeSet::new();
+    let mut done_incomplete = BTreeSet::new();
+
+    for task in by_id.values() {
+        let unique_deps: BTreeSet<&str> = task.depends_on.iter().map(String::as_str).collect();
+        for dep_id in unique_deps {
+            match by_id.get(dep_id).copied() {
+                None => {
+                    missing.insert(MissingDependency {
+                        task_id: task.id.clone(),
+                        missing_dependency_id: dep_id.to_owned(),
+                    });
+                }
+                Some(dep) if task.state == "done" && dep.state != "done" => {
+                    done_incomplete.insert(DoneIncompleteDependency {
+                        task_id: task.id.clone(),
+                        dependency_id: dep.id.clone(),
+                        dependency_state: dep.state.clone(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let dependency_cycles = detect_cycles(by_id);
+    DagDiagnostics {
+        missing_dependencies: missing.into_iter().collect(),
+        dependency_cycles,
+        done_with_incomplete_dependencies: done_incomplete.into_iter().collect(),
+    }
+}
+
+fn detect_cycles(by_id: &BTreeMap<&str, &TaskRecord>) -> Vec<Vec<String>> {
+    let mut state: BTreeMap<&str, VisitState> = BTreeMap::new();
+    let mut stack: Vec<&str> = Vec::new();
+    let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+
+    for &node in by_id.keys() {
+        if !state.contains_key(node) {
+            dfs_cycles(node, by_id, &mut state, &mut stack, &mut cycles);
+        }
+    }
+    cycles.into_iter().collect()
+}
+
+fn dfs_cycles<'a>(
+    node: &'a str,
+    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
+    state: &mut BTreeMap<&'a str, VisitState>,
+    stack: &mut Vec<&'a str>,
+    cycles: &mut BTreeSet<Vec<String>>,
+) {
+    state.insert(node, VisitState::Visiting);
+    stack.push(node);
+
+    if let Some(task) = by_id.get(node).copied() {
+        let deps: BTreeSet<&str> = task.depends_on.iter().map(String::as_str).collect();
+        for dep in deps {
+            let Some(&dep_key) = by_id.get_key_value(dep).map(|(key, _)| key) else {
+                continue;
+            };
+            match state.get(dep_key).copied() {
+                Some(VisitState::Visiting) => record_canonical_cycle(stack, dep_key, cycles),
+                Some(VisitState::Visited) => {}
+                None => dfs_cycles(dep_key, by_id, state, stack, cycles),
+            }
+        }
+    }
+
+    stack.pop();
+    state.insert(node, VisitState::Visited);
+}
+
+fn record_canonical_cycle(stack: &[&str], target: &str, cycles: &mut BTreeSet<Vec<String>>) {
+    let Some(start_idx) = stack.iter().position(|&id| id == target) else {
+        return;
+    };
+    let slice = &stack[start_idx..];
+    let Some((min_idx, _)) = slice.iter().enumerate().min_by_key(|(_, id)| **id) else {
+        return;
+    };
+    let mut canonical: Vec<String> = slice[min_idx..]
+        .iter()
+        .chain(slice[..min_idx].iter())
+        .map(|id| (*id).to_owned())
+        .collect();
+    if let Some(first) = canonical.first().cloned() {
+        canonical.push(first);
+    }
+    cycles.insert(canonical);
+}
+
+// @spec WCTL-DOC-002
+fn diagnose_worktrees(
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    worktrees: &[ObservedWorktree],
+    primary_root: &Path,
+    path_exists: impl Fn(&Path) -> bool,
+) -> WorktreeDiagnostics {
+    let tasks_by_branch = index_tasks_by_branch(by_id);
+    let mut prunable_done = BTreeSet::new();
+    let mut dirty = BTreeSet::new();
+
+    for observed in worktrees {
+        let matched_task =
+            match_worktree_to_task(&observed.entry, &tasks_by_branch, by_id, primary_root);
+        let path_str = observed.entry.path.to_string_lossy().into_owned();
+        let branch = observed.entry.branch_name().map(ToOwned::to_owned);
+
+        if observed.is_clean == Some(false) {
+            dirty.insert(DirtyWorktree {
+                task_id: matched_task.map(|task| task.id.clone()),
+                branch,
+                path: path_str,
+            });
+            continue;
+        }
+
+        if let Some(task) = matched_task
+            && is_prunable_done_candidate(observed, task)
+        {
+            prunable_done.insert(PrunableDoneWorktree {
+                task_id: task.id.clone(),
+                branch,
+                path: path_str,
+            });
+        }
+    }
+
+    let missing_active = collect_missing_active_worktrees(by_id, primary_root, path_exists);
+    WorktreeDiagnostics {
+        prunable_done_worktrees: prunable_done.into_iter().collect(),
+        dirty_worktrees: dirty.into_iter().collect(),
+        missing_active_worktrees: missing_active,
+    }
+}
+
+fn index_tasks_by_branch<'a>(
+    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
+) -> BTreeMap<String, &'a TaskRecord> {
+    let mut index = BTreeMap::new();
+    for &task in by_id.values() {
+        let default_branch = format!("task/{}", task.id.to_lowercase());
+        index.insert(default_branch, task);
+        if let Some(branch) = &task.branch {
+            index.insert(branch.clone(), task);
+        }
+    }
+    index
+}
+
+fn match_worktree_to_task<'a>(
+    entry: &WorktreeEntry,
+    tasks_by_branch: &BTreeMap<String, &'a TaskRecord>,
+    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
+    primary_root: &Path,
+) -> Option<&'a TaskRecord> {
+    if let Some(branch) = entry.branch_name()
+        && let Some(&task) = tasks_by_branch.get(branch)
+    {
+        return Some(task);
+    }
+    for &task in by_id.values() {
+        if let Some(recorded) = non_empty_path(task.worktree_path.as_deref()) {
+            let resolved = resolve_worktree_path(primary_root, recorded);
+            if same_path(&entry.path, &resolved) {
+                return Some(task);
+            }
+        }
+    }
+    None
+}
+
+fn is_prunable_done_candidate(observed: &ObservedWorktree, task: &TaskRecord) -> bool {
+    if task.state != "done"
+        || observed.entry.role != WorktreeRole::Linked
+        || observed.entry.is_locked
+        || observed.entry.is_prunable
+        || !observed.exists_on_disk
+        || observed.is_clean != Some(true)
+    {
+        return false;
+    }
+    !matches!(observed.entry.branch_name(), Some("main" | "master"))
+}
+
+fn collect_missing_active_worktrees(
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    primary_root: &Path,
+    path_exists: impl Fn(&Path) -> bool,
+) -> Vec<MissingActiveWorktree> {
+    let mut missing = BTreeSet::new();
+    for &task in by_id.values() {
+        if task.state != "claimed" && task.state != "in_review" {
+            continue;
+        }
+        let Some(recorded) = non_empty_path(task.worktree_path.as_deref()) else {
+            continue;
+        };
+        let resolved = resolve_worktree_path(primary_root, recorded);
+        if !path_exists(&resolved) {
+            missing.insert(MissingActiveWorktree {
+                task_id: task.id.clone(),
+                state: task.state.clone(),
+                agent: task.agent.clone(),
+                worktree_path: recorded.to_owned(),
+            });
+        }
+    }
+    missing.into_iter().collect()
+}
+
+fn non_empty_path(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn resolve_worktree_path(primary_root: &Path, recorded: &str) -> PathBuf {
+    let path = Path::new(recorded);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        primary_root.join(path)
+    }
+}
+
+// @spec WCTL-DOC-002
+fn diagnose_leases(
+    tasks: &[TaskRecord],
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    integrations: &[OpenIntegrationLease],
+    now: i64,
+) -> LeaseDiagnostics {
+    let open_by_task: BTreeMap<&str, &OpenIntegrationLease> = integrations
+        .iter()
+        .map(|il| (il.task_id.as_str(), il))
+        .collect();
+    let readiness_by_id: BTreeMap<String, bool> = evaluate_all(tasks, integrations, now)
+        .into_iter()
+        .map(|eval| (eval.id, eval.claimable))
+        .collect();
+
+    let mut expired_claimed = BTreeSet::new();
+    let mut unintegrated = BTreeSet::new();
+
+    for &task in by_id.values() {
+        if task.state == "claimed" && !is_active_task_claim(task, now) {
+            let expired_seconds = task
+                .lease_expires_at
+                .map(|exp| now.saturating_sub(exp).max(0));
+            expired_claimed.insert(ExpiredClaimedLease {
+                task_id: task.id.clone(),
+                agent: task.agent.clone(),
+                fence_token: task.fence_token,
+                lease_expires_at: task.lease_expires_at,
+                expired_seconds,
+                reclaimable: readiness_by_id.get(&task.id).copied().unwrap_or(false),
+            });
+        } else if task.state == "in_review"
+            && live_integration_for_task(task, &open_by_task, now).is_none()
+        {
+            unintegrated.insert(UnintegratedInReviewTask {
+                task_id: task.id.clone(),
+                agent: task.agent.clone(),
+                fence_token: task.fence_token,
+                branch: task.branch.clone(),
+            });
+        }
+    }
+
+    let expired_integration = collect_expired_integration_leases(integrations, now);
+    LeaseDiagnostics {
+        expired_claimed_leases: expired_claimed.into_iter().collect(),
+        unintegrated_in_review_tasks: unintegrated.into_iter().collect(),
+        expired_integration_leases: expired_integration,
+    }
+}
+
+fn collect_expired_integration_leases(
+    integrations: &[OpenIntegrationLease],
+    now: i64,
+) -> Vec<ExpiredIntegrationLease> {
+    let mut expired = BTreeSet::new();
+    for il in integrations {
+        if il.expires_at <= now {
+            expired.insert(ExpiredIntegrationLease {
+                task_id: il.task_id.clone(),
+                agent: il.agent.clone(),
+                fence: il.fence,
+                task_fence: il.task_fence,
+                phase: il.phase.clone(),
+                expires_at: il.expires_at,
+                expired_seconds: now.saturating_sub(il.expires_at).max(0),
+            });
+        }
+    }
+    expired.into_iter().collect()
+}
+
+// @spec WCTL-DOC-003
+fn assemble_report(
+    now_epoch: i64,
+    dag: DagDiagnostics,
+    worktrees: WorktreeDiagnostics,
+    leases: LeaseDiagnostics,
+) -> DoctorReport {
+    let mut findings = BTreeSet::new();
+    append_dag_findings(&dag, &mut findings);
+    append_worktree_findings(&worktrees, &mut findings);
+    append_lease_findings(&leases, &mut findings);
+
+    let findings: Vec<DiagnosticFinding> = findings.into_iter().collect();
+    let error_count = findings
+        .iter()
+        .filter(|finding| finding.severity == DiagnosticSeverity::Error)
+        .count();
+    let warning_count = findings
+        .iter()
+        .filter(|finding| finding.severity == DiagnosticSeverity::Warning)
+        .count();
+
+    DoctorReport {
+        now_epoch,
+        healthy: error_count == 0 && warning_count == 0,
+        error_count,
+        warning_count,
+        dag,
+        worktrees,
+        leases,
+        findings,
+    }
+}
+
+fn append_dag_findings(dag: &DagDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
+    for item in &dag.missing_dependencies {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Dag,
+            code: "dag_missing_dependency".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "task `{}` depends on unknown task `{}`",
+                item.task_id, item.missing_dependency_id
+            ),
+        });
+    }
+    for cycle in &dag.dependency_cycles {
+        let chain = cycle.join(" -> ");
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Dag,
+            code: "dag_dependency_cycle".to_owned(),
+            task_id: cycle.first().cloned(),
+            path: None,
+            detail: format!("dependency cycle detected: {chain}"),
+        });
+    }
+    for item in &dag.done_with_incomplete_dependencies {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Dag,
+            code: "dag_done_incomplete_dependency".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "done task `{}` depends on `{}` which is `{}` (not done)",
+                item.task_id, item.dependency_id, item.dependency_state
+            ),
+        });
+    }
+}
+
+fn append_worktree_findings(
+    worktrees: &WorktreeDiagnostics,
+    findings: &mut BTreeSet<DiagnosticFinding>,
+) {
+    for item in &worktrees.missing_active_worktrees {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Error,
+            category: DiagnosticCategory::Worktree,
+            code: "worktree_missing_active".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: Some(item.worktree_path.clone()),
+            detail: format!(
+                "{} task `{}` (agent={}) references missing worktree `{}`",
+                item.state,
+                item.task_id,
+                item.agent.as_deref().unwrap_or("-"),
+                item.worktree_path
+            ),
+        });
+    }
+    for item in &worktrees.prunable_done_worktrees {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Worktree,
+            code: "worktree_prunable_done".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: Some(item.path.clone()),
+            detail: format!(
+                "clean worktree for done task `{}` at `{}` (run `workctl gc-worktrees`)",
+                item.task_id, item.path
+            ),
+        });
+    }
+    for item in &worktrees.dirty_worktrees {
+        let owner = item
+            .task_id
+            .as_deref()
+            .map_or_else(|| "unmanaged".to_owned(), |id| format!("task `{id}`"));
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Worktree,
+            code: "worktree_dirty".to_owned(),
+            task_id: item.task_id.clone(),
+            path: Some(item.path.clone()),
+            detail: format!(
+                "worktree `{}` ({owner}, branch={}) has uncommitted changes",
+                item.path,
+                item.branch.as_deref().unwrap_or("-")
+            ),
+        });
+    }
+}
+
+fn append_lease_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
+    for item in &leases.expired_claimed_leases {
+        let elapsed = item
+            .expired_seconds
+            .map_or_else(|| "unknown".to_owned(), |secs| format!("{secs}s"));
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "lease_expired_claimed".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "claimed task `{}` lease expired {elapsed} ago (agent={}, fence={}, reclaimable={})",
+                item.task_id,
+                item.agent.as_deref().unwrap_or("-"),
+                item.fence_token,
+                item.reclaimable
+            ),
+        });
+    }
+    for item in &leases.unintegrated_in_review_tasks {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "lease_unintegrated_in_review".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "in_review task `{}` has no active integration lease (author={}, fence={})",
+                item.task_id,
+                item.agent.as_deref().unwrap_or("-"),
+                item.fence_token
+            ),
+        });
+    }
+    for item in &leases.expired_integration_leases {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "lease_expired_integration".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "integration lease for `{}` expired {}s ago (agent={}, fence={}, phase={})",
+                item.task_id, item.expired_seconds, item.agent, item.fence, item.phase
+            ),
+        });
+    }
+}
+
+/// Formats [`DoctorReport`] as a deterministic human-readable summary.
+// @spec WCTL-DOC-003
+pub fn format_doctor_text(report: &DoctorReport) -> Result<String> {
+    let mut out = String::new();
+    let status = if report.healthy {
+        "HEALTHY"
+    } else if report.error_count > 0 {
+        "UNHEALTHY"
+    } else {
+        "WARNINGS"
+    };
+    writeln!(
+        out,
+        "workctl doctor: {status} (errors={}, warnings={})",
+        report.error_count, report.warning_count
+    )
+    .context("failed to format doctor header")?;
+
+    write_category_section(&mut out, "dag", DiagnosticCategory::Dag, &report.findings)?;
+    write_category_section(
+        &mut out,
+        "worktrees",
+        DiagnosticCategory::Worktree,
+        &report.findings,
+    )?;
+    write_category_section(
+        &mut out,
+        "leases",
+        DiagnosticCategory::Lease,
+        &report.findings,
+    )?;
+    Ok(out)
+}
+
+fn write_category_section(
+    out: &mut String,
+    label: &str,
+    category: DiagnosticCategory,
+    findings: &[DiagnosticFinding],
+) -> Result<()> {
+    let items: Vec<&DiagnosticFinding> = findings
+        .iter()
+        .filter(|finding| finding.category == category)
+        .collect();
+    if items.is_empty() {
+        writeln!(out, "  {label}: ok").context("failed to format ok doctor section")?;
+        return Ok(());
+    }
+    let errors = items
+        .iter()
+        .filter(|finding| finding.severity == DiagnosticSeverity::Error)
+        .count();
+    let warnings = items.len().saturating_sub(errors);
+    writeln!(out, "  {label}: {errors} error(s), {warnings} warning(s)")
+        .context("failed to format doctor section summary")?;
+    for item in items {
+        let target = item.task_id.as_deref().unwrap_or("-");
+        writeln!(
+            out,
+            "    [{}] {} | task={target} | {}",
+            item.severity.label(),
+            item.code,
+            item.detail
+        )
+        .context("failed to format doctor finding")?;
+    }
+    Ok(())
+}
+
+/// Formats [`DoctorReport`] as deterministic pretty-printed JSON.
+// @spec WCTL-DOC-003
+pub fn format_doctor_json(report: &DoctorReport) -> Result<String> {
+    let mut rendered = serde_json::to_string_pretty(report)?;
+    rendered.push('\n');
+    Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewTaskSpec, add_task, init_schema};
+    use crate::integration;
+    use rusqlite::params;
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn open_test_db() -> Result<Connection> {
+        let conn = Connection::open_in_memory()?;
+        init_schema(&conn)?;
+        integration::init_schema(&conn)?;
+        Ok(conn)
+    }
+
+    fn seed(conn: &mut Connection, id: &str, deps: &[&str]) -> Result<()> {
+        add_task(
+            conn,
+            &NewTaskSpec {
+                id: id.to_owned(),
+                segment: "workctl".to_owned(),
+                title: format!("Task {id}"),
+                scope_paths: vec![format!("crates/{}/**", id.to_lowercase())],
+                depends_on: deps.iter().copied().map(str::to_owned).collect(),
+                allow_hotspot: false,
+            },
+        )
+    }
+
+    fn evaluate_db(
+        conn: &Connection,
+        worktrees: &[ObservedWorktree],
+        now: i64,
+        existing_paths: &BTreeSet<PathBuf>,
+    ) -> Result<DoctorReport> {
+        let (tasks, integrations) = in_read_snapshot(conn, || {
+            Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
+        })?;
+        Ok(evaluate_report(
+            &tasks,
+            &integrations,
+            worktrees,
+            Path::new("/repo"),
+            now,
+            |path| existing_paths.contains(path),
+        ))
+    }
+
+    // @spec WCTL-DOC-002
+    // @spec WCTL-DOC-003
+    #[test]
+    fn diamond_dag_and_clean_workspace_report_healthy() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-1", &[])?;
+        seed(&mut conn, "T-2", &["T-1"])?;
+        seed(&mut conn, "T-3", &["T-1"])?;
+        seed(&mut conn, "T-4", &["T-2", "T-3"])?;
+        conn.execute("UPDATE tasks SET state = 'done' WHERE id = 'T-1'", [])?;
+
+        let primary = ObservedWorktree {
+            entry: WorktreeEntry {
+                path: PathBuf::from("/repo"),
+                role: WorktreeRole::Primary,
+                head: WorktreeHead::Branch("main".to_owned()),
+                is_locked: false,
+                is_prunable: false,
+            },
+            exists_on_disk: true,
+            is_clean: Some(true),
+        };
+        let report = evaluate_db(&conn, &[primary], NOW, &BTreeSet::new())?;
+        assert!(report.healthy);
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.warning_count, 0);
+        assert_eq!(report.findings, Vec::new());
+
+        let text = format_doctor_text(&report)?;
+        assert!(text.contains("workctl doctor: HEALTHY (errors=0, warnings=0)"));
+        Ok(())
+    }
+
+    // @spec WCTL-DOC-002
+    // @spec WCTL-DOC-003
+    #[test]
+    fn dag_detects_missing_deps_cycles_and_done_incomplete_deps_deterministically() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-SELF", &["T-SELF"])?;
+        seed(&mut conn, "T-CYC-B", &["T-CYC-A"])?;
+        seed(&mut conn, "T-CYC-A", &["T-CYC-C"])?;
+        seed(&mut conn, "T-CYC-C", &["T-CYC-B"])?;
+        seed(&mut conn, "T-MISS", &["T-UNKNOWN-2", "T-UNKNOWN-1"])?;
+        seed(&mut conn, "T-UP", &[])?;
+        seed(&mut conn, "T-DONE-BAD", &["T-UP"])?;
+        conn.execute(
+            "UPDATE tasks SET state = 'done' WHERE id = 'T-DONE-BAD'",
+            [],
+        )?;
+
+        let report = evaluate_db(&conn, &[], NOW, &BTreeSet::new())?;
+        assert!(!report.healthy);
+        assert_eq!(report.warning_count, 0);
+        assert_eq!(
+            report.dag.missing_dependencies,
+            vec![
+                MissingDependency {
+                    task_id: "T-MISS".to_owned(),
+                    missing_dependency_id: "T-UNKNOWN-1".to_owned(),
+                },
+                MissingDependency {
+                    task_id: "T-MISS".to_owned(),
+                    missing_dependency_id: "T-UNKNOWN-2".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            report.dag.dependency_cycles,
+            vec![
+                vec![
+                    "T-CYC-A".to_owned(),
+                    "T-CYC-C".to_owned(),
+                    "T-CYC-B".to_owned(),
+                    "T-CYC-A".to_owned(),
+                ],
+                vec!["T-SELF".to_owned(), "T-SELF".to_owned()],
+            ]
+        );
+        assert_eq!(
+            report.dag.done_with_incomplete_dependencies,
+            vec![DoneIncompleteDependency {
+                task_id: "T-DONE-BAD".to_owned(),
+                dependency_id: "T-UP".to_owned(),
+                dependency_state: "ready".to_owned(),
+            }]
+        );
+        assert_eq!(report.error_count, 5);
+        Ok(())
+    }
+
+    // @spec WCTL-DOC-002
+    // @spec WCTL-DOC-003
+    #[test]
+    fn worktree_hygiene_classifies_prunable_done_dirty_and_missing_active() -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-DONE", &[])?;
+        seed(&mut conn, "T-DIRTY", &[])?;
+        seed(&mut conn, "T-MISSING-WT", &[])?;
+        seed(&mut conn, "T-OK-WT", &[])?;
+
+        conn.execute(
+            "UPDATE tasks SET state = 'done', branch = 'task/t-done', worktree_path = '/wt-t-done' WHERE id = 'T-DONE'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'done', branch = 'task/t-dirty', worktree_path = '/wt-t-dirty' WHERE id = 'T-DIRTY'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'claimed', agent = 'ghost', fence_token = 1, lease_expires_at = ?1, branch = 'task/t-missing-wt', worktree_path = '/wt-missing' WHERE id = 'T-MISSING-WT'",
+            params![NOW + 600],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'claimed', agent = 'live', fence_token = 1, lease_expires_at = ?1, branch = 'task/t-ok-wt', worktree_path = '/wt-ok' WHERE id = 'T-OK-WT'",
+            params![NOW + 600],
+        )?;
+
+        let worktrees = vec![
+            ObservedWorktree {
+                entry: WorktreeEntry {
+                    path: PathBuf::from("/wt-t-done"),
+                    role: WorktreeRole::Linked,
+                    head: WorktreeHead::Branch("task/t-done".to_owned()),
+                    is_locked: false,
+                    is_prunable: false,
+                },
+                exists_on_disk: true,
+                is_clean: Some(true),
+            },
+            ObservedWorktree {
+                entry: WorktreeEntry {
+                    path: PathBuf::from("/wt-t-dirty"),
+                    role: WorktreeRole::Linked,
+                    head: WorktreeHead::Branch("task/t-dirty".to_owned()),
+                    is_locked: false,
+                    is_prunable: false,
+                },
+                exists_on_disk: true,
+                is_clean: Some(false),
+            },
+        ];
+        let existing = BTreeSet::from([PathBuf::from("/wt-ok")]);
+        let report = evaluate_db(&conn, &worktrees, NOW, &existing)?;
+
+        assert!(!report.healthy);
+        assert_eq!(report.error_count, 1);
+        assert_eq!(report.warning_count, 2);
+        assert_eq!(report.worktrees.prunable_done_worktrees.len(), 1);
+        assert_eq!(
+            report.worktrees.prunable_done_worktrees[0].task_id,
+            "T-DONE"
+        );
+        assert_eq!(report.worktrees.dirty_worktrees.len(), 1);
+        assert_eq!(
+            report.worktrees.dirty_worktrees[0].task_id.as_deref(),
+            Some("T-DIRTY")
+        );
+        assert_eq!(report.worktrees.missing_active_worktrees.len(), 1);
+        assert_eq!(
+            report.worktrees.missing_active_worktrees[0].task_id,
+            "T-MISSING-WT"
+        );
+        Ok(())
+    }
+
+    // @spec WCTL-DOC-002
+    // @spec WCTL-DOC-003
+    #[test]
+    fn lease_health_reports_expired_claims_unintegrated_reviews_and_expired_integrations()
+    -> Result<()> {
+        let mut conn = open_test_db()?;
+        seed(&mut conn, "T-EXP-CLAIM", &[])?;
+        seed(&mut conn, "T-ORPHAN-REV", &[])?;
+        seed(&mut conn, "T-LIVE-REV", &[])?;
+        seed(&mut conn, "T-EXP-INT", &[])?;
+
+        conn.execute(
+            "UPDATE tasks SET state = 'claimed', agent = 'stale', fence_token = 2, lease_expires_at = ?1 WHERE id = 'T-EXP-CLAIM'",
+            params![NOW - 120],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'in_review', agent = 'author-1', fence_token = 1, branch = 'task/t-orphan-rev' WHERE id = 'T-ORPHAN-REV'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'in_review', agent = 'author-2', fence_token = 3, branch = 'task/t-live-rev' WHERE id = 'T-LIVE-REV'",
+            [],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET state = 'in_review', agent = 'author-3', fence_token = 1, branch = 'task/t-exp-int' WHERE id = 'T-EXP-INT'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO integration_leases (
+                task_id, agent, fence, task_fence, source_branch, source_oid,
+                base_oid, candidate_oid, expires_at, phase, attempt
+             ) VALUES
+             ('T-LIVE-REV', 'rev-ok', 1, 3, 'task/t-live-rev', 's', 'b', 'c', ?1, 'checking', 1),
+             ('T-EXP-INT', 'rev-stale', 2, 1, 'task/t-exp-int', 's', 'b', 'c', ?2, 'claimed', 1)",
+            params![NOW + 500, NOW - 45],
+        )?;
+
+        let report = evaluate_db(&conn, &[], NOW, &BTreeSet::new())?;
+        assert!(!report.healthy);
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.leases.expired_claimed_leases.len(), 1);
+        assert_eq!(
+            report.leases.expired_claimed_leases[0].task_id,
+            "T-EXP-CLAIM"
+        );
+        assert_eq!(
+            report.leases.expired_claimed_leases[0].expired_seconds,
+            Some(120)
+        );
+        assert!(report.leases.expired_claimed_leases[0].reclaimable);
+
+        let unintegrated_ids: Vec<&str> = report
+            .leases
+            .unintegrated_in_review_tasks
+            .iter()
+            .map(|item| item.task_id.as_str())
+            .collect();
+        assert_eq!(unintegrated_ids, vec!["T-EXP-INT", "T-ORPHAN-REV"]);
+
+        assert_eq!(report.leases.expired_integration_leases.len(), 1);
+        assert_eq!(
+            report.leases.expired_integration_leases[0].task_id,
+            "T-EXP-INT"
+        );
+        assert_eq!(
+            report.leases.expired_integration_leases[0].expired_seconds,
+            45
+        );
+        Ok(())
+    }
+
+    // @spec WCTL-DOC-001
+    #[test]
+    fn legacy_database_without_integration_leases_runs_doctor_without_migration() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        init_schema(&conn)?;
+        seed(&mut conn, "T-REV", &[])?;
+        conn.execute(
+            "UPDATE tasks SET state = 'in_review' WHERE id = 'T-REV'",
+            [],
+        )?;
+
+        let report = evaluate_db(&conn, &[], NOW, &BTreeSet::new())?;
+        assert_eq!(report.error_count, 0);
+        assert_eq!(report.leases.unintegrated_in_review_tasks.len(), 1);
+        assert_eq!(
+            report.leases.unintegrated_in_review_tasks[0].task_id,
+            "T-REV"
+        );
+        assert!(!crate::db::table_exists(&conn, "integration_leases")?);
+        Ok(())
+    }
+}

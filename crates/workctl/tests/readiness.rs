@@ -1,0 +1,448 @@
+//! End-to-end CLI integration tests for authoritative read-only readiness explanations
+//! (`workctl ready`, `workctl explain`) and 1-to-1 parity with `workctl claim` and `workctl summary`.
+
+#[path = "../src/command.rs"]
+mod command;
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+use std::process::Output;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, params};
+use serde_json::Value;
+
+const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
+
+fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
+    command::at(Some(dir), bin)
+        .args(args)
+        .output()
+        .with_context(|| format!("launch {bin} {args:?}"))
+}
+
+fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
+    let out = run(dir, bin, args)?;
+    ensure!(
+        out.status.success(),
+        "{bin} {args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn fail(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
+    let out = run(dir, bin, args)?;
+    ensure!(
+        !out.status.success(),
+        "{bin} {args:?} unexpectedly succeeded: stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    Ok(String::from_utf8(out.stderr)?)
+}
+
+fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
+    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("workctl-readiness-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root)?;
+    let repo = root.join("repo");
+    fs::create_dir(&repo)?;
+    ok(&repo, "git", &["init", "-b", "main"])?;
+    for (key, val) in [
+        ("user.name", "Readiness test"),
+        ("user.email", "readiness-tests@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        ok(&repo, "git", &["config", "--local", key, val])?;
+    }
+    write_file(&repo, ".gitignore", ".worktree-lease.json\n")?;
+    write_file(&repo, "base.txt", "base\n")?;
+    ok(&repo, "git", &["add", "."])?;
+    ok(&repo, "git", &["commit", "-m", "initial base"])?;
+    if init_db {
+        ok(&repo, WORKCTL, &["init"])?;
+    }
+    let result = test(&repo);
+    let _cleanup = fs::remove_dir_all(&root);
+    result
+}
+
+fn add_task(repo: &Path, id: &str, scope: &str, depends: &str, hotspot: bool) -> Result<()> {
+    let mut args = vec![
+        "add",
+        id,
+        "--segment",
+        "workctl",
+        "--title",
+        id,
+        "--scope",
+        scope,
+    ];
+    if !depends.is_empty() {
+        args.extend(["--depends", depends]);
+    }
+    if hotspot {
+        args.push("--hotspot");
+    }
+    ok(repo, WORKCTL, &args)?;
+    Ok(())
+}
+
+fn db_fingerprint(repo: &Path) -> Result<String> {
+    let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
+    let mut task_stmt = conn.prepare(
+        "SELECT id, state, COALESCE(agent, ''), fence_token, COALESCE(lease_expires_at, -1), updated_at
+         FROM tasks ORDER BY id",
+    )?;
+    let tasks: Vec<String> = task_stmt
+        .query_map([], |row| {
+            Ok(format!(
+                "{}:{}:{}:{}:{}:{}",
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let event_count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+    Ok(format!("{}\nevents={event_count}", tasks.join("\n")))
+}
+
+// @spec WCTL-READY-001, WCTL-READY-002
+#[test]
+fn ready_and_explain_are_strictly_read_only_and_do_not_create_missing_db() -> Result<()> {
+    temp_repo(false, |repo| {
+        let db_path = repo.join(".git").join("workctl.db");
+        ensure!(!db_path.exists());
+        let err_ready = fail(repo, WORKCTL, &["ready", "--json"])?;
+        ensure!(
+            err_ready.contains("workctl init"),
+            "expected init hint, got: {err_ready}"
+        );
+        let err_explain = fail(repo, WORKCTL, &["explain", "T-001", "--json"])?;
+        ensure!(
+            err_explain.contains("workctl init"),
+            "expected init hint, got: {err_explain}"
+        );
+        ensure!(
+            !db_path.exists(),
+            "read-only commands must never create workctl.db"
+        );
+        Ok(())
+    })
+}
+
+fn verify_ready_and_summary_parity(repo: &Path) -> Result<()> {
+    let legacy_ready = ok(repo, WORKCTL, &["ready"])?;
+    ensure!(
+        legacy_ready == "T-READY | READY | segment=workctl | T-READY | scope=crates/ready/**\n",
+        "unexpected legacy ready output:\n{legacy_ready}"
+    );
+    let summary_out = ok(repo, WORKCTL, &["summary"])?;
+    ensure!(
+        summary_out.contains("queue | T-READY | READY | segment=workctl | T-READY\n"),
+        "summary queue mismatch:\n{summary_out}"
+    );
+    for blocked_id in ["T-DEP-BLOCKED", "T-SCOPE-BLOCKED", "T-HOTSPOT-BLOCKED"] {
+        ensure!(
+            !summary_out.contains(&format!("queue | {blocked_id} |")),
+            "{blocked_id} must not appear in summary queue:\n{summary_out}"
+        );
+    }
+    Ok(())
+}
+
+fn verify_individual_blocker_explanations(repo: &Path) -> Result<()> {
+    let ready_json: Value =
+        serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-READY", "--json"])?)?;
+    ensure!(ready_json["claimable"] == true && ready_json["status"] == "ready");
+    ensure!(ready_json["blockers"].as_array().is_some_and(Vec::is_empty));
+
+    let dep_json: Value = serde_json::from_str(&ok(
+        repo,
+        WORKCTL,
+        &["ready", "--task", "T-DEP-BLOCKED", "--json"],
+    )?)?;
+    ensure!(dep_json["claimable"] == false);
+    ensure!(dep_json["blockers"][0]["kind"] == "dependency");
+    ensure!(dep_json["blockers"][0]["task_id"] == "T-HOLDER");
+    ensure!(dep_json["blockers"][0]["state"] == "claimed");
+    ensure!(dep_json["blockers"][0]["agent"] == "alpha");
+
+    let scope_json: Value = serde_json::from_str(&ok(
+        repo,
+        WORKCTL,
+        &["explain", "T-SCOPE-BLOCKED", "--json"],
+    )?)?;
+    ensure!(scope_json["claimable"] == false);
+    ensure!(scope_json["blockers"][0]["kind"] == "scope");
+    ensure!(scope_json["blockers"][0]["task_id"] == "T-HOLDER");
+    ensure!(scope_json["blockers"][0]["lease_kind"] == "task");
+    ensure!(scope_json["blockers"][0]["agent"] == "alpha");
+    ensure!(
+        scope_json["blockers"][0]["lease_remaining_seconds"]
+            .as_i64()
+            .is_some_and(|ttl| ttl > 0)
+    );
+    ensure!(scope_json["blockers"][0]["overlaps"][0]["task_scope"] == "crates/shared/src/*.rs");
+    ensure!(scope_json["blockers"][0]["overlaps"][0]["conflicting_scope"] == "crates/shared/**");
+
+    let hotspot_json: Value = serde_json::from_str(&ok(
+        repo,
+        WORKCTL,
+        &["explain", "T-HOTSPOT-BLOCKED", "--json"],
+    )?)?;
+    ensure!(hotspot_json["claimable"] == false);
+    ensure!(hotspot_json["blockers"][0]["kind"] == "hotspot");
+    ensure!(hotspot_json["blockers"][0]["task_id"] == "T-HOLDER");
+    ensure!(hotspot_json["blockers"][0]["agent"] == "alpha");
+    Ok(())
+}
+
+fn verify_deterministic_all_output(repo: &Path) -> Result<()> {
+    let all_json_a: Value =
+        serde_json::from_str(&ok(repo, WORKCTL, &["ready", "--all", "--json"])?)?;
+    let all_json_b: Value =
+        serde_json::from_str(&ok(repo, WORKCTL, &["ready", "--all", "--json"])?)?;
+    let extract_ids = |val: &Value| -> Result<Vec<String>> {
+        Ok(val["tasks"]
+            .as_array()
+            .context("tasks array")?
+            .iter()
+            .filter_map(|t| t["id"].as_str().map(str::to_owned))
+            .collect())
+    };
+    let ids_a = extract_ids(&all_json_a)?;
+    let ids_b = extract_ids(&all_json_b)?;
+    ensure!(
+        ids_a
+            == vec![
+                "T-DEP-BLOCKED",
+                "T-HOLDER",
+                "T-HOTSPOT-BLOCKED",
+                "T-READY",
+                "T-SCOPE-BLOCKED",
+            ],
+        "unexpected sorted IDs: {ids_a:?}"
+    );
+    ensure!(ids_a == ids_b && all_json_a["include_all"] == true);
+
+    let all_text = ok(repo, WORKCTL, &["ready", "--all"])?;
+    ensure!(all_text.contains("T-SCOPE-BLOCKED | BLOCKED"));
+    ensure!(all_text.contains("[scope] T-HOLDER"));
+    ensure!(all_text.contains("[hotspot] T-HOLDER"));
+    let explain_text = ok(repo, WORKCTL, &["explain", "T-SCOPE-BLOCKED"])?;
+    ensure!(explain_text.contains("claimable:     false"));
+    ensure!(explain_text.contains("crates/shared/src/*.rs overlaps crates/shared/**"));
+    Ok(())
+}
+
+// @spec WCTL-READY-001, WCTL-READY-002, WCTL-READY-003
+#[test]
+fn ready_explain_and_claim_agree_on_ready_dependency_scope_and_hotspot_blockers() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-READY", "crates/ready/**", "", false)?;
+        add_task(repo, "T-HOLDER", "crates/shared/**", "", true)?;
+        add_task(repo, "T-DEP-BLOCKED", "crates/dep/**", "T-HOLDER", false)?;
+        add_task(repo, "T-SCOPE-BLOCKED", "crates/shared/src/*.rs", "", false)?;
+        add_task(repo, "T-HOTSPOT-BLOCKED", "Cargo.toml", "", true)?;
+
+        ok(repo, WORKCTL, &["claim", "T-HOLDER", "--agent", "alpha"])?;
+        let before = db_fingerprint(repo)?;
+
+        verify_ready_and_summary_parity(repo)?;
+        verify_individual_blocker_explanations(repo)?;
+        verify_deterministic_all_output(repo)?;
+
+        ensure!(
+            db_fingerprint(repo)? == before,
+            "read-only commands mutated workctl.db"
+        );
+        ensure!(
+            !repo.with_file_name("wt-t-ready").exists(),
+            "read-only commands must not create worktrees"
+        );
+
+        for blocked_id in [
+            "T-HOLDER",
+            "T-DEP-BLOCKED",
+            "T-SCOPE-BLOCKED",
+            "T-HOTSPOT-BLOCKED",
+        ] {
+            let err = fail(repo, WORKCTL, &["claim", blocked_id, "--agent", "beta"])?;
+            ensure!(!err.is_empty());
+        }
+        ok(repo, WORKCTL, &["claim", "T-READY", "--agent", "beta"])?;
+        Ok(())
+    })
+}
+
+// @spec WCTL-READY-001, WCTL-READY-003
+#[test]
+fn expired_conflicting_lease_is_not_reported_as_blocked_and_matches_claim() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-OLD", "crates/overlap/**", "", true)?;
+        add_task(repo, "T-NEW", "crates/overlap/src/**", "", true)?;
+
+        ok(repo, WORKCTL, &["claim", "T-OLD", "--agent", "stale-agent"])?;
+
+        // Force T-OLD's lease into the past so it is expired.
+        let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
+        conn.execute(
+            "UPDATE tasks SET lease_expires_at = 1 WHERE id = 'T-OLD'",
+            [],
+        )?;
+        drop(conn);
+
+        let before = db_fingerprint(repo)?;
+
+        // T-NEW must NOT be falsely blocked by T-OLD's expired scope/hotspot lease.
+        let new_json: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-NEW", "--json"])?)?;
+        ensure!(new_json["claimable"] == true, "got:\n{new_json}");
+        ensure!(new_json["blockers"].as_array().is_some_and(Vec::is_empty));
+
+        // T-OLD itself is expired-reclaimable.
+        let old_json: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-OLD", "--json"])?)?;
+        ensure!(old_json["claimable"] == true);
+        ensure!(old_json["expired"] == true);
+        ensure!(old_json["status"] == "expired_reclaimable");
+
+        // DB was not mutated (expired lease row stays untouched by read-only explain).
+        ensure!(db_fingerprint(repo)? == before);
+
+        // Matches `claim` 1-to-1: claiming T-NEW succeeds!
+        ok(repo, WORKCTL, &["claim", "T-NEW", "--agent", "fresh-agent"])?;
+        Ok(())
+    })
+}
+
+// @spec WCTL-READY-001, WCTL-READY-003
+#[test]
+fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-REV", "rev.txt", "", false)?;
+        add_task(repo, "T-WAIT", "rev.txt", "", false)?;
+
+        ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
+        let wt = repo.with_file_name("wt-t-rev");
+        write_file(&wt, "rev.txt", "review commit\n")?;
+        ok(&wt, "git", &["add", "rev.txt"])?;
+        ok(&wt, "git", &["commit", "-m", "rev change"])?;
+        ok(
+            repo,
+            WORKCTL,
+            &["finish", "T-REV", "--agent", "author", "--summary", "done"],
+        )?;
+        ok(
+            repo,
+            WORKCTL,
+            &["integrate", "claim", "T-REV", "--agent", "reviewer-1"],
+        )?;
+
+        let blocked_json: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-WAIT", "--json"])?)?;
+        ensure!(blocked_json["claimable"] == false);
+        ensure!(blocked_json["blockers"][0]["kind"] == "scope");
+        ensure!(blocked_json["blockers"][0]["task_id"] == "T-REV");
+        ensure!(blocked_json["blockers"][0]["lease_kind"] == "integration");
+        ensure!(blocked_json["blockers"][0]["agent"] == "reviewer-1");
+        ensure!(blocked_json["blockers"][0]["integration_phase"] == "claimed");
+
+        // Claim rejects identically while the integration lease is live.
+        let err = fail(repo, WORKCTL, &["claim", "T-WAIT", "--agent", "author-2"])?;
+        ensure!(
+            err.contains("scope conflict") && err.contains("integration"),
+            "unexpected claim error: {err}"
+        );
+
+        // Releasing the integration lease unblocks T-WAIT in both explain and claim.
+        ok(
+            repo,
+            WORKCTL,
+            &[
+                "integrate",
+                "release",
+                "T-REV",
+                "--agent",
+                "reviewer-1",
+                "--fence",
+                "1",
+            ],
+        )?;
+        let unblocked_json: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-WAIT", "--json"])?)?;
+        ensure!(unblocked_json["claimable"] == true);
+        ensure!(
+            unblocked_json["blockers"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        ok(repo, WORKCTL, &["claim", "T-WAIT", "--agent", "author-2"])?;
+        Ok(())
+    })
+}
+
+// @spec WCTL-READY-001, WCTL-READY-002
+#[test]
+fn non_claimable_states_explain_state_and_blocked_queue_conflicts() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-DONE", "crates/done/**", "", false)?;
+        add_task(repo, "T-BLK", "crates/blk/**", "T-MISSING", false)?;
+
+        let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
+        conn.execute("UPDATE tasks SET state = 'done' WHERE id = 'T-DONE'", [])?;
+        conn.execute("UPDATE tasks SET state = 'blocked' WHERE id = 'T-BLK'", [])?;
+        drop(conn);
+
+        let done_json: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-DONE", "--json"])?)?;
+        ensure!(done_json["claimable"] == false);
+        ensure!(done_json["status"] == "done");
+        ensure!(done_json["blockers"][0]["kind"] == "state");
+        ensure!(done_json["blockers"][0]["state"] == "done");
+
+        let blk_json: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["explain", "T-BLK", "--json"])?)?;
+        ensure!(blk_json["claimable"] == false);
+        ensure!(blk_json["status"] == "blocked");
+        ensure!(blk_json["blockers"][0]["kind"] == "state");
+        ensure!(blk_json["blockers"][0]["state"] == "blocked");
+        ensure!(blk_json["blockers"][1]["kind"] == "dependency");
+        ensure!(blk_json["blockers"][1]["task_id"] == "T-MISSING");
+        ensure!(blk_json["blockers"][1]["state"] == "missing");
+
+        // Verify legacy DB without integration_leases table stays readable without migration.
+        let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
+        conn.execute("DROP TABLE integration_leases", [])?;
+        drop(conn);
+
+        let ready_out: Value =
+            serde_json::from_str(&ok(repo, WORKCTL, &["ready", "--all", "--json"])?)?;
+        ensure!(ready_out["tasks"].as_array().map(Vec::len) == Some(2));
+        let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
+        let table_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params!["integration_leases"],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            table_count == 0,
+            "ready must not migrate missing integration_leases table"
+        );
+        Ok(())
+    })
+}

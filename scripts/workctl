@@ -1,0 +1,17 @@
+#!/usr/bin/env sh
+set -eu
+
+GIT_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+if [ -z "$GIT_COMMON_DIR" ]; then
+    echo "workctl: must be run inside a Git repository" >&2
+    exit 1
+fi
+
+if [ -x "$GIT_COMMON_DIR/bin/workctl.exe" ]; then
+    exec "$GIT_COMMON_DIR/bin/workctl.exe" "$@"
+elif [ -x "$GIT_COMMON_DIR/bin/workctl" ]; then
+    exec "$GIT_COMMON_DIR/bin/workctl" "$@"
+else
+    echo "workctl: binary not found at $GIT_COMMON_DIR/bin/workctl(.exe). Build and install it first." >&2
+    exit 1
+fi
