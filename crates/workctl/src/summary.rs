@@ -37,7 +37,7 @@ impl StateCounts {
 // @spec WCTL-SUM-001, WCTL-READY-001, WCTL-REC-002
 pub fn render(conn: &Connection, cwd: &Path) -> Result<String> {
     let now = now_epoch_secs()?;
-    render_with(conn, now, |tasks| observe(cwd, tasks, now))
+    render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))
 }
 
 #[cfg(test)]
@@ -59,7 +59,23 @@ fn render_with(
     let evaluated = evaluate_all(&tasks, &open_integrations, &observe(&tasks), now);
     let queue = format_ready_queue(&evaluated);
     let recover = format_recovery(&evaluated);
-    assemble(&counts, &leases, &integrations, &queue, &recover)
+    let mut out = assemble(&counts, &leases, &integrations, &queue, &recover)?;
+    if let Some(reason) = config_problem(&evaluated) {
+        writeln!(out, "config | {reason}")?;
+    }
+    Ok(out)
+}
+
+/// Returns why the configuration blocks new claims. Every affected task reports the same file.
+// @spec WCTL-CFG-009
+fn config_problem(evaluated: &[TaskReadiness]) -> Option<&str> {
+    evaluated
+        .iter()
+        .flat_map(|eval| &eval.blockers)
+        .find_map(|blocker| match blocker {
+            ReadinessBlocker::Config { detail, .. } => Some(detail.as_str()),
+            _ => None,
+        })
 }
 
 fn count_states(tasks: &[TaskRecord]) -> Result<StateCounts> {

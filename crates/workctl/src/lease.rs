@@ -242,8 +242,10 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
         fence_token: fence,
         branch: plan.branch.to_owned(),
     };
+    let rules = plan.layout.rules()?.config.claim_rules();
     let install = LeaseInstall::write(plan.root, &lease)?;
     let grant = Grant {
+        rules: &rules,
         lease: &lease,
         identity: &identity,
         worktree: &plan.root.to_string_lossy(),
@@ -264,6 +266,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
     match committed {
         Ok(lease_expires_at) => {
             fault(FaultPoint::AfterCommit);
+            layout.forget_checkout_note(&plan.task.id);
             Ok(ClaimOutcome {
                 lease,
                 identity,
@@ -281,12 +284,12 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
 }
 
 /// Claims a task: verifies or creates its worktree, installs the lease file, then commits.
-// @spec WCTL-LEASE-002, WCTL-READY-001, WCTL-REC-002
+// @spec WCTL-LEASE-002, WCTL-READY-001, WCTL-REC-002, WCTL-CFG-005
 pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimOutcome> {
     ensure!(!agent.trim().is_empty(), "--agent cannot be empty");
     let root = repo_root()?;
     let _lock = LeaseLock::acquire(&git_common_dir()?)?;
-    let layout = RepoLayout::discover(&root)?;
+    let layout = RepoLayout::discover(&root, conn)?;
     let tasks = list_tasks(conn)?;
     let task = tasks
         .iter()
@@ -302,9 +305,10 @@ pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimO
         .context("a claimable task has no checkout path")?;
     let branch = checkout.expected_branch.clone();
     let (layout, observed) = if checkout.status == CheckoutStatus::Absent {
-        provision_worktree(&root, &branch, &path)?;
+        layout.note_checkout(id, &path)?;
+        provision_worktree(&root, &branch, &layout.rules()?.base(), &path)?;
         fault(FaultPoint::WorktreeProvisioned);
-        let layout = RepoLayout::discover(&root)?;
+        let layout = layout.refreshed(&root)?;
         let created = layout.inspect(task, &tasks);
         if let Some(problem) = created
             .problem
@@ -384,13 +388,13 @@ mod tests {
                 allow_hotspot: false,
             },
         )?;
-        let before = RepoLayout::discover(&repo)?;
+        let before = RepoLayout::discover(&repo, &conn)?;
         let root = before.primary_root_for_test().with_file_name("wt-t-1");
-        provision_worktree(&repo, "task/t-1", &root)?;
+        provision_worktree(&repo, "task/t-1", "main", &root)?;
         write_text_file(&root.join("a.txt"), "unfinished")?;
         write_text_file(&root.join(LEASE_FILE), "previous lease")?;
 
-        let layout = RepoLayout::discover(&repo)?;
+        let layout = RepoLayout::discover(&repo, &conn)?;
         let tasks = list_tasks(&conn)?;
         let observed = layout.inspect(&tasks[0], &tasks);
         let plan = |observed| Transfer {

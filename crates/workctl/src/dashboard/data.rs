@@ -163,6 +163,12 @@ fn dashboard_blocker_json(id: &str, blocker: &ReadinessBlocker) -> Option<Value>
             "changes": changes,
             "detail": detail
         })),
+        ReadinessBlocker::Config { code, detail } => Some(json!({
+            "kind": "config",
+            "task_id": id,
+            "code": code,
+            "detail": detail
+        })),
         ReadinessBlocker::State { .. } => None,
     }
 }

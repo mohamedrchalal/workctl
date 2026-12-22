@@ -9,14 +9,16 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::command;
 use crate::db::TaskRecord;
 use crate::gc::{WorktreeEntry, WorktreeRole, list_worktrees, same_path};
-use crate::git::{checked_git_output, git_output, run_git};
+use crate::git::{checked_git_output, git_output, hash_bytes, run_git};
 use crate::lease::WorktreeLease;
 use crate::readiness::is_active_task_claim;
+use crate::rules::{self, Rules};
 
 /// Lease file at the root of a claimed worktree.
 pub const LEASE_FILE: &str = ".worktree-lease.json";
@@ -160,6 +162,8 @@ pub struct Checkout {
     pub head: Option<String>,
     pub status: CheckoutStatus,
     pub problem: Option<Problem>,
+    /// Why the repository's configuration does not allow new ownership of this task.
+    pub config_problem: Option<Problem>,
     pub changes: ChangeCounts,
     pub operation: Option<&'static str>,
     pub lease_file: LeaseFile,
@@ -178,6 +182,7 @@ impl Checkout {
             head: None,
             status: CheckoutStatus::Absent,
             problem: None,
+            config_problem: None,
             changes: ChangeCounts {
                 staged: 0,
                 unstaged: 0,
@@ -261,7 +266,7 @@ impl Checkout {
             manifest.push(0);
             manifest.extend_from_slice(content.as_bytes());
         }
-        let digest = hash_manifest(root, &manifest)?;
+        let digest = hash_bytes(root, &manifest)?;
         Ok(digest.chars().take(16).collect())
     }
 
@@ -327,25 +332,6 @@ fn hash_files(root: &Path, batch: &mut Vec<&Path>, ids: &mut Vec<String>) -> Res
     Ok(())
 }
 
-fn hash_manifest(root: &Path, manifest: &[u8]) -> Result<String> {
-    use std::io::Write;
-    use std::process::Stdio;
-    let args = ["hash-object", "--stdin"];
-    let mut child = command::at(Some(root), "git")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to execute git hash-object")?;
-    child
-        .stdin
-        .take()
-        .context("missing Git stdin")?
-        .write_all(manifest)?;
-    checked_git_output(&child.wait_with_output()?, &args)
-}
-
 /// Checkouts observed for tasks that could be claimed, keyed by task ID.
 pub type Observations = BTreeMap<String, Checkout>;
 
@@ -355,11 +341,13 @@ pub struct RepoLayout {
     common_dir: PathBuf,
     primary_root: PathBuf,
     worktrees: Vec<WorktreeEntry>,
+    /// Rules in force, or why there are none that can be used.
+    rules: Result<Rules, String>,
 }
 
 impl RepoLayout {
-    /// Reads Git's worktree registrations from any checkout of the repository.
-    pub fn discover(cwd: &Path) -> Result<Self> {
+    /// Reads Git's worktree registrations and the configuration from any checkout.
+    pub fn discover(cwd: &Path, ledger: &Connection) -> Result<Self> {
         let common = run_git(
             Some(cwd),
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -375,7 +363,22 @@ impl RepoLayout {
             common_dir: PathBuf::from(common),
             primary_root,
             worktrees,
+            rules: rules::load(Some(ledger), cwd).map_err(|error| format!("{error:#}")),
         })
+    }
+
+    /// Reads the worktree registrations again under the same rules.
+    pub fn refreshed(self, cwd: &Path) -> Result<Self> {
+        Ok(Self {
+            worktrees: list_worktrees(cwd)?,
+            ..self
+        })
+    }
+
+    /// Returns the rules in force. An evaluated claimable task always has them.
+    // @spec WCTL-CFG-002
+    pub fn rules(&self) -> Result<&Rules> {
+        self.rules.as_ref().map_err(|why| anyhow::anyhow!("{why}"))
     }
 
     #[cfg(test)]
@@ -383,13 +386,79 @@ impl RepoLayout {
         &self.primary_root
     }
 
-    /// Default checkout for a task: a sibling of the primary checkout.
-    fn derived_path(&self, slug: &str) -> Result<PathBuf> {
-        Ok(self
-            .primary_root
-            .parent()
-            .context("the primary checkout has no parent directory for a sibling worktree")?
-            .join(format!("wt-{slug}")))
+    /// Checkout that the configuration assigns to a task without one.
+    // @spec WCTL-CFG-005
+    fn derived_path(&self, slug: &str) -> Result<PathBuf, Problem> {
+        let unusable = |why: String| Problem::new("config_invalid", why);
+        let config = &self
+            .rules
+            .as_ref()
+            .map_err(|why| unusable(why.clone()))?
+            .config;
+        config
+            .checkout_path(&self.primary_root, slug)
+            .ok_or_else(|| {
+                unusable(format!(
+                    "worktree_path `{}` leaves the file system from `{}`",
+                    config.worktree_path,
+                    self.primary_root.display()
+                ))
+            })
+    }
+
+    /// Refuses a new checkout that would show up as untracked files in the primary checkout.
+    // @spec WCTL-CFG-005
+    fn check_location(&self, path: &Path) -> Result<(), Problem> {
+        // Resolves links and letter case in whatever part of the path exists already.
+        let existing = path.ancestors().find_map(|dir| fs::canonicalize(dir).ok());
+        let primary = fs::canonicalize(&self.primary_root).ok();
+        let inside =
+            matches!((&existing, &primary), (Some(at), Some(root)) if at.starts_with(root));
+        if !inside {
+            return Ok(());
+        }
+        let shown = self.display(path);
+        let ignored = path.to_str().map(|name| {
+            git_output(
+                Some(&self.primary_root),
+                &["check-ignore", "--quiet", "--", name],
+            )
+        });
+        if matches!(ignored, Some(Ok(output)) if output.status.success()) {
+            return Ok(());
+        }
+        Err(Problem::new(
+            "worktree_path_not_ignored",
+            format!(
+                "checkouts would be created inside the repository at `{shown}`, which Git does not ignore; add the directory to .gitignore or change worktree_path"
+            ),
+        ))
+    }
+
+    fn note_path(&self, slug: &str) -> PathBuf {
+        self.common_dir
+            .join("workctl-provision")
+            .join(format!("wt-{slug}"))
+    }
+
+    /// Remembers where a new checkout is about to be created, in case this process dies before the
+    /// ledger records it and the configured location changes. It only says where to look.
+    // @spec WCTL-CFG-005
+    pub fn note_checkout(&self, id: &str, path: &Path) -> Result<()> {
+        let note = self.note_path(&id.to_lowercase());
+        fs::create_dir_all(self.common_dir.join("workctl-provision"))?;
+        let text = path.to_str().context("worktree path is not valid UTF-8")?;
+        fs::write(&note, text).with_context(|| format!("failed to write {}", note.display()))
+    }
+
+    /// Drops the note once the ledger records the checkout. A leftover note does no harm.
+    pub fn forget_checkout_note(&self, id: &str) {
+        let _ = fs::remove_file(self.note_path(&id.to_lowercase()));
+    }
+
+    fn noted_checkout(&self, slug: &str) -> Option<PathBuf> {
+        let path = PathBuf::from(fs::read_to_string(self.note_path(slug)).ok()?);
+        (path.is_absolute() && fs::symlink_metadata(&path).is_ok()).then_some(path)
     }
 
     /// Formats `path` relative to the primary checkout when it is a sibling or inside it.
@@ -410,7 +479,7 @@ impl RepoLayout {
     }
 
     /// Observes the checkout of one task. Failures become an unsafe checkout with a reason.
-    // @spec WCTL-REC-001, WCTL-REC-004, WCTL-LEASE-006
+    // @spec WCTL-REC-001, WCTL-REC-004, WCTL-LEASE-006, WCTL-CFG-009
     #[must_use]
     pub fn inspect(&self, task: &TaskRecord, all: &[TaskRecord]) -> Checkout {
         let slug = task.id.to_lowercase();
@@ -421,26 +490,46 @@ impl RepoLayout {
         if let Err(problem) = check_id(&task.id, all) {
             return Checkout::new(None, branch).refuse(problem);
         }
-        let derived = match self.derived_path(&slug) {
-            Ok(path) => path,
-            Err(error) => {
-                return Checkout::new(None, branch)
-                    .refuse(Problem::new("unreadable_checkout", format!("{error:#}")));
-            }
-        };
+        let mut checkout = self.locate(task, &slug, &branch);
+        if let Err(why) = &self.rules {
+            checkout.config_problem = Some(Problem::new("config_invalid", why.clone()));
+        }
+        checkout
+    }
+
+    /// Looks where the task's checkout is known to be before looking where a new one would go.
+    // @spec WCTL-CFG-005
+    fn locate(&self, task: &TaskRecord, slug: &str, branch: &str) -> Checkout {
         let recorded = task
             .worktree_path
             .as_deref()
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(|path| self.primary_root.join(path));
-        if let Some(path) = recorded.filter(|path| *path != derived) {
-            let found = self.inspect_path(&path, &branch);
+        // A note matters only for a checkout that the ledger never heard of.
+        let present = recorded
+            .clone()
+            .filter(|path| fs::symlink_metadata(path).is_ok());
+        let known = present.or_else(|| self.noted_checkout(slug));
+        for known in known.into_iter().chain(recorded) {
+            let found = self.inspect_path(&known, branch);
             if found.status != CheckoutStatus::Absent {
                 return found;
             }
         }
-        self.inspect_path(&derived, &branch)
+        let derived = match self.derived_path(slug) {
+            Ok(path) => path,
+            Err(problem) => {
+                let mut nowhere = Checkout::new(None, branch.to_owned());
+                nowhere.config_problem = Some(problem);
+                return nowhere;
+            }
+        };
+        let mut found = self.inspect_path(&derived, branch);
+        if found.status == CheckoutStatus::Absent {
+            found.config_problem = self.check_location(&derived).err();
+        }
+        found
     }
 
     fn inspect_path(&self, path: &Path, branch: &str) -> Checkout {
@@ -610,7 +699,7 @@ impl RepoLayout {
 /// Observes every task whose claimability depends on its checkout.
 // @spec WCTL-REC-002
 #[must_use]
-pub fn observe(cwd: &Path, tasks: &[TaskRecord], now: i64) -> Observations {
+pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) -> Observations {
     let candidates: Vec<&TaskRecord> = tasks
         .iter()
         .filter(|task| {
@@ -620,7 +709,7 @@ pub fn observe(cwd: &Path, tasks: &[TaskRecord], now: i64) -> Observations {
     if candidates.is_empty() {
         return Observations::new();
     }
-    match RepoLayout::discover(cwd) {
+    match RepoLayout::discover(cwd, ledger) {
         Ok(layout) => candidates
             .into_iter()
             .map(|task| (task.id.clone(), layout.inspect(task, tasks)))

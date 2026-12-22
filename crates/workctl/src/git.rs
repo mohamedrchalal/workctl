@@ -55,6 +55,24 @@ pub fn run_git_input(root: &Path, args: &[&str], input: &[u8]) -> Result<()> {
     sent.context("writing Git transaction")
 }
 
+/// Returns the object ID that Git gives to `bytes`, without storing them.
+pub fn hash_bytes(root: &Path, bytes: &[u8]) -> Result<String> {
+    let args = ["hash-object", "--stdin"];
+    let mut child = command::at(Some(root), "git")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to execute git hash-object")?;
+    child
+        .stdin
+        .take()
+        .context("missing Git stdin")?
+        .write_all(bytes)?;
+    checked_git_output(&child.wait_with_output()?, &args)
+}
+
 /// Returns the absolute `<git-common-dir>` shared across all worktrees.
 pub fn git_common_dir() -> Result<PathBuf> {
     let raw = run_git(
@@ -97,8 +115,14 @@ pub fn changed_files(staged: bool) -> Result<Vec<String>> {
         .collect()
 }
 
-/// Creates a sibling Git worktree on `branch`. The caller has verified that nothing is there.
-pub fn provision_worktree(repo_root: &Path, branch: &str, worktree_path: &Path) -> Result<()> {
+/// Creates a Git worktree on `branch`, which starts at `base` if it does not exist yet. The caller
+/// has verified that nothing is there.
+pub fn provision_worktree(
+    repo_root: &Path,
+    branch: &str,
+    base: &str,
+    worktree_path: &Path,
+) -> Result<()> {
     let wt_str = worktree_path
         .to_str()
         .context("worktree path is not valid UTF-8")?;
@@ -107,14 +131,9 @@ pub fn provision_worktree(repo_root: &Path, branch: &str, worktree_path: &Path) 
     if branch_exists {
         run_git(Some(repo_root), &["worktree", "add", wt_str, branch])?;
     } else {
-        let base_ref = if run_git(Some(repo_root), &["rev-parse", "--verify", "main"]).is_ok() {
-            "main"
-        } else {
-            "HEAD"
-        };
         run_git(
             Some(repo_root),
-            &["worktree", "add", "-b", branch, wt_str, base_ref],
+            &["worktree", "add", "-b", branch, wt_str, base],
         )?;
     }
     Ok(())

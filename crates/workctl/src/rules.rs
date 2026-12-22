@@ -1,0 +1,387 @@
+//! Decides which copy of the configuration is in force, and which branch it is read from.
+//!
+//! Rules come from the commit at the tip of the target branch, out of Git's object store. A working
+//! tree, a task branch or a review candidate is written by the agent whose work is being judged, so
+//! none of them can supply a rule. The operator's choice of target lives in the local ledger.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+
+use crate::config::{CONFIG_FILE, Config, DEFAULT_TARGET, check_branch_name, show_command};
+use crate::db::{now_epoch_secs, table_exists};
+use crate::git::{checked_git_output, git_output, run_git};
+use crate::integration_git::pending_publication;
+use crate::lease::LeaseLock;
+use crate::readiness::load_open_integration_leases;
+use crate::trust;
+
+const TARGET_KEY: &str = "target_branch";
+
+/// Branch that work is published to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub branch: String,
+    /// Whether the operator chose it with `init --target`.
+    pub recorded: bool,
+}
+
+impl Target {
+    /// Returns `true` for branches that never take direct writes and are never collected.
+    // @spec WCTL-CFG-004
+    #[must_use]
+    pub fn protects(&self, branch: &str) -> bool {
+        branch == self.branch || matches!(branch, "main" | "master")
+    }
+
+    /// Full name of the branch, which no tag or remote branch can shadow.
+    #[must_use]
+    pub fn full_ref(&self) -> String {
+        format!("refs/heads/{}", self.branch)
+    }
+}
+
+/// Configuration in force, with its origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rules {
+    pub target: Target,
+    /// Commit the file was read from. Absent when the default target does not exist.
+    pub commit: Option<String>,
+    /// Object ID of the file, or `None` for built-in rules.
+    pub blob: Option<String>,
+    pub config: Config,
+}
+
+impl Rules {
+    /// Start point of new task branches: the target, or HEAD when nobody chose one and there is no
+    /// `main`.
+    // @spec WCTL-CFG-004
+    #[must_use]
+    pub fn base(&self) -> String {
+        if self.commit.is_some() {
+            self.target.full_ref()
+        } else {
+            "HEAD".to_owned()
+        }
+    }
+}
+
+/// Reads one ledger setting. Ledgers from older versions have none.
+pub fn setting(conn: &Connection, key: &str) -> Result<Option<String>> {
+    if !table_exists(conn, "settings")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// Stores one ledger setting, or removes it.
+pub fn store_setting(conn: &Connection, key: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(value) => conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?,
+        None => conn.execute("DELETE FROM settings WHERE key = ?1", [key])?,
+    };
+    Ok(())
+}
+
+/// Returns the branch chosen by the operator, or `main`.
+// @spec WCTL-CFG-004
+pub fn target(conn: Option<&Connection>) -> Result<Target> {
+    let recorded = match conn {
+        Some(conn) => setting(conn, TARGET_KEY)?,
+        None => None,
+    };
+    Ok(Target {
+        recorded: recorded.is_some(),
+        branch: recorded.unwrap_or_else(|| DEFAULT_TARGET.to_owned()),
+    })
+}
+
+/// Returns the commit at the tip of the target, or `None` when nobody chose one and `main` is absent.
+// @spec WCTL-CFG-004
+pub fn target_tip(cwd: &Path, target: &Target) -> Result<Option<String>> {
+    let tip = branch_tip(cwd, &target.branch)?;
+    ensure!(
+        tip.is_some() || !target.recorded,
+        "the target branch `{}` does not exist; restore it, or choose another with `workctl init --target <BRANCH>`",
+        target.branch
+    );
+    Ok(tip)
+}
+
+fn branch_tip(cwd: &Path, branch: &str) -> Result<Option<String>> {
+    let revision = format!("refs/heads/{branch}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", &revision];
+    let output = git_output(Some(cwd), &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked_git_output(&output, &args).map(Some)
+}
+
+/// Loads the configuration in force.
+// @spec WCTL-CFG-001, WCTL-CFG-003
+pub fn load(conn: Option<&Connection>, cwd: &Path) -> Result<Rules> {
+    let target = target(conn)?;
+    let Some(commit) = target_tip(cwd, &target)? else {
+        return Ok(Rules {
+            target,
+            commit: None,
+            blob: None,
+            config: Config::builtin(),
+        });
+    };
+    at_commit(cwd, target, commit)
+}
+
+/// Loads the configuration of one commit on the target branch.
+// @spec WCTL-CFG-002, WCTL-CFG-003
+pub fn at_commit(cwd: &Path, target: Target, commit: String) -> Result<Rules> {
+    let place = format!("`{CONFIG_FILE}` on `{}`", target.branch);
+    let found = read_committed(cwd, &commit).with_context(|| place.clone())?;
+    let (blob, config) = match found {
+        Some((blob, bytes)) => {
+            let config = Config::parse(&bytes).map_err(|why| anyhow::anyhow!("{place}: {why}"))?;
+            (Some(blob), config)
+        }
+        None => (None, Config::builtin()),
+    };
+    if let Some(named) = config
+        .target_branch
+        .as_deref()
+        .filter(|named| *named != target.branch)
+    {
+        bail!(
+            "{place}: target_branch is {named:?}, but workctl follows `{}`; run `{}` or correct the file",
+            target.branch,
+            init_command(named)
+        );
+    }
+    Ok(Rules {
+        target,
+        commit: Some(commit),
+        blob,
+        config,
+    })
+}
+
+/// Suggests a command that is safe to paste, whatever the file contained.
+fn init_command(branch: &str) -> String {
+    let plain = show_command(&[branch.to_owned()]) == branch;
+    let shown = if plain { branch } else { "<BRANCH>" };
+    format!("workctl init --target {shown}")
+}
+
+/// Refuses a candidate that would leave the target without usable rules.
+// @spec WCTL-CFG-003
+pub fn check_candidate_file(cwd: &Path, rules: &Rules, candidate: &str) -> Result<()> {
+    let place = format!("the candidate's `{CONFIG_FILE}`");
+    let Some((_, bytes)) = read_committed(cwd, candidate).with_context(|| place.clone())? else {
+        ensure!(
+            rules.blob.is_none(),
+            "the candidate removes `{CONFIG_FILE}`, which would silently return this repository to built-in rules; remove it on `{}` directly if that is intended",
+            rules.target.branch
+        );
+        return Ok(());
+    };
+    let config = Config::parse(&bytes).map_err(|why| anyhow::anyhow!("{place}: {why}"))?;
+    if let Some(named) = config
+        .target_branch
+        .filter(|named| *named != rules.target.branch)
+    {
+        bail!(
+            "{place}: target_branch is {named:?}, but this review targets `{}`",
+            rules.target.branch
+        );
+    }
+    Ok(())
+}
+
+/// Reads the file from a commit, without filters, links or the working tree.
+fn read_committed(cwd: &Path, commit: &str) -> Result<Option<(String, Vec<u8>)>> {
+    let entry = run_git(
+        Some(cwd),
+        &["ls-tree", "-z", "--full-tree", commit, "--", CONFIG_FILE],
+    )?;
+    let entry = entry.trim_end_matches('\0');
+    if entry.is_empty() {
+        return Ok(None);
+    }
+    let fields: Vec<&str> = entry.split([' ', '\t']).collect();
+    let [mode, "blob", blob, CONFIG_FILE] = fields[..] else {
+        bail!("it is not a regular file");
+    };
+    ensure!(
+        matches!(mode, "100644" | "100755"),
+        "it is not a regular file"
+    );
+    let args = ["cat-file", "blob", blob];
+    let output = git_output(Some(cwd), &args)?;
+    checked_git_output(&output, &args)?;
+    Ok(Some((blob.to_owned(), output.stdout)))
+}
+
+/// Validates the copy in a working tree before it is committed. Returns `None` if there is none.
+// @spec WCTL-CFG-008
+pub fn read_working_copy(root: &Path) -> Result<Option<Config>> {
+    let path = root.join(CONFIG_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other.with_context(|| format!("`{CONFIG_FILE}` cannot be read"))?,
+    };
+    ensure!(meta.is_file(), "`{CONFIG_FILE}`: it is not a regular file");
+    let bytes = std::fs::read(&path).with_context(|| format!("`{CONFIG_FILE}` cannot be read"))?;
+    Config::parse(&bytes)
+        .map(Some)
+        .map_err(|why| anyhow::anyhow!("`{CONFIG_FILE}` in this checkout: {why}"))
+}
+
+/// Explains that a file in this checkout is ignored because the target has none.
+// @spec WCTL-CFG-008
+#[must_use]
+pub fn unlanded_note(rules: &Rules, root: &Path) -> Option<String> {
+    let present = std::fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok();
+    (present && rules.blob.is_none()).then(|| {
+        format!(
+            "note: `{CONFIG_FILE}` in this checkout is not in effect; rules come from the tip of `{}`, which has no such file",
+            rules.target.branch
+        )
+    })
+}
+
+/// Records the branch that work is published to.
+// @spec WCTL-CFG-004
+pub fn set_target(
+    conn: &mut Connection,
+    common_dir: &Path,
+    root: &Path,
+    branch: &str,
+) -> Result<()> {
+    check_branch_name(branch).map_err(|why| anyhow::anyhow!("--target {why}"))?;
+    // Claims read the target while they hold this lock.
+    let _lock = LeaseLock::acquire(common_dir)?;
+    let commit = branch_tip(root, branch)?
+        .with_context(|| format!("the local branch `{branch}` does not exist"))?;
+    let chosen = Target {
+        branch: branch.to_owned(),
+        recorded: true,
+    };
+    at_commit(root, chosen, commit)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = target(Some(&tx))?;
+    if current.branch != branch {
+        let now = now_epoch_secs()?;
+        if let Some(lease) = load_open_integration_leases(&tx)?
+            .into_iter()
+            .find(|lease| lease.expires_at > now)
+        {
+            bail!(
+                "`{}` is under review by {} for `{}`; finish or release that review before changing the target",
+                lease.task_id,
+                lease.agent,
+                current.branch
+            );
+        }
+        ensure!(
+            !pending_publication(root)?,
+            "a publication to `{}` has not finished updating its checkout; repeat `workctl integrate publish` or run `workctl mark-done` before changing the target",
+            current.branch
+        );
+    }
+    store_setting(&tx, TARGET_KEY, Some(branch))?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Builds the document printed by `config --json`.
+// @spec WCTL-CFG-008
+pub fn to_json(conn: Option<&Connection>, rules: &Rules) -> Result<Value> {
+    let config = &rules.config;
+    let mut settings = serde_json::Map::new();
+    for (name, value) in [
+        ("worktree_path", json!(config.worktree_path)),
+        ("lease_minutes", json!(config.lease_minutes)),
+        ("protected_files", json!(all_protected(config))),
+        ("checks", json!(config.checks.commands())),
+        ("spec_check", json!(config.spec_check)),
+    ] {
+        settings.insert(
+            name.to_owned(),
+            json!({"value": value, "source": config.source(name)}),
+        );
+    }
+    Ok(json!({
+        "schema_version": 1,
+        "target_branch": rules.target.branch,
+        "target_source": if rules.target.recorded { "recorded" } else { "default" },
+        "commit": rules.commit,
+        "file": rules.blob,
+        "profile": config.profile.as_str(),
+        "settings": settings,
+        "checks_status": trust::status(conn, &config.checks)?.as_str(),
+    }))
+}
+
+fn all_protected(config: &Config) -> Vec<String> {
+    let mut all = vec![CONFIG_FILE.to_owned()];
+    all.extend(
+        config
+            .protected_files
+            .iter()
+            .filter(|glob| *glob != CONFIG_FILE)
+            .cloned(),
+    );
+    all
+}
+
+/// Renders the configuration for people.
+// @spec WCTL-CFG-008
+pub fn to_text(conn: Option<&Connection>, rules: &Rules) -> Result<String> {
+    use std::fmt::Write;
+    let config = &rules.config;
+    let mut out = String::new();
+    let chosen = if rules.target.recorded {
+        "chosen with `workctl init --target`"
+    } else {
+        "default"
+    };
+    writeln!(out, "target branch    {} ({chosen})", rules.target.branch)?;
+    let short = |oid: &str| oid.chars().take(12).collect::<String>();
+    match (&rules.blob, &rules.commit) {
+        (Some(_), Some(commit)) => {
+            writeln!(out, "rules            {CONFIG_FILE} at {}", short(commit))?;
+        }
+        _ => writeln!(
+            out,
+            "rules            built in; the target has no {CONFIG_FILE}"
+        )?,
+    }
+    writeln!(out, "profile          {}\n", config.profile.as_str())?;
+    let mut row = |name: &str, value: &str| {
+        let source = match config.source(name) {
+            "file" => CONFIG_FILE,
+            _ => "default",
+        };
+        writeln!(out, "{name:<16} {value}  [{source}]")
+    };
+    row("worktree_path", &config.worktree_path)?;
+    row("lease_minutes", &config.lease_minutes.to_string())?;
+    row("protected_files", &show_command(&all_protected(config)))?;
+    row("spec_check", &config.spec_check.to_string())?;
+    let commands = config.checks.commands();
+    let status = trust::status(conn, &config.checks)?;
+    row("checks", status.describe())?;
+    for command in commands {
+        writeln!(out, "  {}", show_command(&command))?;
+    }
+    Ok(out)
+}

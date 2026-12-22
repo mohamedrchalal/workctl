@@ -10,8 +10,7 @@ use serde_json::json;
 
 use crate::build_target::{TargetResolutionPolicy, resolve_for_checkout};
 use crate::db::{
-    LEASE_TTL_SECS, TaskRecord, append_event, fetch_task, now_epoch_secs, pin_legacy_submission,
-    reviewed_source,
+    TaskRecord, append_event, fetch_task, now_epoch_secs, pin_legacy_submission, reviewed_source,
 };
 use crate::git::repo_root;
 use crate::integration_git::{
@@ -19,6 +18,7 @@ use crate::integration_git::{
 };
 
 const MAIN: &str = "refs/heads/main";
+const LEASE_TTL_SECS: i64 = 30 * 60;
 
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(

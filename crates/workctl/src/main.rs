@@ -16,17 +16,21 @@ mod integration_git;
 mod lease;
 mod readiness;
 mod recovery;
+mod rules;
 mod scope;
 mod spec_check;
 mod summary;
 mod timeline;
+mod trust;
 
+use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
 use crate::build_lock::exec_with_build_lock;
+use crate::config::{CONFIG_FILE, Profile};
 use crate::db::{
     NewTaskSpec, add_task, finish_task, get_task_context, heartbeat_task, init_schema, open_db,
     open_db_readonly, reopen_task, verify_write,
@@ -35,6 +39,7 @@ use crate::git::{git_common_dir, repo_root};
 use crate::lease::{ClaimIdentity, ClaimOutcome, claim_task};
 use crate::readiness::{ReadinessStatus, TaskReadiness};
 use crate::recovery::{ResumeRequest, SCHEMA_VERSION};
+use crate::rules::Rules;
 use crate::scope::{parse_csv, parse_scope_csv};
 use crate::spec_check::run_spec_check;
 
@@ -52,7 +57,30 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Initialize `<git-common-dir>/workctl.db` in WAL mode.
-    Init,
+    Init {
+        /// Local branch that work is published to and whose `workctl.toml` is in force.
+        /// Stays `main` until set.
+        #[arg(long, value_name = "BRANCH")]
+        target: Option<String>,
+    },
+    /// Show the configuration in force and where each setting comes from (read-only).
+    Config {
+        /// Validate the `workctl.toml` in this checkout before you commit it.
+        #[arg(long, default_value_t = false)]
+        check: bool,
+        /// Emit versioned machine-readable JSON output.
+        #[arg(long, default_value_t = false, conflicts_with = "check")]
+        json: bool,
+    },
+    /// Review the commands that `workctl.toml` asks verification to run, and approve them.
+    Trust {
+        /// Approve the commands shown with this digest.
+        #[arg(long, value_name = "DIGEST")]
+        accept: Option<String>,
+        /// Withdraw approval.
+        #[arg(long, default_value_t = false, conflicts_with = "accept")]
+        revoke: bool,
+    },
     /// Register a new task in the shared queue.
     Add(AddArgs),
     /// List claimable tasks, or inspect full-queue / single-task readiness blockers (read-only).
@@ -90,7 +118,7 @@ enum Command {
         /// Task ID to inspect.
         id: String,
     },
-    /// Claim a task in its own sibling worktree `../wt-<id>` and print your claim identity.
+    /// Claim a task in its own worktree, `../wt-<id>` by default, and print your claim identity.
     Claim {
         /// Task ID to claim.
         id: String,
@@ -101,7 +129,7 @@ enum Command {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Extend your lease by 30 minutes.
+    /// Extend your lease by the length it was claimed with, 30 minutes by default.
     Heartbeat {
         /// Task ID to renew.
         id: String,
@@ -147,7 +175,7 @@ enum Command {
         /// Task ID to mark done.
         id: String,
     },
-    /// Coordinate reviews and publish verified candidates to the local main branch.
+    /// Coordinate reviews and publish verified candidates to the local target branch.
     Integrate {
         #[command(subcommand)]
         action: IntegrationCommand,
@@ -278,7 +306,7 @@ struct IntegrationOwner {
 
 #[derive(Debug, Subcommand)]
 enum IntegrationCommand {
-    /// Pin a review submission, a candidate containing it, and current main.
+    /// Pin a review submission, a candidate containing it, and the current target branch.
     Claim {
         id: String,
         #[arg(long)]
@@ -293,9 +321,9 @@ enum IntegrationCommand {
     Heartbeat(IntegrationOwner),
     /// Release this review so another integrator can claim it.
     Release(IntegrationOwner),
-    /// Run just check and just test from the clean pinned candidate checkout.
+    /// Run the configured checks, `just check` and `just test` by default, from the pinned candidate.
     Verify(IntegrationOwner),
-    /// Fast-forward local main and complete the task, or reconcile a completed publication.
+    /// Fast-forward the local target branch and complete the task, or reconcile a completed publication.
     Publish(IntegrationOwner),
 }
 
@@ -308,6 +336,7 @@ fn run_integration(action: IntegrationCommand) -> Result<()> {
             agent,
             candidate,
         } => {
+            note_unlanded_file(&conn)?;
             let fence = integration::claim(&mut conn, &id, &agent, candidate.as_deref())?;
             println!("Claimed review {id} (agent={agent}, fence={fence})");
         }
@@ -347,16 +376,9 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init => {
-            let common_dir = git_common_dir()?;
-            let conn = open_db(&common_dir)?;
-            init_schema(&conn)?;
-            integration::init_schema(&conn)?;
-            println!(
-                "Initialized workctl DB at {}",
-                common_dir.join("workctl.db").display()
-            );
-        }
+        Command::Init { target } => run_init(target.as_deref())?,
+        Command::Config { check, json } => run_config(check, json)?,
+        Command::Trust { accept, revoke } => run_trust(accept.as_deref(), revoke)?,
         Command::Add(args) => run_add(args)?,
         Command::Ready { all, task, json } => print_ready(all, task.as_deref(), json)?,
         Command::Explain { id, json } => print_explain(&id, json)?,
@@ -410,11 +432,7 @@ fn run() -> Result<ExitCode> {
             println!("Marked {id} as done");
         }
         Command::Integrate { action } => run_integration(action)?,
-        Command::SpecCheck => {
-            let root = repo_root()?;
-            let verified = run_spec_check(&root)?;
-            println!("spec-check passed ({verified} @spec annotation(s) verified)");
-        }
+        Command::SpecCheck => run_spec_command()?,
         Command::ExecBuild { command } => {
             let common_dir = git_common_dir()?;
             let root = repo_root()?;
@@ -434,6 +452,108 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+// @spec WCTL-CFG-004
+fn run_init(target: Option<&str>) -> Result<()> {
+    let common_dir = git_common_dir()?;
+    let mut conn = open_initialized_db()?;
+    println!(
+        "Initialized workctl DB at {}",
+        common_dir.join("workctl.db").display()
+    );
+    if let Some(branch) = target {
+        rules::set_target(&mut conn, &common_dir, &repo_root()?, branch)?;
+        println!("Target branch: {branch}");
+    }
+    Ok(())
+}
+
+/// Loads the rules in force and points out a file in this checkout that is not.
+// @spec WCTL-CFG-008
+fn load_rules(conn: Option<&rusqlite::Connection>, root: &Path) -> Result<Rules> {
+    let rules = rules::load(conn, root)?;
+    if let Some(note) = rules::unlanded_note(&rules, root) {
+        eprintln!("{note}");
+    }
+    Ok(rules)
+}
+
+/// Prints the same note for commands that load the rules themselves and report their own errors.
+// @spec WCTL-CFG-008
+fn note_unlanded_file(conn: &rusqlite::Connection) -> Result<()> {
+    let root = repo_root()?;
+    if let Ok(rules) = rules::load(Some(conn), &root)
+        && let Some(note) = rules::unlanded_note(&rules, &root)
+    {
+        eprintln!("{note}");
+    }
+    Ok(())
+}
+
+// @spec WCTL-CFG-008
+fn run_config(check: bool, json: bool) -> Result<()> {
+    let root = repo_root()?;
+    let conn = open_db_readonly(&git_common_dir()?)?;
+    if check {
+        let config = rules::read_working_copy(&root)?
+            .with_context(|| format!("this checkout has no `{CONFIG_FILE}`"))?;
+        println!(
+            "`{CONFIG_FILE}` in this checkout is valid (profile {})",
+            config.profile.as_str()
+        );
+        let target = rules::target(conn.as_ref())?.branch;
+        if let Some(named) = config.target_branch.filter(|named| *named != target) {
+            println!(
+                "It names `{named}` as the target, but workctl follows `{target}` until you run `workctl init --target`"
+            );
+        }
+        return Ok(());
+    }
+    let rules = load_rules(conn.as_ref(), &root)?;
+    if json {
+        let doc = rules::to_json(conn.as_ref(), &rules)?;
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        print!("{}", rules::to_text(conn.as_ref(), &rules)?);
+    }
+    Ok(())
+}
+
+// @spec WCTL-TRUST-002
+fn run_trust(accept: Option<&str>, revoke: bool) -> Result<()> {
+    let root = repo_root()?;
+    if revoke {
+        trust::revoke(&open_initialized_db()?)?;
+        println!("Approval withdrawn. Verification will not run repository commands");
+    } else if let Some(digest) = accept {
+        let count = trust::accept(&mut open_initialized_db()?, &root, digest)?;
+        println!("Approved {count} command(s) for this clone. Any change needs approval again");
+    } else {
+        let conn = open_db_readonly(&git_common_dir()?)?;
+        let rules = load_rules(conn.as_ref(), &root)?;
+        print!("{}", trust::show(conn.as_ref(), &root, &rules)?);
+    }
+    Ok(())
+}
+
+// @spec WCTL-SPEC-001, WCTL-CFG-010
+fn run_spec_command() -> Result<()> {
+    let root = repo_root()?;
+    let conn = open_db_readonly(&git_common_dir()?)?;
+    let config = load_rules(conn.as_ref(), &root)?.config;
+    if config.profile == Profile::Generic {
+        bail!(
+            "spec-check reads Rust sources; the `generic` profile in `{CONFIG_FILE}` does not include it"
+        );
+    }
+    ensure!(
+        config.spec_check,
+        "spec-check is turned off by `spec_check = false` in `{CONFIG_FILE}`"
+    );
+    let verified = run_spec_check(&root)?;
+    println!("spec-check passed ({verified} @spec annotation(s) verified)");
+    Ok(())
+}
+
 fn run_add(args: AddArgs) -> Result<()> {
     let spec = NewTaskSpec {
         id: args.id,
@@ -450,6 +570,7 @@ fn run_add(args: AddArgs) -> Result<()> {
 
 fn run_claim(id: &str, agent: &str, json: bool) -> Result<()> {
     let mut conn = open_initialized_db()?;
+    note_unlanded_file(&conn)?;
     let outcome = claim_task(&mut conn, id, agent)?;
     print_outcome("claim", "Claimed", &outcome, json)
 }
@@ -470,7 +591,9 @@ fn run_recover(args: &RecoverArgs) -> Result<()> {
             state,
             reason,
         };
-        let outcome = recovery::resume(&mut open_initialized_db()?, request)?;
+        let mut conn = open_initialized_db()?;
+        note_unlanded_file(&conn)?;
+        let outcome = recovery::resume(&mut conn, request)?;
         return print_outcome("recovery", "Recovered", &outcome, args.json);
     }
     let report = recovery::inspect(&open_readonly_ledger()?, &repo_root()?, &args.id)?;

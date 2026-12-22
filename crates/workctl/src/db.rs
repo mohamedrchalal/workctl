@@ -7,8 +7,10 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::checkout::{Checkout, LEASE_FILE, Observations, validate_task_id};
+use crate::config::ClaimRules;
 use crate::fixture::{FaultPoint, fault};
 use crate::git::{changed_files, current_branch, read_text_file, repo_root};
 use crate::lease::{ClaimIdentity, WorktreeLease};
@@ -16,10 +18,8 @@ use crate::readiness::{
     ReadinessBlocker, TaskReadiness, evaluate_task, format_blocker_line, format_claim_rejection,
     is_active_task_claim, load_open_integration_leases,
 };
-use crate::scope::{is_hotspot, is_in_scope};
-
-/// Default lease TTL in seconds (30 minutes).
-pub const LEASE_TTL_SECS: i64 = 30 * 60;
+use crate::rules;
+use crate::scope::is_in_scope;
 
 /// Task row stored in `<git-common-dir>/workctl.db`.
 #[derive(Debug, Clone)]
@@ -162,7 +162,12 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             summary TEXT,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
-            claim_token TEXT
+            claim_token TEXT,
+            claim_rules TEXT
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,31 +181,42 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id, id);",
     )
     .context("failed to initialize workctl SQLite schema")?;
-    if !has_claim_token(conn)? {
-        add_claim_token_column(conn)?;
+    add_missing_columns(
+        conn,
+        "tasks",
+        &[("claim_token", "TEXT"), ("claim_rules", "TEXT")],
+    )
+}
+
+/// Upgrades a table written by an older version. Older binaries ignore the new columns.
+// @spec WCTL-LEASE-004, WCTL-CFG-006
+pub fn add_missing_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    if missing_columns(conn, table, columns)?.is_empty() {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn has_claim_token(conn: &Connection) -> Result<bool> {
-    let found: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'claim_token'",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(found > 0)
-}
-
-/// Upgrades a ledger written before claims had identities. Older binaries ignore the new column.
-// @spec WCTL-LEASE-004
-fn add_claim_token_column(conn: &Connection) -> Result<()> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     // Another process may have upgraded the ledger while this one waited for the write lock.
-    if !has_claim_token(&tx)? {
-        tx.execute_batch("ALTER TABLE tasks ADD COLUMN claim_token TEXT")?;
+    for (name, kind) in missing_columns(&tx, table, columns)? {
+        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
     }
     tx.commit()?;
     Ok(())
+}
+
+fn missing_columns<'a>(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&'a str, &'a str)],
+) -> Result<Vec<(&'a str, &'a str)>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let present = stmt
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(columns
+        .iter()
+        .filter(|(name, _)| !present.iter().any(|found| found == name))
+        .copied()
+        .collect())
 }
 
 /// Registers a new task inside `BEGIN IMMEDIATE`.
@@ -332,6 +348,8 @@ pub struct Grant<'a> {
     /// Ledger row that the caller evaluated.
     pub previous: &'a TaskRecord,
     pub event: &'a str,
+    /// Lease length and protected files that stay with this claim.
+    pub rules: &'a ClaimRules,
     /// Extra fields for the audit event.
     pub detail: serde_json::Value,
 }
@@ -363,6 +381,37 @@ pub fn evaluate_in_ledger(
     ))
 }
 
+/// Claim rules as stored, with the fence they belong to.
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredRules {
+    fence: i64,
+    #[serde(flatten)]
+    rules: ClaimRules,
+}
+
+/// Returns the rules that the current claim on `task` started with.
+///
+/// A claim made by an older version stored none, and one it made over a newer claim left rules with
+/// an earlier fence behind. Both had the built-in rules.
+// @spec WCTL-CFG-006
+fn claim_rules(conn: &Connection, task: &TaskRecord) -> Result<ClaimRules> {
+    let raw: Option<String> = conn.query_row(
+        "SELECT claim_rules FROM tasks WHERE id = ?1",
+        params![task.id],
+        |row| row.get(0),
+    )?;
+    let Some(raw) = raw else {
+        return Ok(ClaimRules::builtin());
+    };
+    let stored: StoredRules = serde_json::from_str(&raw)
+        .with_context(|| format!("the stored rules of the claim on `{}` are damaged", task.id))?;
+    Ok(if stored.fence == task.fence_token {
+        stored.rules
+    } else {
+        ClaimRules::builtin()
+    })
+}
+
 /// Moves ownership to the prepared lease, or changes nothing.
 ///
 /// `recheck` observes the checkout again inside the transaction and fails if it moved on.
@@ -392,11 +441,16 @@ pub fn commit_grant(
     if blocker.is_some() {
         bail!("{}", format_claim_rejection(&verdict));
     }
-    let expires_at = now + LEASE_TTL_SECS;
+    let expires_at = now + grant.rules.lease_secs;
+    let kept = StoredRules {
+        fence: grant.lease.fence_token,
+        rules: grant.rules.clone(),
+    };
     let changed = tx.execute(
         "UPDATE tasks
          SET state = 'claimed', agent = ?1, fence_token = ?2, lease_expires_at = ?3,
-             branch = ?4, worktree_path = ?5, claim_token = ?6, updated_at = ?7
+             branch = ?4, worktree_path = ?5, claim_token = ?6, updated_at = ?7,
+             claim_rules = ?10
          WHERE id = ?8 AND fence_token = ?9",
         params![
             grant.lease.agent,
@@ -407,7 +461,8 @@ pub fn commit_grant(
             grant.identity.to_string(),
             now,
             id,
-            grant.previous.fence_token
+            grant.previous.fence_token,
+            serde_json::to_string(&kept)?
         ],
     )?;
     if changed != 1 {
@@ -506,8 +561,8 @@ fn check_identity(conn: &Connection, task: &TaskRecord, identity: &ClaimIdentity
     identity.check(task, stored.as_deref())
 }
 
-/// Extends a lease by 30 minutes for the caller that holds it.
-// @spec WCTL-LEASE-004, WCTL-LEASE-005
+/// Extends a lease by the length it was claimed with, for the caller that holds it.
+// @spec WCTL-LEASE-004, WCTL-LEASE-005, WCTL-CFG-006
 pub fn heartbeat_task(
     conn: &mut Connection,
     id: &str,
@@ -516,8 +571,8 @@ pub fn heartbeat_task(
 ) -> Result<i64> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_epoch_secs()?;
-    let expires_at = now + LEASE_TTL_SECS;
     let task = held_task(&tx, "heartbeat", id, agent, identity)?;
+    let expires_at = now + claim_rules(&tx, &task)?.lease_secs;
     if !is_active_task_claim(&task, now) {
         // Another task may have been claimed since this lease ran out.
         let verdict = evaluate_in_ledger(&tx, id, None, now)?;
@@ -546,10 +601,10 @@ pub fn heartbeat_task(
 }
 
 /// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment.
-// @spec WCTL-LEASE-001, WCTL-LEASE-004, WCTL-SCOPE-002, WCTL-HOTSPOT-001
+// @spec WCTL-LEASE-001, WCTL-LEASE-004, WCTL-SCOPE-002, WCTL-HOTSPOT-001, WCTL-CFG-004
 pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Result<usize> {
     let branch = current_branch()?;
-    if branch == "main" || branch == "master" {
+    if rules::target(Some(conn))?.protects(&branch) {
         bail!(
             "direct commits or pushes to `{branch}` are forbidden; claim a task via `workctl claim <ID> --agent <name>`"
         );
@@ -574,7 +629,7 @@ pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Res
     let identity = ClaimIdentity::from_caller(claim)?;
     let task = validate_active_lease(conn, &lease, &branch, &identity)?;
     let files = changed_files(staged)?;
-    validate_file_scopes(&task, &files)?;
+    validate_file_scopes(&task, &claim_rules(conn, &task)?, &files)?;
     Ok(files.len())
 }
 
@@ -635,10 +690,10 @@ fn validate_active_lease(
     Ok(task)
 }
 
-fn validate_file_scopes(task: &TaskRecord, files: &[String]) -> Result<()> {
+fn validate_file_scopes(task: &TaskRecord, rules: &ClaimRules, files: &[String]) -> Result<()> {
     let mut violations = Vec::new();
     for file in files {
-        if is_hotspot(file) && !task.allow_hotspot {
+        if rules.protects(file) && !task.allow_hotspot {
             violations.push(format!(
                 "hotspot file `{file}` blocked (task `{}` does not have allow_hotspot)",
                 task.id
@@ -902,6 +957,7 @@ mod tests {
             worktree,
             previous: &previous,
             event: "task_claimed",
+            rules: &ClaimRules::builtin(),
             detail: serde_json::json!({}),
         };
         let expires_at = commit_grant(conn, grant, |_, _| Ok(Checkout::absent(branch)))?;

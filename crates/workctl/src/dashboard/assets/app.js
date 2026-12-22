@@ -383,7 +383,7 @@ async function refresh() {
     $("repo-name").textContent = repository.name || "Repository";
     $("workspace-name").textContent = repository.name || "Repository";
     $("repository-path").textContent = repository.path || "";
-    $("main-ref").textContent = "main · " + (repository.main_oid ? repository.main_oid.slice(0, 7) : "unavailable");
+    $("main-ref").textContent = (repository.target_branch || "main") + " · " + (repository.main_oid ? repository.main_oid.slice(0, 7) : "unavailable");
     $("updated").textContent = "Updated just now";
     connection(true); showNotice(""); render(); await refreshDetail(false);
   } catch (error) {

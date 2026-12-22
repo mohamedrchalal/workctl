@@ -726,6 +726,11 @@ fn a_broken_file_stops_new_ownership_with_one_answer_and_strands_nobody() -> Res
         &["integrate", "claim", "HELD-1", "--agent", "rita"],
         &["lease_minuts"],
     )?;
+    // Commands that depend on the profile do not guess one.
+    now.refused(&["spec-check"], &["lease_minuts"])?;
+    let command = ["exec-build", "--", "git", "config", "ran.anyway", "yes"];
+    now.refused(&command, &["lease_minuts"])?;
+    ensure!(git(&shop.repo, &["config", "--get", "ran.anyway"]).is_err());
 
     // Repairing the target restores everything, including the interrupted task.
     shop.land(GENERIC)?;
@@ -1060,7 +1065,12 @@ fn changing_the_file_strands_no_claim_and_no_checkout() -> Result<()> {
     git(&held, &["commit", "-qm", "held"])?;
     shop.finish("HELD-1", &identity)?;
 
-    // Interrupted, reopened and half-created checkouts are all found where they are.
+    // Interrupted, reopened and half-created checkouts are all found where they are, and a note that
+    // was left behind cannot hide the checkout that the ledger names.
+    fs::write(
+        shop.repo.join(".git/workctl-provision/wt-back-1"),
+        shop.root.to_string_lossy().as_bytes(),
+    )?;
     let doc = shop.at(T0).json(&["recover", "LEFT-1", "--json"])?;
     ensure!(
         doc["checkout"]["expected_path"] == "../wt-left-1" && doc["resumable"] == true,

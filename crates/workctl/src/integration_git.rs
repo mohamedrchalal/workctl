@@ -13,6 +13,18 @@ use crate::git::{
 const MAIN: &str = "refs/heads/main";
 const PENDING: &str = "refs/workctl/pending-main/";
 
+/// Returns `true` while any publication still has to update a checkout.
+// @spec WCTL-CFG-004
+pub fn pending_publication(root: &Path) -> Result<bool> {
+    let refs = run_git(
+        Some(root),
+        &["for-each-ref", "--format=%(refname)", "refs/workctl/"],
+    )?;
+    Ok(refs
+        .lines()
+        .any(|name| name.starts_with("refs/workctl/pending")))
+}
+
 /// Resolves a revision to its full commit object ID, including annotated tags.
 // @spec WCTL-INT-001
 pub fn resolve(revision: &str) -> Result<String> {

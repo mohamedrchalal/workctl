@@ -134,6 +134,8 @@ pub enum ReadinessBlocker {
         changes: ChangeCounts,
         detail: String,
     },
+    /// The repository's configuration must be repaired before anyone takes a task.
+    Config { code: String, detail: String },
 }
 
 /// Complete read-only readiness evaluation for one task at a single observation epoch.
@@ -221,7 +223,7 @@ pub fn evaluate_queue(conn: &Connection, cwd: &Path) -> Result<(i64, Vec<TaskRea
     let (tasks, integrations) = in_read_snapshot(conn, || {
         Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
     })?;
-    let checkouts = observe(cwd, &tasks, now);
+    let checkouts = observe(cwd, conn, &tasks, now);
     Ok((now, evaluate_all(&tasks, &integrations, &checkouts, now)))
 }
 
@@ -392,6 +394,7 @@ fn evaluate_one(
         blockers.push(build_state_blocker(task, open_by_task, now));
     }
     if eligible_state {
+        blockers.extend(checkout.and_then(build_config_blocker));
         blockers.extend(checkout.and_then(build_recovery_blocker));
     }
     if eligible_state || task.state == "blocked" {
@@ -425,6 +428,16 @@ fn evaluate_one(
         worktree_path: task.worktree_path.clone(),
         blockers,
     }
+}
+
+/// Reports a configuration that cannot be used, before anything else about the task.
+// @spec WCTL-CFG-009
+fn build_config_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
+    let problem = checkout.config_problem.as_ref()?;
+    Some(ReadinessBlocker::Config {
+        code: problem.code.to_owned(),
+        detail: problem.detail.clone(),
+    })
 }
 
 /// Turns an observed checkout into a blocker, unless an ordinary claim can use it safely.
@@ -716,6 +729,10 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             "task `{}` needs recovery: {detail}. Nothing was changed. Inspect it with `workctl recover {}`",
             eval.id, eval.id
         ),
+        ReadinessBlocker::Config { detail, .. } => format!(
+            "task `{}` cannot be claimed until the configuration is repaired: {detail}",
+            eval.id
+        ),
     }
 }
 
@@ -835,6 +852,7 @@ pub fn format_explain_text(eval: &TaskReadiness) -> Result<String> {
 pub fn format_blocker_line(blocker: &ReadinessBlocker) -> String {
     match blocker {
         ReadinessBlocker::State { detail, .. } => format!("[state] {detail}"),
+        ReadinessBlocker::Config { detail, .. } => format!("[config] {detail}"),
         ReadinessBlocker::Dependency {
             task_id,
             state,

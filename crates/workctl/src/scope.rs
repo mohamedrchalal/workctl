@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-/// Protected repository Hotspot globs that require `allow_hotspot = true`.
+/// Protected files of the built-in `rust` profile, which require `allow_hotspot = true`.
 pub const HOTSPOT_PATTERNS: &[&str] = &[
     "docs/high-level-design.md",
     "docs/arrows/index.yaml",
@@ -54,16 +54,6 @@ pub fn parse_scope_csv(raw: &str) -> Vec<String> {
         .map(|glob| normalize_path(&glob))
         .filter(|glob| !glob.is_empty())
         .collect()
-}
-
-/// Returns `true` if `path` matches any protected Hotspot glob.
-// @spec WCTL-HOTSPOT-001
-#[must_use]
-pub fn is_hotspot(path: &str) -> bool {
-    let norm = normalize_path(path);
-    HOTSPOT_PATTERNS
-        .iter()
-        .any(|pattern| matches_glob(pattern, &norm))
 }
 
 /// Returns `true` if `path` matches at least one glob in `scopes`.
@@ -299,6 +289,8 @@ mod tests {
     // @spec WCTL-HOTSPOT-001
     #[test]
     fn hotspot_matcher_identifies_protected_paths() {
+        let rules = crate::config::ClaimRules::builtin();
+        let is_hotspot = |path: &str| rules.protects(path);
         assert!(is_hotspot("docs/high-level-design.md"));
         assert!(is_hotspot("docs/arrows/index.yaml"));
         assert!(is_hotspot("contracts/rubrics/narrative_antipatterns.yaml"));

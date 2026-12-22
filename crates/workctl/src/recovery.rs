@@ -109,7 +109,7 @@ pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
         ))
     })?;
     let task = find(&tasks, id)?;
-    let layout = RepoLayout::discover(cwd)?;
+    let layout = RepoLayout::discover(cwd, conn)?;
     let checkout = layout.inspect(task, &tasks);
     let observations = Observations::from([(id.to_owned(), checkout.clone())]);
     let verdict = evaluate_task(task, &tasks, &integrations, &observations, now);
@@ -201,6 +201,15 @@ fn suggest(
             ]),
         };
     }
+    if checkout.config_problem.is_some() && matches!(task.state.as_str(), "ready" | "claimed") {
+        return SuggestedAction {
+            code: "fix_config",
+            detail:
+                "Repair the configuration, then inspect the task again. Nothing here was changed."
+                    .to_owned(),
+            command: argv(&["workctl", "config"]),
+        };
+    }
     if checkout.status == CheckoutStatus::Unsafe
         && verdict.status == ReadinessStatus::RecoveryRequired
     {
@@ -236,7 +245,7 @@ pub fn resume(conn: &mut Connection, request: ResumeRequest<'_>) -> Result<Claim
         "--reason cannot be empty"
     );
     let _lock = LeaseLock::acquire(&git_common_dir()?)?;
-    let layout = RepoLayout::discover(&repo_root()?)?;
+    let layout = RepoLayout::discover(&repo_root()?, conn)?;
     let tasks = list_tasks(conn)?;
     let task = find(&tasks, id)?;
     if task.fence_token != request.fence {

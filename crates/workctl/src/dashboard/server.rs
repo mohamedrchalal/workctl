@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::{DashboardContext, data};
 use crate::checkout::observe;
 use crate::db::{TaskRecord, now_epoch_secs, open_db_readonly};
+use crate::rules;
 
 pub(super) struct Response {
     pub status: u16,
@@ -123,28 +124,27 @@ fn api(context: &DashboardContext, id: Option<&str>) -> Response {
 fn read_state(context: &DashboardContext, id: Option<&str>) -> Result<Option<Value>> {
     let conn = open_db_readonly(&context.common_dir)?.context("missing task ledger")?;
     let now = now_epoch_secs()?;
-    let main = crate::git::run_git(
-        Some(&context.repository),
-        &["rev-parse", "--verify", "refs/heads/main"],
-    )
-    .ok();
-    let observe = |tasks: &[TaskRecord]| observe(&context.repository, tasks, now);
+    let target = rules::target(Some(&conn))?;
+    let tip = rules::target_tip(&context.repository, &target)
+        .ok()
+        .flatten();
+    let observe = |tasks: &[TaskRecord]| observe(&context.repository, &conn, tasks, now);
     let value = if let Some(id) = id {
         data::detail_with(&conn, now, id, observe)?
     } else {
         let mut state = data::state_with(&conn, now, observe)?;
-        state["repository"] = json!({"name":context.repository.file_name().map(|name|name.to_string_lossy()),"path":context.repository,"main_oid":main});
+        state["repository"] = json!({"name":context.repository.file_name().map(|name|name.to_string_lossy()),"path":context.repository,"target_branch":target.branch,"main_oid":tip});
         state["build_lock"] = json!({"state":build_lock(context)});
         Some(state)
     };
     Ok(value.map(|mut value| {
         if let Some(rows) = value["integrations"].as_array_mut() {
             for row in rows {
-                mark_stale(row, main.as_deref());
+                mark_stale(row, tip.as_deref());
             }
         }
         if value["integration"].is_object() {
-            mark_stale(&mut value["integration"], main.as_deref());
+            mark_stale(&mut value["integration"], tip.as_deref());
         }
         value
     }))

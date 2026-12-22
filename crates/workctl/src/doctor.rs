@@ -18,6 +18,8 @@ use crate::readiness::{
     OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
     is_active_task_claim, live_integration_for_task, load_open_integration_leases,
 };
+use crate::rules::{self, Target};
+use crate::trust::{self, TrustStatus};
 
 /// Diagnostic finding severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -43,6 +45,7 @@ pub enum DiagnosticCategory {
     Dag,
     Worktree,
     Lease,
+    Config,
 }
 
 /// Flat structured diagnostic entry included in [`DoctorReport`].
@@ -179,6 +182,15 @@ pub struct LeaseDiagnostics {
     pub lease_file_mismatches: Vec<LeaseFileMismatch>,
 }
 
+/// Usability of the repository configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ConfigDiagnostics {
+    /// Why the configuration cannot be used.
+    pub error: Option<String>,
+    /// Whether verification may run the checks. Absent when the configuration cannot be used.
+    pub checks_status: Option<&'static str>,
+}
+
 /// Deterministic read-only diagnostic report emitted by `workctl doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
@@ -189,6 +201,7 @@ pub struct DoctorReport {
     pub dag: DagDiagnostics,
     pub worktrees: WorktreeDiagnostics,
     pub leases: LeaseDiagnostics,
+    pub config: ConfigDiagnostics,
     pub findings: Vec<DiagnosticFinding>,
 }
 
@@ -197,6 +210,8 @@ struct ObservedWorktree {
     entry: WorktreeEntry,
     exists_on_disk: bool,
     is_clean: Option<bool>,
+    /// Whether it has the target branch, `main` or `master` checked out.
+    is_protected: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,20 +239,72 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
         let integrations = load_open_integration_leases(conn)?;
         Ok((tasks, integrations))
     })?;
-    let checkouts = observe(current_root, &tasks, now);
+    let checkouts = observe(current_root, conn, &tasks, now);
     let raw_worktrees = list_worktrees(current_root)?;
     let primary_root = select_primary_root(&raw_worktrees, current_root);
-    let observed = observe_worktrees(raw_worktrees)?;
+    let observed = observe_worktrees(raw_worktrees, &rules::target(Some(conn))?)?;
     let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
     report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root);
-    Ok(evaluate_report(
+    let mut report = evaluate_report(
         &tasks,
         report_leases,
         &observed,
         &primary_root,
         now,
         Path::is_dir,
-    ))
+    );
+    report.config = diagnose_config(conn, current_root)?;
+    count_findings(&mut report);
+    Ok(report)
+}
+
+// @spec WCTL-CFG-009
+fn diagnose_config(conn: &Connection, root: &Path) -> Result<ConfigDiagnostics> {
+    Ok(match rules::load(Some(conn), root) {
+        Ok(rules) => ConfigDiagnostics {
+            error: None,
+            checks_status: Some(trust::status(Some(conn), &rules.config.checks)?.as_str()),
+        },
+        Err(error) => ConfigDiagnostics {
+            error: Some(format!("{error:#}")),
+            checks_status: None,
+        },
+    })
+}
+
+fn config_finding(config: &ConfigDiagnostics) -> Option<DiagnosticFinding> {
+    let status = config.checks_status;
+    let (severity, code, detail) = if let Some(error) = &config.error {
+        (
+            DiagnosticSeverity::Error,
+            "config_invalid",
+            format!(
+                "{error}. New claims, reviews and verification are stopped until it is repaired"
+            ),
+        )
+    } else if status == Some(TrustStatus::Untrusted.as_str()) {
+        (
+            DiagnosticSeverity::Warning,
+            "checks_untrusted",
+            "verification will not run the configured checks until you approve them with `workctl trust`".to_owned(),
+        )
+    } else if status == Some(TrustStatus::Missing.as_str()) {
+        (
+            DiagnosticSeverity::Warning,
+            "checks_missing",
+            "no checks are configured, so nothing can be verified or published".to_owned(),
+        )
+    } else {
+        return None;
+    };
+    Some(DiagnosticFinding {
+        severity,
+        category: DiagnosticCategory::Config,
+        code: code.to_owned(),
+        task_id: None,
+        path: None,
+        detail,
+    })
 }
 
 fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf {
@@ -247,7 +314,10 @@ fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf 
         .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
 }
 
-fn observe_worktrees(entries: Vec<WorktreeEntry>) -> Result<Vec<ObservedWorktree>> {
+fn observe_worktrees(
+    entries: Vec<WorktreeEntry>,
+    target: &Target,
+) -> Result<Vec<ObservedWorktree>> {
     let mut observed = Vec::with_capacity(entries.len());
     for entry in entries {
         let exists_on_disk = entry.path.is_dir();
@@ -257,6 +327,9 @@ fn observe_worktrees(entries: Vec<WorktreeEntry>) -> Result<Vec<ObservedWorktree
             Some(is_worktree_clean_except_lease(&entry.path)?)
         };
         observed.push(ObservedWorktree {
+            is_protected: entry
+                .branch_name()
+                .is_some_and(|branch| target.protects(branch)),
             entry,
             exists_on_disk,
             is_clean,
@@ -459,16 +532,13 @@ fn match_worktree_to_task<'a>(
 }
 
 fn is_prunable_done_candidate(observed: &ObservedWorktree, task: &TaskRecord) -> bool {
-    if task.state != "done"
-        || observed.entry.role != WorktreeRole::Linked
-        || observed.entry.is_locked
-        || observed.entry.is_prunable
-        || !observed.exists_on_disk
-        || observed.is_clean != Some(true)
-    {
-        return false;
-    }
-    !matches!(observed.entry.branch_name(), Some("main" | "master"))
+    task.state == "done"
+        && observed.entry.role == WorktreeRole::Linked
+        && !observed.entry.is_locked
+        && !observed.entry.is_prunable
+        && observed.exists_on_disk
+        && observed.is_clean == Some(true)
+        && !observed.is_protected
 }
 
 fn collect_missing_active_worktrees(
@@ -669,26 +739,36 @@ fn assemble_report(
     append_worktree_findings(&worktrees, &mut findings);
     append_lease_findings(&leases, &mut findings);
 
-    let findings: Vec<DiagnosticFinding> = findings.into_iter().collect();
-    let error_count = findings
-        .iter()
-        .filter(|finding| finding.severity == DiagnosticSeverity::Error)
-        .count();
-    let warning_count = findings
-        .iter()
-        .filter(|finding| finding.severity == DiagnosticSeverity::Warning)
-        .count();
-
-    DoctorReport {
+    let mut report = DoctorReport {
         now_epoch,
-        healthy: error_count == 0 && warning_count == 0,
-        error_count,
-        warning_count,
+        healthy: true,
+        error_count: 0,
+        warning_count: 0,
         dag,
         worktrees,
         leases,
-        findings,
-    }
+        config: ConfigDiagnostics::default(),
+        findings: findings.into_iter().collect(),
+    };
+    count_findings(&mut report);
+    report
+}
+
+/// Adds the configuration finding, if any, and derives the totals from the findings.
+fn count_findings(report: &mut DoctorReport) {
+    report.findings.extend(config_finding(&report.config));
+    report.findings.sort();
+    let count = |severity| {
+        let matching = |finding: &&DiagnosticFinding| finding.severity == severity;
+        report.findings.iter().filter(matching).count()
+    };
+    let (errors, warnings) = (
+        count(DiagnosticSeverity::Error),
+        count(DiagnosticSeverity::Warning),
+    );
+    report.error_count = errors;
+    report.warning_count = warnings;
+    report.healthy = errors == 0 && warnings == 0;
 }
 
 fn append_dag_findings(dag: &DagDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
@@ -900,6 +980,12 @@ pub fn format_doctor_text(report: &DoctorReport) -> Result<String> {
         DiagnosticCategory::Lease,
         &report.findings,
     )?;
+    write_category_section(
+        &mut out,
+        "config",
+        DiagnosticCategory::Config,
+        &report.findings,
+    )?;
     Ok(out)
 }
 
@@ -1016,6 +1102,7 @@ mod tests {
             },
             exists_on_disk: true,
             is_clean: Some(true),
+            is_protected: false,
         };
         let report = evaluate_db(&conn, &[primary], NOW, &BTreeSet::new())?;
         assert!(report.healthy);
@@ -1123,6 +1210,7 @@ mod tests {
                 },
                 exists_on_disk: true,
                 is_clean: Some(true),
+                is_protected: false,
             },
             ObservedWorktree {
                 entry: WorktreeEntry {
@@ -1134,6 +1222,7 @@ mod tests {
                 },
                 exists_on_disk: true,
                 is_clean: Some(false),
+                is_protected: false,
             },
         ];
         let existing = BTreeSet::from([PathBuf::from("/wt-ok")]);

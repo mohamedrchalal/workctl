@@ -1289,8 +1289,8 @@ fn unsafe_and_ambiguous_task_ids_never_reach_the_filesystem() -> Result<()> {
     // Rows that an older version could have written.
     lab.db()?.execute_batch(
         "UPDATE tasks SET id='../escape' WHERE id='0';
-         INSERT INTO tasks SELECT 't-1',segment,title,state,scope_paths,depends_on,allow_hotspot,
-           agent,fence_token,lease_expires_at,branch,worktree_path,summary,created_at,updated_at,NULL
+         INSERT INTO tasks (id,segment,title,state,scope_paths,depends_on,created_at,updated_at)
+           SELECT 't-1',segment,title,state,scope_paths,depends_on,created_at,updated_at
            FROM tasks WHERE id='T-1';",
     )?;
     for (id, code) in [
