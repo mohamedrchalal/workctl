@@ -1,45 +1,10 @@
 # `workctl` EARS Specifications
 
-## Opt-in seam verification
-
-- **WCTL-SEAMS-001**: When the operator explicitly selects the `seams` profile, nextest shall exclude only `real_slow_case_passes` and `real_slow_case_fails` in `example-media::slow_cases`. Default and CI selection shall remain unchanged.
-- **WCTL-SEAMS-002**: When `scripts/tests/verify-seams.ps1` runs, it shall list the locked, default-feature workspace through `workctl exec-build` without running tests. It shall check each binary and case identity against both profiles, require the injected balance controls and fail on any unexpected selection difference.
-
-### Seam selection edge audit
-
-| Case | Expected outcome |
-| --- | --- |
-| Missing profile, failed listing or unreadable inventory | Exit nonzero before any test run. |
-| Expected real case missing, renamed or ignored by default | Reject the changed baseline. |
-| Additional case in the same binary or identical case name in a different binary | Keep it selected and flag unexpected real-binary inventory for operator review. |
-| Lost injected control, unexpected skip or extra selected real case | Exit nonzero and identify the mismatch. |
-| A feature-gated FFmpeg, media or shot identity smoke suite appears | Reject the unexpected live suite before execution. |
-| Both inventories match the expected selection | Report exact counts and exclusions as JSON. |
-
-## Administrative operator path inventory
-
-- **WCTL-OPS-001**: When the operator preflight runs with an explicit compiled CLI path, it shall emit one concise JSON document containing that file's observed SHA-256, ordered resolved tool file observations and requested directory observations, without launching commands, reading credential values, opening databases, creating directories, making network requests, or invoking models/devices.
-- **WCTL-OPS-002**: If a required file/tool/root is missing, unreadable, of the wrong kind, or a tool override key is unknown, the preflight shall report the failure and exit nonzero. Otherwise it shall exit zero and explicitly state that only local path availability was checked, not executable validity, versions, engine readiness or production acceptance.
-- **WCTL-OPS-003**: The operator recovery guide shall require quiescence before copying SQLite state, preserve any present WAL/SHM sidecars and required artifact/configuration sets, distinguish logical snapshots from full backups, restore only into a fresh separate destination and verify the copied inventory hashes before inspection or resumed use.
-
-### Operator path inventory edge audit
-
-| Case | Expected outcome |
-| --- | --- |
-| Explicit executable and root paths contain spaces | Literal path observation and CLI SHA-256 succeed without executing files. |
-| PowerShell location differs from the process current directory | Relative CLI, tool and root paths resolve against the PowerShell filesystem location. |
-| A supplied path names a non-filesystem provider | Invalid path; never reinterpret its unresolved name as a filesystem file. |
-| CLI or an overridden tool is absent or a directory | JSON failure and exit 1; no fallback to another tool. |
-| Required nested root is absent | JSON failure; neither root nor missing parent is created. |
-| Required root names a regular file | JSON reports wrong directory kind and exit 1. |
-| Unknown override name | JSON reports invalid override and exit 1. |
-| Same inputs observed twice without changes | Ordered JSON is identical; fixture bytes and modification times remain unchanged. |
-| Source database is live, or restore destination already exists | Manual guide does not authorize copying or overwriting; establish quiescence and a fresh destination first. |
-
 ## Scope & Hotspot Enforcement
 - **WCTL-SCOPE-001**: When evaluating two scope glob sets, `workctl` shall detect any overlapping concrete or wildcard path patterns across normalized POSIX path separators.
 - **WCTL-SCOPE-002**: When validating staged files against a task's `scope_paths`, `workctl` shall reject any file path that does not match at least one declared scope glob.
 - **WCTL-HOTSPOT-001**: When a staged file matches a protected Hotspot pattern and the active task does not have `allow_hotspot = true`, `workctl` shall reject the write.
+- **WCTL-SCOPE-003**: When collecting staged files, `workctl` shall report every changed path literally, including both the old and the new path of a rename and entries whose type changed, so that a rename cannot hide a removal outside the task's scope.
 
 ## Concurrent integrators
 
@@ -62,10 +27,40 @@
 
 ## Task leases and spec checks
 - **WCTL-LEASE-001**: When `verify-write` executes on `main` or `master`, `workctl` shall fail and block direct commits.
-- **WCTL-LEASE-002**: When `claim` runs for a ready or expired-lease task with satisfied dependencies and disjoint scopes, `workctl` shall atomically increment `fence_token`, issue a 30-minute lease, provision sibling worktree `../wt-<id-lowercase>`, and write `.worktree-lease.json`.
+- **WCTL-LEASE-002**: When `claim` runs for a claimable task, `workctl` shall, while holding `workctl-lease.lock`, provision or verify the task's worktree beside the primary checkout, install `.worktree-lease.json`, and then in one `BEGIN IMMEDIATE` transaction re-evaluate the task, increment `fence_token`, issue a 30-minute lease and append `task_claimed`. When any step fails, ownership in the ledger shall be unchanged.
 - **WCTL-LEASE-003**: When `reopen <ID> [--reason "..."]` executes on an `in_review` or `blocked` task, `workctl` shall atomically (inside `BEGIN IMMEDIATE`) set `state = 'ready'`, clear `agent` and `lease_expires_at` while preserving monotonic `fence_token`, `branch`, and `worktree_path`, append a `task_reopened` event with the reason, and reject tasks in `done`, `claimed`, or `ready` states.
+- **WCTL-LEASE-004**: When a claim or transfer succeeds, `workctl` shall issue a claim identity containing the fence and 128 random bits, return it only to that caller, and store it in the ledger without exposing it through any other command, event, lease file or dashboard view. When `heartbeat`, `finish` or `verify-write` runs, `workctl` shall require the caller's identity (`--claim` or `WORKCTL_CLAIM`) and reject a missing, malformed, superseded or unknown identity, even when the agent name matches.
+- **WCTL-LEASE-005**: When a holder renews a lease that has already expired and has not been taken over, `workctl` shall renew it only if no dependency, scope or hotspot blocker exists at that moment.
+- **WCTL-LEASE-006**: When a task is added, `workctl` shall require an ID that is a safe single path segment and does not collide with another ID when compared without case. When an existing ledger holds an unsafe or colliding ID, claim and recovery shall fail closed.
 - **WCTL-SPEC-001**: When `spec-check` executes, `workctl` shall verify that every `// @spec <ID>` annotation in `crates/**/*.rs` resolves to a spec ID defined in `docs/intent/**/*-specs.md`.
 - **WCTL-LOCK-001**: When `exec-build` runs a command, `workctl` shall hold an exclusive OS file lock on `<git-common-dir>/workctl-build.lock` for the command's duration.
+
+## Recovering interrupted work
+
+- **WCTL-REC-001**: When `recover <ID> [--json]` runs without `--resume`, `workctl` shall report the previous owner, fence, expiry, expected and observed checkout and branch, HEAD, staged, unstaged, untracked and unmerged counts, lease file status, blockers, a state digest and a suggested action, without changing the ledger, index, working tree, lease file or refs. JSON output shall carry `schema_version`.
+- **WCTL-REC-002**: When a `ready` or expired task has a checkout with uncommitted or untracked changes, or a merge, rebase, cherry-pick, revert or bisect in progress, the shared evaluator shall report a `recovery` blocker and the status `recovery_required`. `claim` shall refuse and leave the changes, lease file and ownership untouched. An absent checkout or a clean, verified checkout shall not block.
+- **WCTL-REC-003**: When `recover --resume` runs, `workctl` shall require a new owner, the inspected fence, the inspected state digest and a reason. It shall transfer ownership in place only if the task is `ready` or expired, no dependency, scope or hotspot blocker exists, and the fence, ledger row and checkout still match, rechecking them inside the ledger transaction. Of several callers presenting the same fence, exactly one shall succeed.
+- **WCTL-REC-004**: When an expected checkout is a link, is not a directory, belongs to another repository, is not registered as a linked worktree at that path, has another branch or a detached HEAD, is registered but missing, has its branch checked out elsewhere, or has an unsafe lease file, `workctl` shall fail closed with a specific code and write nothing to that path.
+- **WCTL-REC-005**: When a claim or transfer is interrupted between persistence steps, the ledger shall name either the complete previous claim or the complete new claim, unfinished work shall be intact, diagnostics shall identify a lease file that disagrees with the ledger, and repeating the same command shall complete the operation unless it had already been committed.
+- **WCTL-REC-006**: When a transfer commits, `workctl` shall append one `task_recovered` event recording the new and previous owner, both fences, time, reason, branch, HEAD, state digest and change counts. It shall not record file names, file contents or the claim identity.
+
+### Recovery edge audit
+
+| Case | Expected outcome |
+| --- | --- |
+| Staged edit, a further unstaged edit to the same file and an untracked binary | All three survive inspection, a refused claim and a transfer byte for byte, with identical index entries. |
+| The old process writes between inspection and transfer | The digest no longer matches. Transfer is refused with nothing changed. |
+| Two operators resume with the same fence at once | One succeeds. The other gets a stale-state error naming the new fence and owner. |
+| The old process continues under the same agent name | Its identity names the old fence, so renewal, finish and write checks are refused. |
+| The caller copies the current fence from `status` | Refused. The fence alone is not an identity. |
+| Expected path replaced by an unrelated repository, a link, a file or a plain directory | A specific code is reported and no file there is created or changed. |
+| `.worktree-lease.json` replaced by a link to another file | Refused as `lease_file_unsafe`. The link target is unchanged. |
+| Process dies after the lease file is installed and before commit | Previous owner still in the ledger, lease file reported as `ahead`, same command succeeds on retry. |
+| Ledger commit fails without a crash | The previous lease file is restored. |
+| Worktree removed with `git worktree remove` after expiry | Nothing on disk to protect. Ordinary claim recreates it from the task branch. |
+| Worktree directory deleted by hand or moved | `missing_checkout` or `branch_checked_out_elsewhere`. The operator repairs or prunes first. |
+| Holder renews after expiry while another task now holds an overlapping scope | Renewal is refused. |
+| Claim made by an older version with no identity | Renewal and finish are refused with an explanation. After expiry it can be recovered. |
 
 ## Checkout-isolated Cargo build targets
 
@@ -109,7 +104,7 @@
 
 ## Compact multi-agent summary
 
-- **WCTL-SUM-001**: When `summary` executes, `workctl` shall print a read-only compact dashboard and shall not modify task rows, integration leases, or the event log. The dashboard shall contain one `states` line with counts for `ready`, `claimed`, `in_review`, `done`, and `blocked` plus their total. It shall list every active task lease, defined as `state = claimed` with `lease_expires_at` strictly greater than the current epoch second, ordered by task id, showing agent, fence token, remaining TTL in seconds, branch, and worktree path, using `-` when agent, branch, or worktree path is absent. It shall list every open integration lease whose phase is `claimed`, `checking`, or `verified`, ordered by task id, showing agent, integration fence, phase, and remaining TTL in seconds, or `EXPIRED` when `expires_at` is less than or equal to the current epoch second. Released and published integration leases shall be omitted, and a missing `integration_leases` table shall produce an empty integration section. It shall list the ready queue using the same claimability rules as `ready` (task state `ready` or an expired claim, every dependency `done`, and scope disjoint from every active claim), ordered by task id, tagging each row `READY` or `EXPIRED-RECLAIMABLE` and showing segment and title. When the lease, integration, or queue section has no rows, that section shall print `(none)`.
+- **WCTL-SUM-001**: When `summary` executes, `workctl` shall print a read-only compact dashboard and shall not modify task rows, integration leases, or the event log. The dashboard shall contain one `states` line with counts for `ready`, `claimed`, `in_review`, `done`, and `blocked` plus their total. It shall list every active task lease, defined as `state = claimed` with `lease_expires_at` strictly greater than the current epoch second, ordered by task id, showing agent, fence token, remaining TTL in seconds, branch, and worktree path, using `-` when agent, branch, or worktree path is absent. It shall list every open integration lease whose phase is `claimed`, `checking`, or `verified`, ordered by task id, showing agent, integration fence, phase, and remaining TTL in seconds, or `EXPIRED` when `expires_at` is less than or equal to the current epoch second. Released and published integration leases shall be omitted, and a missing `integration_leases` table shall produce an empty integration section. It shall list the ready queue using the same claimability rules as `ready` (task state `ready` or an expired claim, every dependency `done`, and scope disjoint from every active claim), ordered by task id, tagging each row `READY` or `EXPIRED-RECLAIMABLE` and showing segment and title. It shall list every task with a `recovery` blocker under `recover`, ordered by task id, showing the reason code, previous agent, fence and change counts. When a section has no rows, that section shall print `(none)`.
 
 ### Summary edge audit
 
@@ -123,19 +118,21 @@
 | Integration phase `released` or `published` | Omitted from `integrate`. |
 | Integration phase `claimed`, `checking`, or `verified` with `expires_at` in the future | Listed with a positive TTL in seconds. |
 | Integration phase open and `expires_at` equal to or before now | Listed with `ttl=EXPIRED`. |
+| Expired claim whose checkout has unfinished work | Omitted from `queue`. Listed under `recover`. |
 | `integration_leases` table is absent | Integration section prints `(none)` and `summary` succeeds. |
 | `summary` runs against a populated queue | Task rows, integration lease rows, and the event log are unchanged. |
 - **WCTL-DASH-001**: The local dashboard shall expose a consistent read-only view of tasks, dependency and scope blockers, live and expired leases, integration phases and recent events. Claimability shall match the existing queue rules. Missing optional historical tables shall remain readable without migration.
 - **WCTL-DASH-002**: The dashboard server shall bind only to loopback, serve embedded assets and GET-only JSON routes, reject unsupported methods and foreign host/origin requests, and preserve the task database and build lock.
 - **WCTL-DASH-003**: The supervisor interface shall support board, agent/lock and activity views, task search and status/segment filtering, task details with navigable dependencies and event history, live countdowns, empty states, and explicit stale/error feedback. Untrusted task text shall render as text.
 - **WCTL-DASH-004**: When a task's state is `blocked`, dashboard state and task-detail projections shall retain the dependency, scope and hotspot blockers computed by the shared authoritative readiness evaluator. The existing state field shall represent the state blocker, while the blocker list retains its existing schema; a blocked state shall not suppress additional reasons or make the task claimable.
-- **WCTL-DASH-005** When a dashboard test uses a filesystem ledger, the fixture shall reserve an unused directory before opening any database or lock. When the fixture closes, it shall clean up only the files in the directory it reserved.
+- **WCTL-DASH-006**: When a task needs recovery, the dashboard shall distinguish it from an active, waiting or reclaimable task on the board, in the attention count, in a filter and in task details, using the shared evaluator's `recovery` blocker, and shall show the read-only inspection command. The dashboard shall not offer to change ownership.
+- **WCTL-DASH-005**: When a dashboard test uses a filesystem ledger, the fixture shall reserve an unused directory before opening any database or lock. When the fixture closes, it shall clean up only the files in the directory it reserved.
 
 **Fixture edge audit**. A previous test with a recycled process ID may have left a populated directory. Starting two fixtures from the same candidate must yield two separate ledger paths. Closing one must leave the other's sentinel intact. Errors other than a name collision must propagate.
 
 ## Authoritative readiness & blocker explanations
 
-- **WCTL-READY-001**: When evaluating task claimability for `claim`, `ready`, `explain`, `summary`, or `dashboard`, `workctl` shall use one shared authoritative readiness evaluator over a single observation timestamp so every surface agrees 1-to-1 on `claimable`, `expired`, and active blockers. A task shall be claimable if and only if: (1) its state is `ready`, or `claimed` with an expired lease (`lease_expires_at` absent or `<= now`); (2) every dependency in `depends_on` exists in `tasks` and is in state `done`; (3) its `scope_paths` do not overlap any other task holding an active unexpired task lease (`state = 'claimed'` and `lease_expires_at > now`) or active open integration lease (`state = 'in_review'`, matching `task_fence`, `phase IN ('claimed', 'checking', 'verified')`, and `expires_at > now`); and (4) when `allow_hotspot = true`, no other task with `allow_hotspot = true` holds an active unexpired task lease or active open integration lease.
+- **WCTL-READY-001**: When evaluating task claimability for `claim`, `ready`, `explain`, `summary`, or `dashboard`, `workctl` shall use one shared authoritative readiness evaluator over a single observation timestamp so every surface agrees 1-to-1 on `claimable`, `expired`, and active blockers. A task shall be claimable if and only if: (1) its state is `ready`, or `claimed` with an expired lease (`lease_expires_at` absent or `<= now`); (2) every dependency in `depends_on` exists in `tasks` and is in state `done`; (3) its `scope_paths` do not overlap any other task holding an active unexpired task lease (`state = 'claimed'` and `lease_expires_at > now`) or active open integration lease (`state = 'in_review'`, matching `task_fence`, `phase IN ('claimed', 'checking', 'verified')`, and `expires_at > now`); (4) when `allow_hotspot = true`, no other task with `allow_hotspot = true` holds an active unexpired task lease or active open integration lease; and (5) its expected checkout is absent or is its own verified, clean worktree (WCTL-REC-002, WCTL-REC-004).
 - **WCTL-READY-002**: When `ready [--all] [--task <ID>] [--json]` or `explain <ID> [--json]` executes, `workctl` shall open `workctl.db` strictly read-only (`SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only = ON`) inside one read snapshot without mutating the database, creating missing database files, migrating schemas, acquiring write locks, expiring leases, or creating worktrees. Without flags, `ready` shall preserve the compact claimable-only text format; `--all`, `--task <ID>`, and `explain <ID>` shall expose state, dependency (ID and current state), overlapping active scope lease (conflicting task ID, lease kind, agent, fence, remaining TTL, and overlapping scope patterns), and hotspot lock contention blockers; `--json` shall produce deterministic JSON ordered by task ID, blocker identity, and overlapping scope patterns.
 - **WCTL-READY-003**: When another task holds an expired task lease (`lease_expires_at <= now`), an expired integration lease (`expires_at <= now`), a closed integration lease (`released` or `published`), or a stale integration lease (`task_fence` mismatch or task not `in_review`), the authoritative readiness evaluator and `claim` shall not treat it as an active scope or hotspot blocker, and `claim` allow/deny outcomes shall match the evaluator's `claimable` verdict 1-to-1.
 
@@ -160,6 +157,7 @@
 - **WCTL-DOC-001**: When `doctor [--json] [--strict]` executes, `workctl` shall open `workctl.db` strictly read-only (`SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only = ON`) inside one consistent read snapshot without mutating the database, creating a missing database file, migrating schemas, creating or removing worktrees, or acquiring SQLite or Cargo build write locks.
 - **WCTL-DOC-002**: When `doctor` inspects a workspace and task ledger at observation epoch `now`, `workctl` shall run three deterministic (`BTreeMap`/`BTreeSet` sorted) diagnostic checks: (1) **Dependency DAG integrity** detecting missing/unknown dependency IDs, dependency cycles via deterministic graph traversal, and `done` tasks whose existing declared dependency is not `done`; (2) **Worktree hygiene** inspecting `git worktree list --porcelain -z` and task state to report `prunable_done_worktrees` (clean linked worktrees belonging to `done` tasks), `dirty_worktrees` (existing worktrees with uncommitted or untracked changes other than `.worktree-lease.json`), and `missing_active_worktrees` (`claimed` or `in_review` tasks whose recorded `worktree_path` does not exist on disk); and (3) **Lease & review health** reporting `expired_claimed_leases`, `unintegrated_in_review_tasks` (`in_review` tasks with no active unexpired open integration lease matching `task_fence`), and `expired_integration_leases` (open integration leases with `expires_at <= now`).
 - **WCTL-DOC-003**: When emitting diagnostic results, `workctl doctor` shall produce a deterministic `DoctorReport` (human-readable text by default, or JSON with `--json`) containing `healthy` (`error_count == 0 && warning_count == 0`), `error_count`, `warning_count`, structured `dag`, `worktrees`, and `leases` sections, and structured `findings`. Missing dependencies, dependency cycles, `done` tasks with incomplete dependencies, and missing active worktrees shall be classified as errors; worktree hygiene warnings and lease/review health issues shall be classified as warnings. When `--strict` is specified and `error_count > 0`, `workctl doctor` shall print the full report and exit with a non-zero exit status; otherwise it shall exit with status `0`.
+- **WCTL-DOC-004**: When `doctor` runs, it shall report every task with a `recovery` blocker as `lease_recovery_required` and every `claimed` task whose lease file is missing, unreadable or disagrees with the ledger as `lease_file_mismatch`, both as warnings. Inspection shall not refresh or rewrite any Git index.
 
 ### Doctor edge audit
 

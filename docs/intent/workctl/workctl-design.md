@@ -1,42 +1,75 @@
 # `workctl` Low-Level Design (LLD)
 
-## Windows operator readiness boundary
-
-The [operator quickstart](../../operators/quickstart.md) connects the existing
-Rust CLI, segment intent, task coordination and recovery guidance. The PowerShell
-`scripts/operator-preflight.ps1` helper is administrative path inventory, not a
-second production control plane. It requires PowerShell 7, resolves only native
-applications on PATH (or explicit tool overrides), observes file and directory
-availability, and hashes the explicitly supplied compiled CLI. It does not launch
-any tool or CLI command, inspect credentials, create roots, open databases,
-contact services, or install/build/download anything. JSON and exit status
-describe path observations only; executable validity, tool versions, engine/model
-readiness and production acceptance remain unverified.
-
-Cold backup/restore is a manual operator guide. It requires all writers to be
-quiescent, retains present SQLite WAL/SHM sidecars as a set, inventories external
-artifacts and restores into a fresh directory with hash checks. Logical canon or
-research snapshots are separate exports, not complete workflow recovery images.
-
-`workctl` enforces multi-agent workstream isolation, fenced worktree leases, Hotspot file protection, authoritative read-only readiness evaluation, read-only ledger/worktree/lease diagnostics, read-only event timeline and throughput queries, `@spec` linkage verification, and cross-worktree Cargo build serialization for the `example-project` repository. Operators inspect the shared queue through `workctl ready`, `workctl explain`, `workctl summary`, `workctl dashboard`, `workctl doctor`, and `workctl timeline`.
-
-## Opt-in seam verification
-
-The `seams` nextest profile selects the default-feature workspace except the
-two named slow cases. The filter pairs exact test names
-with the exact integration binary ID. Default and CI behavior stay unchanged.
-The [operator procedure](../../operators/seam-tests.md) first compares full
-nextest JSON inventories through the shared `workctl exec-build` lock. This
-detects filter drift and preserves the injected balance tests. Discovery only
-lists tests. This profile offers no process sandbox or live qualification.
+`workctl` enforces multi-agent workstream isolation, fenced worktree leases, Hotspot file protection, authoritative read-only readiness evaluation, read-only ledger/worktree/lease diagnostics, read-only event timeline and throughput queries, `@spec` linkage verification, and cross-worktree Cargo build serialization. Operators inspect the shared queue through `workctl ready`, `workctl explain`, `workctl summary`, `workctl dashboard`, `workctl doctor`, `workctl recover`, and `workctl timeline`.
 
 ## Storage & Concurrency
 - Shared SQLite WAL database at `<git-common-dir>/workctl.db` (`tasks` and append-only `events` tables).
 - All state mutations execute inside `BEGIN IMMEDIATE` transactions with a busy timeout.
 - Monotonic `fence_token` prevents zombie worktrees from committing after lease expiration and reclaim.
 - Review bounce-backs transition `in_review` (or `blocked`) tasks back to `ready` via `workctl reopen`, clearing `agent` and `lease_expires_at` while preserving `fence_token`, `branch`, and `worktree_path` so the next `claim` reuses the existing worktree with a fresh incremented `fence_token`.
+- Lease transfers (`claim` and `recover --resume`) serialize on `<git-common-dir>/workctl-lease.lock`. The operating system releases the lock if the process dies.
 - Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
 - Build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
+
+## Claim identity
+
+A fence number says which claim is current. It does not say who is asking: fences are printed by `status`, stored in the lease file and easy for a stale agent to read back. Agent names are reused all the time. So every claim also carries an identity.
+
+- `claim` and `recover --resume` print a claim identity such as `f2-6b1f...`: the fence, then 128 random bits. It is shown to the claimant once, in text output or `--json`.
+- The ledger keeps the current identity in `tasks.claim_token`. No command, event, lease file or dashboard view prints it again.
+- `heartbeat`, `finish` and `verify-write` require it through `--claim` or the `WORKCTL_CLAIM` environment variable. A Git hook inherits the variable from the process that ran `git commit`, so the original client keeps its own identity even when the checkout has a new owner.
+- The embedded fence lets a rejection say precisely what happened: "you hold fence 1, fence 2 now belongs to agent-b". The rejection never contains the current identity.
+
+This is identity between cooperating clients, not authentication. Anyone who can open the SQLite file can read the column. A client that loses its identity waits for the lease to expire and recovers the task like anyone else.
+
+A holder whose lease expired without being taken over can still renew it, but renewal rechecks dependencies, scope and hotspot conflicts first, because another task may have been claimed in the meantime.
+
+## Recovering interrupted work
+
+An agent can stop at any moment and leave staged edits, further unstaged edits and untracked files in its checkout. The lease expires. The work is still valuable, and nobody has looked at it yet.
+
+**One decision.** `readiness.rs` stays the only place that decides whether a task can be claimed. It now also receives what `checkout.rs` observed on disk for every task that is `ready` or has an expired lease. A checkout that is absent or clean does not block. Anything else adds a `recovery` blocker, and the task becomes `recovery_required` in `ready --all`, `explain`, `status`, `summary`, `doctor` and the dashboard. `claim` uses the same verdict and refuses without touching anything.
+
+**Inspect.** `workctl recover <ID> [--json]` is read-only. It reports the previous owner, fence and expiry, the expected and observed checkout, branch and HEAD, the counts and names of changed files, blockers and a suggested action. It also computes a *state* digest over HEAD, branch, index entries, any merge or rebase in progress and the contents of every changed or untracked file. Git runs with optional locks off, so inspection does not even refresh the index.
+
+**Transfer.** `workctl recover <ID> --resume --agent <NAME> --fence <N> --state <DIGEST> --reason <TEXT>` hands the checkout over in place. The caller must present the fence and the state it inspected. If either changed, nothing is transferred. Nothing is ever reset, cleaned, stashed or committed.
+
+### Which directory is it?
+
+The expected checkout is the recorded path, or `wt-<id>` beside the *primary* checkout for a first claim, no matter which worktree the command runs in. Before trusting an existing path, `checkout.rs` requires all of the following:
+
+- the task ID is a safe single path segment and no other task maps to the same path;
+- the path is a real directory, not a symbolic link or junction, and its `.git` is a regular file;
+- Git reports that path as the top level, with this repository's common directory;
+- Git's own registration points back at this path, as a linked worktree;
+- the task branch is checked out there, and not somewhere else;
+- `.worktree-lease.json` is a regular file or absent.
+
+Identity is established with `git rev-parse` before `git status` runs, so configuration from an unrelated repository is never exercised. A failed check produces a specific code and an unsafe checkout cannot be claimed or resumed.
+
+A path that Git still has registered but that is missing from disk also fails closed, since it may be a moved directory or an unmounted drive. `git worktree repair` or `git worktree prune` is the operator's explicit answer. When Git has no record of the path either, there is nothing left to protect and an ordinary claim recreates the checkout from the task branch.
+
+### Sequence
+
+SQLite can make its own update atomic. It cannot include Git or the filesystem in that transaction. The order is chosen so that the ledger is the last thing to change:
+
+1. Take `workctl-lease.lock`.
+2. Inspect the checkout and evaluate the task. Stop here on any blocker, fence mismatch or state mismatch.
+3. For a first claim, create the worktree.
+4. Write the next lease to `.worktree-lease.json.tmp`, flush it, and rename it over `.worktree-lease.json`.
+5. In one `BEGIN IMMEDIATE` transaction, evaluate the task again, confirm that the checkout still matches step 2, move ownership to the next fence, store the new identity and append the audit event.
+6. Print the new identity.
+
+| Interrupted after | What is left | What to do |
+| --- | --- | --- |
+| 1 to 3 | Ledger, lease file and work unchanged. A new worktree may exist and is clean. | Run the same command again. |
+| 4, before or after the rename | The lease file may name the next fence. The ledger still names the previous owner. No write check passes, because the two disagree. `recover` and `doctor` report the lease file as `ahead`. | Run the same command again. The state digest ignores the lease file, so it still matches. |
+| 5, before commit | As above. SQLite rolls back. | Run the same command again. |
+| 5, after commit | The transfer is complete, but the identity was never printed. | Wait for the lease to expire, then recover it with the new fence. |
+
+When step 5 fails without a crash, the previous lease file is put back. When two operators present the same fence, the lock orders them. The second finds a newer fence and gets a stale-state error.
+
+**What this cannot do.** A process that ignores workctl can still write into the checkout. The checks in step 5 narrow that window. They do not close it.
 
 ## Checkout-isolated Cargo build targets
 
@@ -71,11 +104,12 @@ The queue coordinates trusted integrators who share this repository's Git common
 
 A single shared evaluator in `readiness.rs` determines task claimability and blocker explanations for `workctl claim`, `workctl ready`, `workctl explain`, `workctl summary`, and `workctl dashboard`, so all surfaces agree 1-to-1 at a single observation epoch second `now`.
 
-A task is claimable if and only if all four invariants hold:
+A task is claimable if and only if all five invariants hold:
 - **Task state & own lease**: `state = 'ready'`, or `state = 'claimed'` with an expired lease (`lease_expires_at IS NULL OR lease_expires_at <= now`, tagged `EXPIRED-RECLAIMABLE`). Tasks in `claimed` (with `lease_expires_at > now`), `in_review`, `done`, or `blocked` are not claimable.
 - **Unsatisfied dependencies**: every task ID listed in `depends_on` exists in `tasks` and has `state = 'done'`. Any missing or non-`done` dependency produces a `dependency` blocker naming the upstream task ID, its current state (`missing` when absent), and current holder agent (if any).
 - **Overlapping active scope leases**: no other task with an active unexpired task lease (`state = 'claimed'` and `lease_expires_at > now`) or active open integration lease (`state = 'in_review'`, matching `task_fence`, `phase IN ('claimed', 'checking', 'verified')`, and `expires_at > now`) has `scope_paths` overlapping the target task's `scope_paths`. Each conflict produces a `scope` blocker listing the conflicting task ID, lease kind (`task` or `integration`), holder agent, fence, remaining TTL in seconds, integration phase (when applicable), and every overlapping `(task_scope, conflicting_scope)` glob pair. Expired, closed (`released`/`published`), or stale integration leases never block.
 - **Hotspot lock contention**: when the target task has `allow_hotspot = true`, no other task with `allow_hotspot = true` may hold an active unexpired task lease or active open integration lease. Contention produces a `hotspot` blocker listing the conflicting task ID, lease kind, holder agent, fence, and remaining TTL in seconds.
+- **Checkout state**: the expected checkout is absent or is this task's own clean worktree. Unfinished work or an unsafe checkout produces a `recovery` blocker with a code, change counts and whether the task can be resumed in place. See *Recovering interrupted work*.
 
 Read-only CLI commands expose this evaluator without mutating `workctl.db`, creating a missing database, acquiring write locks, expiring leases, or provisioning worktrees (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` inside one consistent read snapshot):
 - `workctl ready`: preserves the compact claimable-only text listing (`READY` / `EXPIRED-RECLAIMABLE`).
@@ -85,20 +119,23 @@ Read-only CLI commands expose this evaluator without mutating `workctl.db`, crea
 
 ## Compact multi-agent summary
 
-`workctl summary` prints a read-only dashboard for operators watching several agents at once. It reads tasks and integration leases and writes four sections. It does not update task rows, integration leases, or the event log.
+`workctl summary` prints a read-only dashboard for operators watching several agents at once. It reads tasks and integration leases and writes five sections. It does not update task rows, integration leases, or the event log.
 
 - `states` reports how many tasks are in `ready`, `claimed`, `in_review`, `done`, and `blocked`, then a total of those counts.
 - `lease` lists every active task lease: `state = claimed` and `lease_expires_at` strictly after the current epoch second. Each row shows the task id, agent, fence token, remaining TTL in seconds, branch, and worktree path. A missing agent, branch, or worktree path is printed as `-`.
 - `integrate` lists every open integration lease whose phase is `claimed`, `checking`, or `verified`. Each row shows the task id, agent, integration fence, phase, and remaining TTL in seconds. When `expires_at` is at or before the current epoch second, the TTL is `EXPIRED`. Released and published leases are omitted. A missing `integration_leases` table yields an empty section.
 - `queue` lists the claimable ready queue using the same authoritative evaluator as `workctl ready` and `workctl claim`: the task is `ready` or its claim lease has expired, every dependency is `done`, its scope does not overlap an active task or open integration lease, and (when `allow_hotspot = true`) no other hotspot task holds an active lease. Rows are tagged `READY` or `EXPIRED-RECLAIMABLE` and include the segment and title.
 
-Rows in `lease`, `integrate`, and `queue` are ordered by task id ascending. An empty `lease`, `integrate`, or `queue` section prints a single `(none)` row. State counts stay on one line even when every count is zero.
+- `recover` lists tasks whose checkout needs an operator before anyone can claim them, with the previous agent, fence, reason code and change counts.
+
+Rows in `lease`, `integrate`, `queue`, and `recover` are ordered by task id ascending. An empty section prints a single `(none)` row. State counts stay on one line even when every count is zero.
 
 ```
 states | ready=1 | claimed=1 | in_review=0 | done=0 | blocked=0 | total=2
 lease | T-058 | agent=grok-builder | fence=1 | ttl=1200s | branch=task/t-058 | worktree=../wt-t-058
 integrate | (none)
 queue | T-059 | READY | segment=canon | Record the ledger
+recover | T-060 | dirty_checkout | agent=reviewer-2 | fence=3 | staged=1 | unstaged=1 | untracked=2 | unmerged=0
 ```
 
 ## Human supervisor dashboard
@@ -132,6 +169,8 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
 - **Lease & review health** (`leases`, warning-severity findings):
   - `expired_claimed_leases`: `claimed` tasks whose claim lease has expired (`lease_expires_at IS NULL OR lease_expires_at <= now`), paired with their authoritative `reclaimable` status from `readiness.rs`.
   - `unintegrated_in_review_tasks`: `in_review` tasks without an active unexpired open integration lease matching their current `fence_token`.
+  - `recovery_required`: tasks whose expired or released checkout needs inspection, with the `recovery` blocker's code and counts.
+  - `lease_file_mismatches`: `claimed` tasks whose lease file is missing, unreadable or names a different claim than the ledger.
   - `expired_integration_leases`: open integration leases (`phase IN ('claimed', 'checking', 'verified')`) whose `expires_at <= now`.
 - **Deterministic reporting & strict exit contract**:
   - Every section and finding list is deterministically sorted using `BTreeMap`/`BTreeSet`.
@@ -157,6 +196,10 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
 - `integration.rs`: Durable review leases, verification receipts, publication and recovery.
 - `integration_git.rs`: Candidate checkout verification and local Git publication.
 - `db.rs`: SQLite WAL schema, task lifecycle, dependency checks, and append-only event log.
+- `checkout.rs`: Read-only identification and inspection of a task's Git worktree.
+- `lease.rs`: Claim identities, the lease file, the lease lock and the ordered claim and transfer sequence.
+- `recovery.rs`: The `recover` report and in-place transfer.
+- `fixture.rs`: Debug-build test clock and fault points. Not compiled into release binaries.
 - `readiness.rs`: Single authoritative read-only readiness and blocker evaluator shared by `claim`, `ready`, `explain`, `summary`, and `dashboard`.
 - `scope.rs`: Path normalization, exact glob matching, glob-glob intersection DP, full overlap enumeration, and Hotspot classification.
 - `git.rs`: Minimal Git and filesystem helpers scoped to `workctl`.
