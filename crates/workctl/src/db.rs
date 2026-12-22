@@ -844,10 +844,7 @@ mod tests {
         assert_eq!(task.lease_expires_at, None);
         assert_eq!(task.fence_token, 1);
         assert_eq!(task.branch.as_deref(), Some("task/t-006"));
-        assert_eq!(
-            task.worktree_path.as_deref(),
-            Some("C:/demo/work/wt-t-006")
-        );
+        assert_eq!(task.worktree_path.as_deref(), Some("C:/demo/work/wt-t-006"));
 
         let reopen_event = events
             .last()
