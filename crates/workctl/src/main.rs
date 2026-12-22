@@ -439,7 +439,10 @@ fn run() -> Result<ExitCode> {
         Command::ExecBuild { command } => {
             let common_dir = git_common_dir()?;
             let root = repo_root()?;
-            let code = exec_with_build_lock(&common_dir, &root, &command)?;
+            let profile = load_rules(open_db_readonly(&common_dir)?.as_ref(), &root)?
+                .config
+                .profile;
+            let code = exec_with_build_lock(&common_dir, &root, profile, &command)?;
             let byte_code = u8::try_from(code).unwrap_or(1);
             return Ok(ExitCode::from(byte_code));
         }

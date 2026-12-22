@@ -15,8 +15,7 @@ use crate::db::{
 };
 use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
 use crate::integration;
-
-const MAIN_REF: &str = "refs/heads/main";
+use crate::rules::{self, Target};
 
 /// Whether a worktree is the primary checkout or a linked worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +57,8 @@ pub struct EligibleWorktree {
     pub task_id: String,
     pub fence_token: i64,
     pub branch: String,
+    /// Commit of the branch that was found merged.
+    pub tip: String,
     pub path: PathBuf,
 }
 
@@ -86,6 +87,7 @@ struct DbSnapshot {
 struct EvalContext {
     current_root: PathBuf,
     git_cwd: PathBuf,
+    target: Target,
     snapshot: DbSnapshot,
 }
 
@@ -95,7 +97,6 @@ pub fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
     let common_dir = git_common_dir()?;
     let current_root = repo_root()?;
     let worktrees = list_worktrees(&current_root)?;
-    let git_cwd = select_git_cwd(&worktrees, &current_root);
 
     let mut rw_conn = if apply {
         let conn = open_db(&common_dir)?;
@@ -106,20 +107,27 @@ pub fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
         None
     };
 
-    let snapshot = if let Some(conn) = rw_conn.as_ref() {
-        load_db_state(conn)?
-    } else if let Some(conn) = open_db_readonly(&common_dir)? {
-        load_db_state(&conn)?
+    let preview = if apply {
+        None
     } else {
-        DbSnapshot {
+        open_db_readonly(&common_dir)?
+    };
+    let ledger = rw_conn.as_ref().or(preview.as_ref());
+    let target = rules::target(ledger)?;
+    rules::target_tip(&current_root, &target)?;
+    let snapshot = match ledger {
+        Some(conn) => load_db_state(conn)?,
+        None => DbSnapshot {
             tasks_by_branch: BTreeMap::new(),
             open_leases: BTreeMap::new(),
-        }
+        },
     };
+    let git_cwd = select_git_cwd(&worktrees, &target.branch, &current_root);
 
     let ctx = EvalContext {
         current_root,
-        git_cwd: git_cwd.clone(),
+        git_cwd,
+        target,
         snapshot,
     };
 
@@ -136,7 +144,7 @@ pub fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
     let conn = rw_conn
         .as_mut()
         .context("missing read-write workctl database connection")?;
-    let removed = apply_removals(conn, &git_cwd, eligible)?;
+    let removed = apply_removals(conn, &ctx, eligible)?;
     Ok(GcReport {
         applied: true,
         eligible: Vec::new(),
@@ -216,10 +224,10 @@ fn load_db_state(conn: &Connection) -> Result<DbSnapshot> {
     })
 }
 
-fn select_git_cwd(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf {
+fn select_git_cwd(worktrees: &[WorktreeEntry], target: &str, fallback: &Path) -> PathBuf {
     if let Some(main_wt) = worktrees
         .iter()
-        .find(|wt| wt.branch_name() == Some("main") && wt.path.exists())
+        .find(|wt| wt.branch_name() == Some(target) && wt.path.exists())
     {
         return main_wt.path.clone();
     }
@@ -256,7 +264,7 @@ fn classify_worktree(
     wt: &WorktreeEntry,
     ctx: &EvalContext,
 ) -> Result<std::result::Result<EligibleWorktree, String>> {
-    let branch = match check_worktree_structure(wt, &ctx.current_root) {
+    let branch = match check_worktree_structure(wt, ctx) {
         Ok(branch) => branch,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -264,20 +272,22 @@ fn classify_worktree(
         Ok(task) => task,
         Err(reason) => return Ok(Err(reason)),
     };
-    if let Some(reason) = check_git_clean_and_merged(&wt.path, &ctx.git_cwd, branch)? {
-        return Ok(Err(reason));
-    }
+    let tip = match check_git_clean_and_merged(&wt.path, ctx, branch)? {
+        Ok(tip) => tip,
+        Err(reason) => return Ok(Err(reason)),
+    };
     Ok(Ok(EligibleWorktree {
         task_id: task.id.clone(),
         fence_token: task.fence_token,
         branch: branch.to_owned(),
+        tip,
         path: wt.path.clone(),
     }))
 }
 
 fn check_worktree_structure<'a>(
     wt: &'a WorktreeEntry,
-    current_root: &Path,
+    ctx: &EvalContext,
 ) -> std::result::Result<&'a str, String> {
     if wt.role == WorktreeRole::Primary {
         return Err("primary worktree".to_owned());
@@ -288,19 +298,22 @@ fn check_worktree_structure<'a>(
     if wt.is_prunable || !wt.path.exists() {
         return Err("worktree path missing or prunable".to_owned());
     }
-    if same_path(&wt.path, current_root) {
+    if same_path(&wt.path, &ctx.current_root) {
         return Err("active current worktree".to_owned());
     }
-    check_branch_eligibility(&wt.head)
+    check_branch_eligibility(&wt.head, &ctx.target)
 }
 
-fn check_branch_eligibility(head: &WorktreeHead) -> std::result::Result<&str, String> {
+fn check_branch_eligibility<'a>(
+    head: &'a WorktreeHead,
+    target: &Target,
+) -> std::result::Result<&'a str, String> {
     let branch = match head {
         WorktreeHead::Bare => return Err("bare worktree".to_owned()),
         WorktreeHead::Detached => return Err("detached HEAD".to_owned()),
         WorktreeHead::Branch(name) => name.as_str(),
     };
-    if branch == "main" || branch == "master" {
+    if target.protects(branch) {
         return Err(format!("protected branch ({branch})"));
     }
     if !branch.starts_with("task/") {
@@ -328,44 +341,57 @@ fn check_task_and_lease<'a>(
     Ok(task)
 }
 
+/// Returns the branch commit if its work is committed and merged, or the reason to keep it.
 fn check_git_clean_and_merged(
     wt_path: &Path,
-    git_cwd: &Path,
+    ctx: &EvalContext,
     branch: &str,
-) -> Result<Option<String>> {
+) -> Result<std::result::Result<String, String>> {
     if !is_worktree_clean_except_lease(wt_path)? {
-        return Ok(Some(
-            "dirty working tree (uncommitted or untracked changes)".to_owned(),
+        return Ok(Err(
+            "dirty working tree (uncommitted or untracked changes)".to_owned()
         ));
     }
-    if !is_branch_merged_into_main(git_cwd, branch)? {
-        return Ok(Some(format!("branch {branch} is not merged into main")));
+    let tip = run_git(
+        Some(&ctx.git_cwd),
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}^{{commit}}"),
+        ],
+    )?;
+    if !is_merged(&ctx.git_cwd, &tip, &ctx.target.full_ref())? {
+        return Ok(Err(format!(
+            "branch {branch} is not merged into {}",
+            ctx.target.branch
+        )));
     }
-    Ok(None)
+    Ok(Ok(tip))
 }
 
 // @spec WCTL-GC-003
 fn apply_removals(
     conn: &mut Connection,
-    git_cwd: &Path,
+    ctx: &EvalContext,
     eligible: Vec<EligibleWorktree>,
 ) -> Result<Vec<EligibleWorktree>> {
     let mut removed = Vec::new();
     for item in eligible {
-        remove_single_worktree(conn, git_cwd, &item)?;
+        remove_single_worktree(conn, ctx, &item)?;
         removed.push(item);
     }
     if !removed.is_empty() {
-        run_git(Some(git_cwd), &["worktree", "prune"])?;
+        run_git(Some(&ctx.git_cwd), &["worktree", "prune"])?;
     }
     Ok(removed)
 }
 
 fn remove_single_worktree(
     conn: &mut Connection,
-    git_cwd: &Path,
+    ctx: &EvalContext,
     item: &EligibleWorktree,
 ) -> Result<()> {
+    let git_cwd = ctx.git_cwd.as_path();
     for name in [LEASE_FILE, LEASE_TEMP_FILE] {
         let lease_path = item.path.join(name);
         if lease_path.exists() {
@@ -378,7 +404,15 @@ fn remove_single_worktree(
         .to_str()
         .context("eligible worktree path is not valid UTF-8")?;
     run_git(Some(git_cwd), &["worktree", "remove", wt_str])?;
-    run_git(Some(git_cwd), &["branch", "-d", &item.branch])?;
+    let checked_out = run_git(Some(git_cwd), &["branch", "--show-current"])?;
+    if checked_out == ctx.target.branch {
+        run_git(Some(git_cwd), &["branch", "-d", &item.branch])?;
+    } else {
+        // `git branch -d` compares with HEAD, which is not the target here. Deleting the exact
+        // commit that was found merged refuses a branch that has moved since.
+        let branch_ref = format!("refs/heads/{}", item.branch);
+        run_git(Some(git_cwd), &["update-ref", "-d", &branch_ref, &item.tip])?;
+    }
     record_worktree_gc_event(
         conn,
         &item.task_id,
@@ -477,17 +511,14 @@ fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
     false
 }
 
-fn is_branch_merged_into_main(git_cwd: &Path, branch: &str) -> Result<bool> {
-    let branch_ref = format!("refs/heads/{branch}");
-    let args = ["merge-base", "--is-ancestor", "--", &branch_ref, MAIN_REF];
+fn is_merged(git_cwd: &Path, commit: &str, target_ref: &str) -> Result<bool> {
+    let args = ["merge-base", "--is-ancestor", "--", commit, target_ref];
     let output = git_output(Some(git_cwd), &args)?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
         _ => bail!(
-            "git merge-base --is-ancestor {} {} failed: {}",
-            branch_ref,
-            MAIN_REF,
+            "git merge-base --is-ancestor {commit} {target_ref} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ),
     }
