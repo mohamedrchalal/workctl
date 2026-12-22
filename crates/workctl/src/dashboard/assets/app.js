@@ -82,10 +82,25 @@ function displayTitle(title) {
   return prefix && prefix[1].split("+").every((part) => stages.includes(part.trim()))
     ? text.slice(prefix[0].length) : text;
 }
+function recovery(task) { return (task.blockers || []).find((b) => b.kind === "recovery"); }
+function changeText(changes) {
+  return ["staged", "unstaged", "untracked", "unmerged"].filter((k) => changes?.[k]).map((k) => changes[k] + " " + k).join(", ");
+}
+function recoveryText(block) {
+  if (!block.resumable) return "Checkout needs attention · " + block.code.replaceAll("_", " ");
+  return "Unfinished work · " + (changeText(block.changes) || block.code.replaceAll("_", " "));
+}
+function blockLabel(block) {
+  if (block.kind === "recovery") return recoveryText(block);
+  if (block.kind === "dependency") return "Waiting on " + block.task_id;
+  if (block.kind === "scope") return "Scope held by " + block.task_id;
+  if (block.kind === "hotspot") return "Hotspot held by " + block.task_id;
+  return block.detail || block.kind;
+}
 function blockerText(task) {
-  if (task.expired) return task.claimable ? "Expired lease · reclaimable" : "Expired lease · blocked";
+  if (task.claimable) return task.expired ? "Expired lease · reclaimable" : "";
   const blocks = task.blockers || [];
-  if (blocks.length) return blocks.map((b) => b.detail || (b.kind + (b.task_id ? " · " + b.task_id : ""))).join(" · ");
+  if (blocks.length) return (task.expired && !recovery(task) ? "Expired lease · " : "") + blocks.map(blockLabel).join(" · ");
   if (task.state === "blocked") return "Blocked";
   return "";
 }
@@ -94,7 +109,7 @@ function matching(task) {
   const strings = [task.id, task.title, task.agent, task.segment, ...integrationsFor(task).map((i) => i.agent)];
   return (!query || strings.some((s) => String(s || "").toLowerCase().includes(query))) &&
     (!state.segment || task.segment === state.segment) &&
-    (!state.status || (state.status === "attention" ? attention(task) : state.status === "claimable" ? task.claimable : task.state === state.status));
+    (!state.status || (state.status === "attention" ? attention(task) : state.status === "claimable" ? task.claimable : state.status === "recovery" ? !!recovery(task) : task.state === state.status));
 }
 function taskCard(task) {
   const card = button("", "task-card", () => openTask(task.id));
@@ -104,6 +119,7 @@ function taskCard(task) {
   head.append(node("span", "task-id", task.id), node("span", "segment-chip", task.segment));
   card.append(head, node("div", "task-title", displayTitle(task.title)));
   const blocks = blockerText(task);
+  if (recovery(task)) { card.classList.add("needs-recovery"); head.append(node("span", "recovery-tag", "Needs recovery")); }
   if (blocks) card.append(node("div", "blocker-line", blocks));
   else if (task.claimable) card.append(node("div", "card-note", "Claimable · dependencies clear"));
   const integration = integrationsFor(task)[0];
@@ -231,12 +247,12 @@ function renderMetrics() {
   $("count-ready").textContent = tasks.filter((t) => t.claimable).length;
   $("count-active").textContent = taskLeases.length + reviewLeases.length;
   $("count-review").textContent = tasks.filter((t) => t.state === "in_review").length;
-  const needs = tasks.filter(attention), expired = tasks.filter((t) => t.expired).length;
+  const needs = tasks.filter(attention), expired = tasks.filter((t) => t.expired).length, recover = tasks.filter(recovery).length;
   $("count-attention").textContent = needs.length;
   $("count-attention").classList.toggle("has-attention", needs.length > 0);
   $("hint-ready").textContent = "Dependencies and scopes clear";
   $("hint-active").textContent = agents.size + (agents.size === 1 ? " agent" : " agents") + " · implementation & integration";
-  $("hint-attention").textContent = expired ? expired + (expired === 1 ? " expired task lease" : " expired task leases") + " · inspect blockers" : needs.length ? "Dependencies, scope or review leases" : "No blockers or expired assignments";
+  $("hint-attention").textContent = recover ? recover + (recover === 1 ? " task needs" : " tasks need") + " recovery · inspect before claiming" : expired ? expired + (expired === 1 ? " expired task lease" : " expired task leases") + " · inspect blockers" : needs.length ? "Dependencies, scope or review leases" : "No blockers or expired assignments";
 }
 function render() {
   if (!state.data) return;
@@ -276,12 +292,22 @@ function renderDetail(detail) {
   field(list, "Author", task.agent || "Unassigned");
   field(list, "Task fence", task.fence_token);
   if (task.state === "claimed") { const item = field(list, "Task lease", ""); item.replaceChildren(lease(task.lease_expires_at)); field(list, "Expires", date(task.lease_expires_at)); }
-  field(list, "Claimability", task.claimable ? "Claimable" : task.state === "ready" || task.state === "blocked" || task.expired ? "Waiting on blockers" : "Not in queue");
+  field(list, "Claimability", task.claimable ? "Claimable" : recovery(task) ? "Needs recovery first" : task.state === "ready" || task.state === "blocked" || task.expired ? "Waiting on blockers" : "Not in queue");
   field(list, "Branch", task.branch, true);
   field(list, "Worktree", task.worktree_path, true);
   body.append(list);
+  const block = recovery(task), others = (task.blockers || []).filter((b) => b.kind !== "recovery");
+  if (block) {
+    const box = section(body, "Recovery");
+    box.append(node("div", "blocker-box", block.detail.replaceAll("`", "")));
+    box.append(node("p", "card-note", block.resumable
+      ? "Last held by " + (task.agent || "an earlier agent") + " at fence " + task.fence_token + ". Nobody can claim this task until someone reviews the work and resumes it in place."
+      : "workctl will not write to this checkout. Fix it by hand, then inspect it again."));
+    box.append(node("p", "card-note", "Inspect it from the repository. This changes nothing."), node("code", "command-line", "workctl recover " + task.id));
+  }
+  for (const other of others) body.append(node("div", "blocker-box", blockLabel(other) + " · " + other.detail));
   const blocked = blockerText(task);
-  if (blocked) body.append(node("div", "blocker-box", blocked));
+  if (blocked && !(task.blockers || []).length) body.append(node("div", "blocker-box", blocked));
   const scope = section(body, "Scope"), scopeItems = node("div", "detail-scope");
   for (const path of task.scope_paths || []) scopeItems.append(node("span", "code-tag", path));
   scope.append(scopeItems); if (task.allow_hotspot) scope.append(node("p", "card-note", "Hotspot access assigned"));

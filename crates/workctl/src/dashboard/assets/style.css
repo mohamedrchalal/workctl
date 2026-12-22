@@ -110,3 +110,8 @@ dialog::backdrop { background: rgba(7,6,11,.76); backdrop-filter: none; }
   h1 { font-size: 28px; }
   nav a.active { padding-left: 9px; border-left: none; border-bottom: 2px solid var(--primary); }
 }
+/* Unfinished work that someone must look at before the task can move. */
+.task-card.needs-recovery { border-color: var(--signal-alert); }
+.card-head { flex-wrap: wrap; row-gap: 6px; }
+.recovery-tag { order: 3; flex-basis: 100%; color: var(--signal-alert); font-size: 11px; font-weight: 600; }
+.command-line { display: block; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--line); background: var(--surface-card); color: var(--text-body); font-family: var(--mono, Consolas, monospace); font-size: 12px; overflow-wrap: anywhere; user-select: all; }
