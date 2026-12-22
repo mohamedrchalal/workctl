@@ -35,6 +35,7 @@
 - `verify-write` ignored the old path of a rename, so a move could remove a file outside the task's scope. It also ignored files whose type changed, and rejected valid names that Git prints quoted.
 - `doctor` and `gc-worktrees` could refresh a worktree's Git index while claiming to be read-only.
 - A failed claim no longer clears the previous owner. The ledger now changes last.
+- **Publishing could overwrite an ignored local file** when the candidate added the same name in another case, on disks that ignore case. It is now refused, as it already was for identical names.
 - **Unfinished work in a folder that Git cannot open was reported as clean**, for example past the path limit on Windows. `claim`, `recover --resume`, `integrate verify`, `integrate publish` and `gc-worktrees` now refuse or skip such a checkout and show Git's message. On Windows, `git config core.longpaths true` usually makes it readable.
 - One unreadable worktree no longer stops `doctor` and `gc-worktrees` from reporting the others.
 

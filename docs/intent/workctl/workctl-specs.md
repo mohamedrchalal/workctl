@@ -12,7 +12,7 @@
 
 - **WCTL-INT-001**: When an author finishes a task, the queue shall record its submitted commit. For a legacy submission, it shall retain the earliest review observation for that task fence. When an integrator claims a review, the queue shall grant one live owner per task, pin the submission, base and candidate commits, and issue a new numbered fence. Other tasks remain independently claimable. Renewal, release and verification shall reject a stale owner or fence.
 - **WCTL-INT-002**: When verification runs, it shall require the clean candidate checkout, export the checkout-isolated `CARGO_TARGET_DIR` under the `rust` profile, execute every check in force at the pinned base there, recheck the checkout and task lease, and record success (including the checks, and `cargo_target_dir` under the `rust` profile, in the audit event payload) only for the pinned candidate and base.
-- **WCTL-INT-003**: When an integrator publishes, the queue shall require a verified current submission and lease, fast-forward local main only from the recorded base, protect checked-out work, and record the actor and published revision. A competing stale candidate cannot replace a winning publication. Retry after a Git update and before the queue commit shall reconcile an already-landed verified candidate.
+- **WCTL-INT-003**: When an integrator publishes, the queue shall require a verified current submission and lease, fast-forward local main only from the recorded base, protect checked-out work, including untracked and ignored files that the disk would treat as the same file under another spelling, and record the actor and published revision. A competing stale candidate cannot replace a winning publication. Retry after a Git update and before the queue commit shall reconcile an already-landed verified candidate.
 - **WCTL-INT-004**: When the legacy mark-done command is used after a manual integration, it shall require an in-review submission with its current task commit already reachable from local main, or an already completed task.
 
 ### Edge audit
@@ -24,6 +24,8 @@
 | Checks fail or alter the candidate checkout | Publication lacks a valid receipt. |
 | A recipe opens a separate Git repository, such as the advisory database | The child resolves its own Git directory and index even when a Windows launcher or hook exports those of the caller. |
 | Local main has uncommitted work | Publication preserves it and reports the conflict. |
+| An ignored `secrets.local` is in the target checkout and the candidate adds `Secrets.local` | On a disk where both name one file, publication is refused before any ref moves and the file is unchanged. The same holds for accents and short Windows names. |
+| The candidate only changes the case of a tracked file | Published. |
 | Git cannot open a folder in the candidate or target checkout | Verification or publication is refused, because local work may be hidden there. |
 | The process exits after the ref update but before refreshing a checked-out main | A subsequent publication or completion resumes the pending checkout. Conflicting local edits are preserved. |
 | Git succeeds but the process exits before the database commits | Retrying recognizes the candidate already in main and completes the queue transition once. |

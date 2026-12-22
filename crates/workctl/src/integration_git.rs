@@ -241,7 +241,8 @@ fn protect_untracked(root: &Path, old: &str, new: &str) -> Result<()> {
                 Err(err) => return Err(err.into()),
             };
             if !metadata.is_dir() || prefix == Path::new(name) {
-                let arg = prefix.to_str().context("non-UTF-8 checkout path")?;
+                let on_disk = stored_name(root, &prefix)?;
+                let arg = on_disk.to_str().context("non-UTF-8 checkout path")?;
                 let others = complete_git_output(
                     root,
                     &[
@@ -264,6 +265,34 @@ fn protect_untracked(root: &Path, old: &str, new: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns `path` as the disk spells it. Git compares names exactly, but one file can answer to
+/// several: another case, another form of an accent or a short Windows name.
+// @spec WCTL-INT-003
+fn stored_name(root: &Path, path: &Path) -> Result<PathBuf> {
+    let mut stored = PathBuf::new();
+    for part in path.components() {
+        let wanted = part.as_os_str();
+        let mut similar = Vec::new();
+        let mut exact = false;
+        for entry in fs::read_dir(root.join(&stored))? {
+            let name = entry?.file_name();
+            exact |= name == wanted;
+            if name.to_string_lossy().to_lowercase() == wanted.to_string_lossy().to_lowercase() {
+                similar.push(name);
+            }
+        }
+        match similar.as_slice() {
+            _ if exact => stored.push(wanted),
+            [only] => stored.push(only),
+            _ => bail!(
+                "publication would overwrite untracked data: {} already exists under another name; move it away first",
+                root.join(path).display()
+            ),
+        }
+    }
+    Ok(stored)
 }
 
 fn land_refs(
@@ -463,11 +492,17 @@ mod tests {
         assert_eq!(git(&["rev-parse", "HEAD"])?, base);
         land(&candidate)?;
         assert!(pending_publication(root)?);
-        write_text_file(&artifact, "edit during interruption")?;
-        assert!(recover_pending(root, "main").is_err());
-        assert_eq!(std::fs::read(&artifact)?, b"edit during interruption");
-        assert_eq!(git(&["rev-parse", &marker])?, candidate);
-        fs::remove_file(&artifact)?;
+        for name in ["artifact", "ARTIFACT"] {
+            let edit = root.join(name);
+            write_text_file(&edit, "edit during interruption")?;
+            // Another spelling is another file on a disk that tells them apart.
+            if artifact.exists() {
+                assert!(recover_pending(root, "main").is_err());
+                assert_eq!(std::fs::read(&edit)?, b"edit during interruption");
+                assert_eq!(git(&["rev-parse", &marker])?, candidate);
+            }
+            fs::remove_file(&edit)?;
+        }
         recover_pending(root, "main")?;
         assert_eq!(std::fs::read(&artifact)?, b"reviewed");
         assert_eq!(git(&["for-each-ref", "refs/workctl"])?, "");

@@ -1023,6 +1023,79 @@ fn shop_with_local_files() -> Result<Shop> {
     Ok(shop)
 }
 
+// @spec WCTL-INT-003
+#[test]
+fn publication_never_replaces_an_ignored_file_under_any_spelling() -> Result<()> {
+    for (mine, theirs) in [
+        ("secrets.local", "secrets.local"),
+        ("secrets.local", "Secrets.local"),
+        ("conf/secrets.local", "Conf/Secrets.local"),
+        ("conf.local", "Conf.local/inner.txt"),
+        ("\u{e9}t\u{e9}.local", "\u{c9}T\u{c9}.local"),
+        // One accent as a single character and as a letter with a combining mark, as on macOS.
+        ("caf\u{e9}.local", "cafe\u{301}.local"),
+        // The short name that Windows may give to the same file.
+        ("secrets-of-mine.local", "SECRET~1.LOC"),
+    ] {
+        let shop = shop_with_local_files()?;
+        let precious = shop.repo.join(mine);
+        write(&precious, "operator data\n")?;
+        let shared = theirs.starts_with("Conf.local") && shop.repo.join("Conf.local").exists()
+            || shop.repo.join(theirs).exists();
+        verified(&shop, "CART-1", &[(theirs, "candidate\n")])?;
+        let before = shop.tip("develop")?;
+        let publish = review("publish", "CART-1", "1");
+
+        if shared {
+            let error = shop
+                .at(T0)
+                .refused(&publish, &["overwrite untracked data"])?;
+            ensure!(shop.tip("develop")? == before, "{theirs}: {error}");
+            ensure!(
+                fs::read(&precious)? == b"operator data\n",
+                "{theirs} replaced {mine}"
+            );
+            ensure!(git(&shop.repo, &["for-each-ref", "refs/workctl"])?.is_empty());
+            // The receipt stays valid, so moving the file away is enough.
+            fs::rename(&precious, shop.root.join("kept"))?;
+        }
+        shop.at(T0).ok(&publish)?;
+        ensure!(
+            fs::read(shop.repo.join(theirs))? == b"candidate\n",
+            "{theirs}"
+        );
+        if !shared {
+            ensure!(fs::read(&precious)? == b"operator data\n", "{mine}");
+        }
+    }
+    Ok(())
+}
+
+// @spec WCTL-INT-003
+#[test]
+fn a_tracked_file_can_still_change_case_or_become_a_folder() -> Result<()> {
+    let shop = shop_with_local_files()?;
+    shop.add("CART-1", "**", false)?;
+    let (identity, tree, _) = shop.claim("CART-1", T0)?;
+    git(&tree, &["mv", "src/cart.js", "src/Cart.js"])?;
+    git(&tree, &["rm", "-q", "package.json"])?;
+    write(&tree.join("package.json/index.txt"), "folder\n")?;
+    git(&tree, &["add", "-A"])?;
+    git(&tree, &["commit", "-qm", "rename"])?;
+    shop.finish("CART-1", &identity)?;
+    shop.review_claim("CART-1")?;
+    let reviewer = shop.at(T0).dir(&tree);
+    reviewer.review("verify", "CART-1", "1")?;
+    shop.at(T0).review("publish", "CART-1", "1")?;
+    let names: Vec<_> = fs::read_dir(shop.repo.join("src"))?
+        .map(|entry| Ok(entry?.file_name()))
+        .collect::<Result<_>>()?;
+    ensure!(names == ["Cart.js"], "{names:?}");
+    ensure!(shop.repo.join("package.json/index.txt").is_file());
+    ensure!(git(&shop.repo, &["status", "--porcelain"])?.is_empty());
+    Ok(())
+}
+
 // @spec WCTL-INT-002, WCTL-INT-003
 #[test]
 fn a_checkout_that_git_cannot_read_is_neither_verified_nor_published_into() -> Result<()> {
