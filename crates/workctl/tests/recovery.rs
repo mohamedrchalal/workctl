@@ -941,6 +941,61 @@ fn a_failed_commit_restores_the_previous_lease_file() -> Result<()> {
     Ok(())
 }
 
+/// Windows refuses to replace a file that a program opened without allowing its deletion, as some
+/// editors and scanners do.
+// @spec WCTL-REC-005, WCTL-LEASE-002
+#[cfg(windows)]
+#[test]
+fn a_lease_file_held_open_stops_a_new_owner_until_it_is_closed() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_AND_WRITE: u32 = 0x1 | 0x2;
+    let temp = Path::new(".worktree-lease.json.tmp");
+    for unfinished in [true, false] {
+        let lab = Lab::new()?;
+        let tree = lab.tree("DEMO-1");
+        let state;
+        let args = if unfinished {
+            lab.interrupted("DEMO-1")?;
+            state = lab.state("DEMO-1")?;
+            resume("DEMO-1", "agent-b", "1", &state)
+        } else {
+            lab.add("DEMO-1", "demo/**")?;
+            lab.claim("DEMO-1", "agent-a", T0)?;
+            vec!["claim", "DEMO-1", "--agent", "agent-b"]
+        };
+        let before = lab.evidence(&tree)?;
+
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_AND_WRITE)
+            .open(tree.join(".worktree-lease.json"))?;
+        // Repeating it while the file is still open must be just as harmless.
+        for _ in 0..2 {
+            let error = lab.at(LATER).refused(&args)?;
+            ensure!(
+                error.contains("failed to install the lease file"),
+                "{error}"
+            );
+            let mut after = lab.evidence(&tree)?;
+            // The prepared lease file stays behind and is ignored.
+            after.files.remove(temp);
+            ensure!(after == before, "the refused command changed something");
+        }
+        ensure!(lab.owner("DEMO-1")? == ("claimed".into(), "agent-a".into(), 1));
+        drop(reader);
+
+        lab.at(LATER).ok(&args)?;
+        ensure!(lab.owner("DEMO-1")? == ("claimed".into(), "agent-b".into(), 2));
+        let lease = fs::read_to_string(tree.join(".worktree-lease.json"))?;
+        ensure!(lease.contains("agent-b"), "{lease}");
+        ensure!(!tree.join(temp).exists());
+        if unfinished {
+            check_work_survived(&tree)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn link_dir(target: &Path, link: &Path) -> Result<()> {
     Ok(std::os::unix::fs::symlink(target, link)?)
