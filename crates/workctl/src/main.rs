@@ -4,6 +4,7 @@ mod build_lock;
 mod build_target;
 mod checkout;
 mod command;
+mod config;
 mod dashboard;
 mod db;
 mod doctor;
