@@ -1,0 +1,438 @@
+//! Claim identities, the lease file, and the ordered sequence shared by claims and transfers.
+//!
+//! The ledger changes last. Until its transaction commits, the previous claim stays in force and
+//! repeating the same command is safe. The design document describes every interruption point.
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+
+use crate::checkout::{Checkout, CheckoutStatus, LEASE_FILE, LEASE_TEMP_FILE, RepoLayout};
+use crate::db::{
+    Grant, TaskRecord, commit_grant, evaluate_in_ledger, list_tasks, new_claim_secret,
+    now_epoch_secs,
+};
+use crate::fixture::{FaultPoint, fault};
+use crate::git::{git_common_dir, provision_worktree, repo_root};
+use crate::readiness::format_claim_rejection;
+
+/// How long a claim waits for another claim or transfer before giving up.
+const LOCK_WAIT: Duration = Duration::from_secs(60);
+const LOCK_POLL: Duration = Duration::from_millis(25);
+const SECRET_LEN: usize = 32;
+
+/// Lease file written into each claimed worktree root as `.worktree-lease.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeLease {
+    /// Claimed task identifier.
+    pub task_id: String,
+    /// Agent holding the lease.
+    pub agent: String,
+    /// Monotonic fencing token preventing zombie worktree commits.
+    pub fence_token: i64,
+    /// Dedicated task branch name (`task/<id-lowercase>`).
+    pub branch: String,
+}
+
+/// Proof that a caller holds one particular claim, printed only to the claimant.
+// @spec WCTL-LEASE-004
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClaimIdentity {
+    fence: i64,
+    secret: String,
+}
+
+impl std::fmt::Debug for ClaimIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ClaimIdentity(fence {})", self.fence)
+    }
+}
+
+impl std::fmt::Display for ClaimIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "f{}-{}", self.fence, self.secret)
+    }
+}
+
+impl ClaimIdentity {
+    /// Issues a fresh identity for `fence`.
+    pub fn issue(conn: &Connection, fence: i64) -> Result<Self> {
+        Ok(Self {
+            fence,
+            secret: new_claim_secret(conn)?,
+        })
+    }
+
+    /// Reads the caller's identity from `--claim` or `WORKCTL_CLAIM`.
+    pub fn from_caller(raw: Option<&str>) -> Result<Self> {
+        let raw = raw.map(str::trim).filter(|raw| !raw.is_empty()).context(
+            "this command needs your claim identity; pass --claim or set WORKCTL_CLAIM to the value printed when you claimed the task",
+        )?;
+        Self::parse(raw).context(
+            "malformed claim identity; expected the value printed when you claimed the task",
+        )
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let (fence, secret) = raw.strip_prefix('f')?.split_once('-')?;
+        let fence = fence.parse().ok().filter(|fence| *fence > 0)?;
+        let valid =
+            secret.len() == SECRET_LEN && secret.bytes().all(|byte| byte.is_ascii_hexdigit());
+        valid.then(|| Self {
+            fence,
+            secret: secret.to_owned(),
+        })
+    }
+
+    /// Rejects this identity unless it is the one stored for the current claim on `task`.
+    pub fn check(&self, task: &TaskRecord, stored: Option<&str>) -> Result<()> {
+        let holder = task.agent.as_deref().unwrap_or("-");
+        if self.fence != task.fence_token {
+            bail!(
+                "stale claim on `{}`: you hold fence {}, but fence {} now belongs to `{holder}`; stop writing in this checkout",
+                task.id,
+                self.fence,
+                task.fence_token
+            );
+        }
+        let stored = stored.with_context(|| {
+            format!(
+                "the claim on `{}` was made by an older version and has no identity; wait for it to expire, then run `workctl recover {}`",
+                task.id, task.id
+            )
+        })?;
+        ensure!(
+            stored == self.to_string(),
+            "this claim identity does not belong to the current claim on `{}` (fence {}, held by `{holder}`)",
+            task.id,
+            task.fence_token
+        );
+        Ok(())
+    }
+}
+
+/// Exclusive lock over every claim and transfer in one repository.
+#[derive(Debug)]
+pub struct LeaseLock {
+    _file: File,
+}
+
+impl LeaseLock {
+    /// Waits for the lock. The operating system releases it if the holder dies.
+    // @spec WCTL-LEASE-002, WCTL-REC-003
+    pub fn acquire(common_dir: &Path) -> Result<Self> {
+        let path = common_dir.join("workctl-lease.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::WouldBlock) if started.elapsed() < LOCK_WAIT => {
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(TryLockError::WouldBlock) => bail!(
+                    "another claim or transfer has been running for {}s; nothing was changed, try again",
+                    LOCK_WAIT.as_secs()
+                ),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("failed to lock workctl-lease.lock");
+                }
+            }
+        }
+    }
+}
+
+/// Claim or transfer returned to the CLI.
+#[derive(Debug, Clone)]
+pub struct ClaimOutcome {
+    pub lease: WorktreeLease,
+    pub identity: ClaimIdentity,
+    pub worktree_path: PathBuf,
+    pub lease_expires_at: i64,
+}
+
+/// Replaces the lease file by rename and remembers what it held before.
+struct LeaseInstall {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+}
+
+impl LeaseInstall {
+    fn write(root: &Path, lease: &WorktreeLease) -> Result<Self> {
+        let path = root.join(LEASE_FILE);
+        let previous = match fs::read(&path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("failed to read the current lease file"),
+        };
+        replace_file(root, serde_json::to_string_pretty(lease)?.as_bytes(), true)?;
+        fault(FaultPoint::LeaseInstalled);
+        Ok(Self { path, previous })
+    }
+
+    fn undo(self, root: &Path) -> Result<()> {
+        match self.previous {
+            Some(bytes) => replace_file(root, &bytes, false),
+            None => fs::remove_file(&self.path).context("failed to remove the unused lease file"),
+        }
+    }
+}
+
+/// Writes beside the lease file, then renames over it. A link at either name is replaced, not
+/// followed.
+fn replace_file(root: &Path, bytes: &[u8], injectable: bool) -> Result<()> {
+    let temp = root.join(LEASE_TEMP_FILE);
+    match fs::remove_file(&temp) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(error).with_context(|| format!("failed to replace {}", temp.display()));
+        }
+        _ => {}
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .with_context(|| format!("failed to create {}", temp.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    if injectable {
+        fault(FaultPoint::LeaseTempWritten);
+    }
+    fs::rename(&temp, root.join(LEASE_FILE)).context("failed to install the lease file")
+}
+
+/// Everything decided before the lease file is touched.
+#[derive(Debug)]
+pub struct Transfer<'a> {
+    pub layout: &'a RepoLayout,
+    pub task: &'a TaskRecord,
+    pub agent: &'a str,
+    pub root: &'a Path,
+    pub branch: &'a str,
+    /// Observation that must still hold inside the ledger transaction.
+    pub observed: &'a Checkout,
+    pub event: &'a str,
+    pub detail: serde_json::Value,
+}
+
+/// Installs the next lease file, then moves ownership in one ledger transaction.
+// @spec WCTL-LEASE-002, WCTL-REC-003, WCTL-REC-005
+pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcome> {
+    let fence = plan
+        .task
+        .fence_token
+        .checked_add(1)
+        .context("fence overflow")?;
+    let identity = ClaimIdentity::issue(conn, fence)?;
+    let lease = WorktreeLease {
+        task_id: plan.task.id.clone(),
+        agent: plan.agent.to_owned(),
+        fence_token: fence,
+        branch: plan.branch.to_owned(),
+    };
+    let install = LeaseInstall::write(plan.root, &lease)?;
+    let grant = Grant {
+        lease: &lease,
+        identity: &identity,
+        worktree: &plan.root.to_string_lossy(),
+        previous: plan.task,
+        event: plan.event,
+        detail: plan.detail,
+    };
+    let (layout, observed) = (plan.layout, plan.observed);
+    let committed = commit_grant(conn, grant, |task, all| {
+        let now = layout.inspect(task, all);
+        ensure!(
+            now.same_observation(observed),
+            "the checkout for `{}` changed since it was inspected; inspect it again",
+            task.id
+        );
+        Ok(now)
+    });
+    match committed {
+        Ok(lease_expires_at) => {
+            fault(FaultPoint::AfterCommit);
+            Ok(ClaimOutcome {
+                lease,
+                identity,
+                worktree_path: plan.root.to_path_buf(),
+                lease_expires_at,
+            })
+        }
+        Err(error) => match install.undo(plan.root) {
+            Ok(()) => Err(error),
+            Err(undo) => Err(error.context(format!(
+                "ownership is unchanged, but the previous lease file could not be restored ({undo:#}); run the same command again"
+            ))),
+        },
+    }
+}
+
+/// Claims a task: verifies or creates its worktree, installs the lease file, then commits.
+// @spec WCTL-LEASE-002, WCTL-READY-001, WCTL-REC-002
+pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimOutcome> {
+    ensure!(!agent.trim().is_empty(), "--agent cannot be empty");
+    let root = repo_root()?;
+    let _lock = LeaseLock::acquire(&git_common_dir()?)?;
+    let layout = RepoLayout::discover(&root)?;
+    let tasks = list_tasks(conn)?;
+    let task = tasks
+        .iter()
+        .find(|task| task.id == id)
+        .with_context(|| format!("task `{id}` not found"))?;
+    let checkout = layout.inspect(task, &tasks);
+    let verdict = evaluate_in_ledger(conn, id, Some(&checkout), now_epoch_secs()?)?;
+    ensure!(verdict.claimable, "{}", format_claim_rejection(&verdict));
+
+    let path = checkout
+        .expected_path
+        .clone()
+        .context("a claimable task has no checkout path")?;
+    let branch = checkout.expected_branch.clone();
+    let (layout, observed) = if checkout.status == CheckoutStatus::Absent {
+        provision_worktree(&root, &branch, &path)?;
+        fault(FaultPoint::WorktreeProvisioned);
+        let layout = RepoLayout::discover(&root)?;
+        let created = layout.inspect(task, &tasks);
+        if let Some(problem) = created
+            .problem
+            .as_ref()
+            .filter(|_| created.status != CheckoutStatus::Dirty)
+        {
+            bail!("the new worktree cannot be used: {}", problem.detail);
+        }
+        (layout, created)
+    } else {
+        (layout, checkout)
+    };
+    transfer(
+        conn,
+        Transfer {
+            layout: &layout,
+            task,
+            agent,
+            root: observed.verified_root()?,
+            branch: &branch,
+            observed: &observed,
+            event: "task_claimed",
+            detail: serde_json::json!({}),
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{NewTaskSpec, add_task, fetch_task, init_schema};
+    use crate::git::{run_git, write_text_file};
+
+    // @spec WCTL-REC-003, WCTL-REC-005
+    #[test]
+    fn a_change_between_inspection_and_commit_is_caught_inside_the_transaction() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("workctl-lease-{}-{stamp}", std::process::id()));
+        let result = change_during_transfer(&base);
+        fs::remove_dir_all(&base)?;
+        result
+    }
+
+    fn change_during_transfer(base: &Path) -> Result<()> {
+        let repo = base.join("repo");
+        write_text_file(&repo.join("a.txt"), "base")?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        ] {
+            run_git(Some(&repo), args)?;
+        }
+        let mut conn = Connection::open_in_memory()?;
+        init_schema(&conn)?;
+        add_task(
+            &mut conn,
+            &NewTaskSpec {
+                id: "T-1".to_owned(),
+                segment: "s".to_owned(),
+                title: "t".to_owned(),
+                scope_paths: vec!["**".to_owned()],
+                depends_on: Vec::new(),
+                allow_hotspot: false,
+            },
+        )?;
+        let before = RepoLayout::discover(&repo)?;
+        let root = before.primary_root_for_test().with_file_name("wt-t-1");
+        provision_worktree(&repo, "task/t-1", &root)?;
+        write_text_file(&root.join("a.txt"), "unfinished")?;
+        write_text_file(&root.join(LEASE_FILE), "previous lease")?;
+
+        let layout = RepoLayout::discover(&repo)?;
+        let tasks = list_tasks(&conn)?;
+        let observed = layout.inspect(&tasks[0], &tasks);
+        let plan = |observed| Transfer {
+            layout: &layout,
+            task: &tasks[0],
+            agent: "b",
+            root: &root,
+            branch: "task/t-1",
+            observed,
+            event: "task_recovered",
+            detail: serde_json::json!({}),
+        };
+        // The digest was already checked. The old process now writes once more.
+        write_text_file(&root.join("a.txt"), "one more write")?;
+        let error = transfer(&mut conn, plan(&observed))
+            .err()
+            .context("a changed checkout was transferred")?;
+        assert!(format!("{error:#}").contains("changed since"), "{error:#}");
+        assert_eq!(fs::read(root.join(LEASE_FILE))?, b"previous lease");
+        let task = fetch_task(&conn, "T-1")?.context("task")?;
+        assert_eq!((task.state.as_str(), task.fence_token), ("ready", 0));
+
+        let fresh = layout.inspect(&tasks[0], &tasks);
+        assert_eq!(transfer(&mut conn, plan(&fresh))?.lease.fence_token, 1);
+        Ok(())
+    }
+
+    // @spec WCTL-LEASE-004
+    #[test]
+    fn identities_round_trip_and_never_appear_in_debug_output() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        let one = ClaimIdentity::issue(&conn, 7)?;
+        let two = ClaimIdentity::issue(&conn, 7)?;
+        assert_ne!(one, two);
+        assert_eq!(ClaimIdentity::from_caller(Some(&one.to_string()))?, one);
+        assert_eq!(format!("{one:?}"), "ClaimIdentity(fence 7)");
+        for bad in [
+            "", " ", "f", "f1", "f1-", "f0-", "7-abc", "f-1", "f1-xyz", "fé-é",
+        ] {
+            assert!(ClaimIdentity::from_caller(Some(bad)).is_err(), "{bad}");
+        }
+        assert!(ClaimIdentity::from_caller(None).is_err());
+        Ok(())
+    }
+}

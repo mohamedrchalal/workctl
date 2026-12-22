@@ -2,6 +2,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/identity.rs"]
+mod identity;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -188,12 +190,32 @@ fn seed_filter_fixture(repo: &Path) -> Result<()> {
     add_task(repo, "T-1", "t-1.txt")?;
     add_task(repo, "T-2", "t-2.txt")?;
     ok(repo, WORKCTL, &["claim", "T-1", "--agent", "alpha"])?;
-    ok(repo, WORKCTL, &["heartbeat", "T-1", "--agent", "alpha"])?;
+    ok(
+        repo,
+        WORKCTL,
+        &[
+            "heartbeat",
+            "T-1",
+            "--agent",
+            "alpha",
+            "--claim",
+            &identity::of(repo, "T-1")?,
+        ],
+    )?;
     commit_task_file(&repo.with_file_name("wt-t-1"), "T-1", "v1\n")?;
     ok(
         repo,
         WORKCTL,
-        &["finish", "T-1", "--agent", "alpha", "--summary", "done t1"],
+        &[
+            "finish",
+            "T-1",
+            "--agent",
+            "alpha",
+            "--summary",
+            "done t1",
+            "--claim",
+            &identity::of(repo, "T-1")?,
+        ],
     )?;
     ok(repo, WORKCTL, &["claim", "T-2", "--agent", "beta"])?;
     Ok(())
@@ -265,7 +287,16 @@ fn seed_throughput_fixture(repo: &Path) -> Result<()> {
     ok(
         repo,
         WORKCTL,
-        &["finish", "T-A", "--agent", "alpha", "--summary", "a ready"],
+        &[
+            "finish",
+            "T-A",
+            "--agent",
+            "alpha",
+            "--summary",
+            "a ready",
+            "--claim",
+            &identity::of(repo, "T-A")?,
+        ],
     )?;
     ok(
         repo,
@@ -280,7 +311,16 @@ fn seed_throughput_fixture(repo: &Path) -> Result<()> {
     ok(
         repo,
         WORKCTL,
-        &["finish", "T-B", "--agent", "alpha", "--summary", "b v1"],
+        &[
+            "finish",
+            "T-B",
+            "--agent",
+            "alpha",
+            "--summary",
+            "b v1",
+            "--claim",
+            &identity::of(repo, "T-B")?,
+        ],
     )?;
     ok(repo, WORKCTL, &["reopen", "T-B", "--reason", "handoff"])?;
     ok(repo, WORKCTL, &["claim", "T-B", "--agent", "beta"])?;
@@ -288,7 +328,16 @@ fn seed_throughput_fixture(repo: &Path) -> Result<()> {
     ok(
         repo,
         WORKCTL,
-        &["finish", "T-B", "--agent", "beta", "--summary", "b v2"],
+        &[
+            "finish",
+            "T-B",
+            "--agent",
+            "beta",
+            "--summary",
+            "b v2",
+            "--claim",
+            &identity::of(repo, "T-B")?,
+        ],
     )?;
     ok(
         repo,

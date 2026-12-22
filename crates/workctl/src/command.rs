@@ -4,10 +4,6 @@ use std::path::Path;
 use std::process::Command;
 
 /// Constructs a child command in the selected checkout or the current directory.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "workctl owns the process boundary for its Git and build commands"
-)]
 pub fn at(cwd: Option<&Path>, program: &str) -> Command {
     let mut command = Command::new(program);
     if let Some(dir) = cwd {

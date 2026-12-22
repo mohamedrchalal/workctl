@@ -1,0 +1,867 @@
+//! Read-only identification and inspection of the Git worktree that belongs to a task.
+//!
+//! Nothing here writes to the repository. Identity is established with `git rev-parse` before
+//! `git status` runs, so configuration from an unrelated repository is never exercised.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+
+use crate::command;
+use crate::db::TaskRecord;
+use crate::gc::{WorktreeEntry, WorktreeRole, list_worktrees, same_path};
+use crate::git::{checked_git_output, git_output, run_git};
+use crate::lease::WorktreeLease;
+use crate::readiness::is_active_task_claim;
+
+/// Lease file at the root of a claimed worktree.
+pub const LEASE_FILE: &str = ".worktree-lease.json";
+/// Partially written lease, renamed over [`LEASE_FILE`] once complete.
+pub const LEASE_TEMP_FILE: &str = ".worktree-lease.json.tmp";
+
+/// Longest accepted task ID. Keeps worktree paths usable on Windows.
+const MAX_ID_LEN: usize = 100;
+/// Paths passed to one `git hash-object` call, kept below the Windows command-line limit.
+const HASH_ARG_BYTES: usize = 16 * 1024;
+
+/// What was found at a task's expected checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutStatus {
+    /// Nothing exists there and Git has no record of it.
+    Absent,
+    /// This task's own worktree without unfinished work.
+    Clean,
+    /// This task's own worktree with unfinished work.
+    Dirty,
+    /// Something that must not be claimed, resumed or written.
+    Unsafe,
+}
+
+/// Specific reason why a checkout blocks an ordinary claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub detail: String,
+}
+
+impl Problem {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Counts of unfinished changes. One file can be both staged and unstaged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ChangeCounts {
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub unmerged: usize,
+}
+
+impl ChangeCounts {
+    const fn add(&mut self, kind: ChangeKind) {
+        match kind {
+            ChangeKind::Staged => self.staged += 1,
+            ChangeKind::Unstaged => self.unstaged += 1,
+            ChangeKind::Untracked => self.untracked += 1,
+            ChangeKind::Unmerged => self.unmerged += 1,
+        }
+    }
+
+    /// Renders the nonzero counts, such as `1 staged, 2 untracked`.
+    #[must_use]
+    pub fn describe(self) -> String {
+        let parts: Vec<String> = [
+            (self.staged, "staged"),
+            (self.unstaged, "unstaged"),
+            (self.untracked, "untracked"),
+            (self.unmerged, "unmerged"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+        if parts.is_empty() {
+            "no changed files".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// One way in which a path differs from HEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Staged,
+    Unstaged,
+    Untracked,
+    Unmerged,
+}
+
+impl ChangeKind {
+    /// Lowercase name used by text output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Unstaged => "unstaged",
+            Self::Untracked => "untracked",
+            Self::Unmerged => "unmerged",
+        }
+    }
+}
+
+/// One changed path and the ways in which it changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangedFile {
+    pub path: String,
+    pub changes: Vec<ChangeKind>,
+}
+
+/// Contents of the lease file, as far as they could be read safely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseFile {
+    Missing,
+    Unreadable,
+    Present(WorktreeLease),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawChange {
+    path: PathBuf,
+    display: String,
+    kinds: Vec<ChangeKind>,
+}
+
+/// Complete observation of one task's checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkout {
+    pub expected_path: Option<PathBuf>,
+    pub observed_path: Option<PathBuf>,
+    pub expected_branch: String,
+    pub observed_branch: Option<String>,
+    pub head: Option<String>,
+    pub status: CheckoutStatus,
+    pub problem: Option<Problem>,
+    pub changes: ChangeCounts,
+    pub operation: Option<&'static str>,
+    pub lease_file: LeaseFile,
+    entries: Vec<u8>,
+    raw: Vec<RawChange>,
+    stamps: Vec<Stamp>,
+}
+
+impl Checkout {
+    const fn new(expected_path: Option<PathBuf>, expected_branch: String) -> Self {
+        Self {
+            expected_path,
+            observed_path: None,
+            expected_branch,
+            observed_branch: None,
+            head: None,
+            status: CheckoutStatus::Absent,
+            problem: None,
+            changes: ChangeCounts {
+                staged: 0,
+                unstaged: 0,
+                untracked: 0,
+                unmerged: 0,
+            },
+            operation: None,
+            lease_file: LeaseFile::Missing,
+            entries: Vec::new(),
+            raw: Vec::new(),
+            stamps: Vec::new(),
+        }
+    }
+
+    /// A checkout that does not exist yet, for ledger tests without a repository.
+    #[cfg(test)]
+    pub fn absent(branch: &str) -> Self {
+        Self::new(None, branch.to_owned())
+    }
+
+    fn refuse(mut self, problem: Problem) -> Self {
+        self.status = CheckoutStatus::Unsafe;
+        self.problem = Some(problem);
+        self
+    }
+
+    /// Returns `true` when the work here can be handed to a new owner in place.
+    #[must_use]
+    pub const fn resumable(&self) -> bool {
+        matches!(self.status, CheckoutStatus::Clean | CheckoutStatus::Dirty)
+    }
+
+    /// Returns the verified worktree root.
+    pub fn verified_root(&self) -> Result<&Path> {
+        ensure!(self.resumable(), "the task has no verified checkout");
+        self.expected_path
+            .as_deref()
+            .context("a verified checkout has no path")
+    }
+
+    /// Lists changed files in Git's order.
+    #[must_use]
+    pub fn files(&self) -> Vec<ChangedFile> {
+        self.raw
+            .iter()
+            .map(|change| ChangedFile {
+                path: change.display.clone(),
+                changes: change.kinds.clone(),
+            })
+            .collect()
+    }
+
+    /// Cheap comparison used inside the ledger transaction. File sizes and timestamps stand in for
+    /// content that [`Self::state_digest`] already hashed.
+    #[must_use]
+    pub fn same_observation(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.expected_path == other.expected_path
+            && self.head == other.head
+            && self.observed_branch == other.observed_branch
+            && self.operation == other.operation
+            && self.entries == other.entries
+            && self.stamps == other.stamps
+    }
+
+    /// Digest of HEAD, branch, index entries, the operation in progress and the content of every
+    /// changed or untracked file. The lease file is excluded, so an interrupted transfer does not
+    /// alter it.
+    // @spec WCTL-REC-001, WCTL-REC-003
+    pub fn state_digest(&self) -> Result<String> {
+        let root = self.verified_root()?;
+        let mut manifest = format!(
+            "workctl-state-1\0{}\0{}\0{}\0",
+            self.head.as_deref().unwrap_or("-"),
+            self.observed_branch.as_deref().unwrap_or("-"),
+            self.operation.unwrap_or("-")
+        )
+        .into_bytes();
+        manifest.extend_from_slice(&self.entries);
+        for content in self.content_ids(root)? {
+            manifest.push(0);
+            manifest.extend_from_slice(content.as_bytes());
+        }
+        let digest = hash_manifest(root, &manifest)?;
+        Ok(digest.chars().take(16).collect())
+    }
+
+    fn content_ids(&self, root: &Path) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        let mut batch: Vec<&Path> = Vec::new();
+        let mut size = 0;
+        // Purely staged content is already identified by its index entry.
+        let in_tree = |change: &&RawChange| change.kinds != [ChangeKind::Staged];
+        for change in self.raw.iter().filter(in_tree) {
+            let full = root.join(&change.path);
+            let kind = fs::symlink_metadata(&full).map(|meta| meta.file_type());
+            let marker = match kind {
+                Ok(kind) if kind.is_file() => None,
+                Ok(kind) if kind.is_symlink() => {
+                    Some(format!("link:{}", fs::read_link(&full)?.to_string_lossy()))
+                }
+                Ok(_) => Some("directory".to_owned()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Some("absent".to_owned())
+                }
+                Err(error) => {
+                    return Err(error).context("a changed file could not be read");
+                }
+            };
+            if let Some(marker) = marker {
+                hash_files(root, &mut batch, &mut ids)?;
+                size = 0;
+                ids.push(marker);
+                continue;
+            }
+            size += change.path.as_os_str().len() + 1;
+            if size > HASH_ARG_BYTES {
+                hash_files(root, &mut batch, &mut ids)?;
+                size = change.path.as_os_str().len() + 1;
+            }
+            batch.push(&change.path);
+        }
+        hash_files(root, &mut batch, &mut ids)?;
+        Ok(ids)
+    }
+}
+
+fn hash_files(root: &Path, batch: &mut Vec<&Path>, ids: &mut Vec<String>) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let args = ["hash-object", "--no-filters", "--"];
+    let output = command::at(Some(root), "git")
+        .args(args)
+        .args(batch.iter())
+        .output()
+        .context("failed to execute git hash-object")?;
+    let text = checked_git_output(&output, &args)
+        .context("the checkout changed while it was being inspected; inspect it again")?;
+    let before = ids.len();
+    ids.extend(text.lines().map(str::to_owned));
+    ensure!(
+        ids.len() - before == batch.len(),
+        "git hash-object returned an unexpected number of results"
+    );
+    batch.clear();
+    Ok(())
+}
+
+fn hash_manifest(root: &Path, manifest: &[u8]) -> Result<String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let args = ["hash-object", "--stdin"];
+    let mut child = command::at(Some(root), "git")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to execute git hash-object")?;
+    child
+        .stdin
+        .take()
+        .context("missing Git stdin")?
+        .write_all(manifest)?;
+    checked_git_output(&child.wait_with_output()?, &args)
+}
+
+/// Checkouts observed for tasks that could be claimed, keyed by task ID.
+pub type Observations = BTreeMap<String, Checkout>;
+
+/// Repository facts shared by every checkout inspection in one command.
+#[derive(Debug, Clone)]
+pub struct RepoLayout {
+    common_dir: PathBuf,
+    primary_root: PathBuf,
+    worktrees: Vec<WorktreeEntry>,
+}
+
+impl RepoLayout {
+    /// Reads Git's worktree registrations from any checkout of the repository.
+    pub fn discover(cwd: &Path) -> Result<Self> {
+        let common = run_git(
+            Some(cwd),
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let worktrees = list_worktrees(cwd)?;
+        let primary_root = worktrees
+            .iter()
+            .find(|entry| entry.role == WorktreeRole::Primary)
+            .context("Git reported no primary worktree")?
+            .path
+            .clone();
+        Ok(Self {
+            common_dir: PathBuf::from(common),
+            primary_root,
+            worktrees,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn primary_root_for_test(&self) -> &Path {
+        &self.primary_root
+    }
+
+    /// Default checkout for a task: a sibling of the primary checkout.
+    fn derived_path(&self, slug: &str) -> Result<PathBuf> {
+        Ok(self
+            .primary_root
+            .parent()
+            .context("the primary checkout has no parent directory for a sibling worktree")?
+            .join(format!("wt-{slug}")))
+    }
+
+    /// Formats `path` relative to the primary checkout when it is a sibling or inside it.
+    #[must_use]
+    pub fn display(&self, path: &Path) -> String {
+        let shown = if let Ok(inside) = path.strip_prefix(&self.primary_root) {
+            inside.to_path_buf()
+        } else if let Some(beside) = self
+            .primary_root
+            .parent()
+            .and_then(|parent| path.strip_prefix(parent).ok())
+        {
+            Path::new("..").join(beside)
+        } else {
+            path.to_path_buf()
+        };
+        shown.to_string_lossy().replace('\\', "/")
+    }
+
+    /// Observes the checkout of one task. Failures become an unsafe checkout with a reason.
+    // @spec WCTL-REC-001, WCTL-REC-004, WCTL-LEASE-006
+    #[must_use]
+    pub fn inspect(&self, task: &TaskRecord, all: &[TaskRecord]) -> Checkout {
+        let slug = task.id.to_lowercase();
+        let branch = task
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("task/{slug}"));
+        if let Err(problem) = check_id(&task.id, all) {
+            return Checkout::new(None, branch).refuse(problem);
+        }
+        let derived = match self.derived_path(&slug) {
+            Ok(path) => path,
+            Err(error) => {
+                return Checkout::new(None, branch)
+                    .refuse(Problem::new("unreadable_checkout", format!("{error:#}")));
+            }
+        };
+        let recorded = task
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(|path| self.primary_root.join(path));
+        if let Some(path) = recorded.filter(|path| *path != derived) {
+            let found = self.inspect_path(&path, &branch);
+            if found.status != CheckoutStatus::Absent {
+                return found;
+            }
+        }
+        self.inspect_path(&derived, &branch)
+    }
+
+    fn inspect_path(&self, path: &Path, branch: &str) -> Checkout {
+        let mut checkout = Checkout::new(Some(path.to_path_buf()), branch.to_owned());
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.explain_absence(checkout, path);
+            }
+            Err(error) => {
+                let detail = format!("`{}` cannot be read: {error}", self.display(path));
+                return checkout.refuse(Problem::new("unreadable_checkout", detail));
+            }
+            Ok(_) => checkout.observed_path = Some(path.to_path_buf()),
+        }
+        let git_dir = match self.verify_identity(path) {
+            Ok(git_dir) => git_dir,
+            Err(problem) => return checkout.refuse(problem),
+        };
+        if let Err(error) = read_status(&mut checkout, path, &git_dir) {
+            let detail = format!("Git status failed in `{}`: {error:#}", self.display(path));
+            return checkout.refuse(Problem::new("unreadable_checkout", detail));
+        }
+        self.classify(checkout, path)
+    }
+
+    fn classify(&self, mut checkout: Checkout, path: &Path) -> Checkout {
+        let shown = self.display(path);
+        let expected = checkout.expected_branch.clone();
+        match checkout.observed_branch.as_deref() {
+            Some(branch) if branch == expected => {}
+            Some(branch) => {
+                let detail = format!("`{shown}` is on branch `{branch}`, expected `{expected}`");
+                return checkout.refuse(Problem::new("wrong_branch", detail));
+            }
+            None => {
+                let during = checkout
+                    .operation
+                    .map_or_else(String::new, |name| format!(" during a {name}"));
+                let detail =
+                    format!("`{shown}` has a detached HEAD{during}, expected branch `{expected}`");
+                return checkout.refuse(Problem::new("detached_head", detail));
+            }
+        }
+        match read_lease_file(path) {
+            Ok(found) => checkout.lease_file = found,
+            Err(problem) => return checkout.refuse(problem),
+        }
+        if !checkout.raw.is_empty() {
+            checkout.status = CheckoutStatus::Dirty;
+            let detail = format!(
+                "`{shown}` holds unfinished work ({})",
+                checkout.changes.describe()
+            );
+            checkout.problem = Some(Problem::new("dirty_checkout", detail));
+        } else if let Some(operation) = checkout.operation {
+            checkout.status = CheckoutStatus::Dirty;
+            let detail = format!("`{shown}` has a {operation} in progress");
+            checkout.problem = Some(Problem::new("operation_in_progress", detail));
+        } else {
+            checkout.status = CheckoutStatus::Clean;
+        }
+        checkout
+    }
+
+    fn explain_absence(&self, mut checkout: Checkout, path: &Path) -> Checkout {
+        if self.worktrees.iter().any(|entry| entry.path == path) {
+            let detail = format!(
+                "Git has a worktree registered at `{}`, but the directory is missing; restore it or run `git worktree repair` if it moved, or `git worktree prune` if it is gone for good",
+                self.display(path)
+            );
+            return checkout.refuse(Problem::new("missing_checkout", detail));
+        }
+        let holder = self
+            .worktrees
+            .iter()
+            .find(|entry| entry.branch_name() == Some(checkout.expected_branch.as_str()));
+        if let Some(entry) = holder {
+            let detail = format!(
+                "branch `{}` is checked out at `{}`, expected `{}`",
+                checkout.expected_branch,
+                self.display(&entry.path),
+                self.display(path)
+            );
+            checkout.observed_path = Some(entry.path.clone());
+            checkout.observed_branch = Some(checkout.expected_branch.clone());
+            return checkout.refuse(Problem::new("branch_checked_out_elsewhere", detail));
+        }
+        checkout
+    }
+
+    /// Proves that `path` is a linked worktree of this repository and returns its Git directory.
+    // @spec WCTL-REC-004
+    fn verify_identity(&self, path: &Path) -> Result<PathBuf, Problem> {
+        let shown = self.display(path);
+        let unreadable = |error: &dyn std::fmt::Display| {
+            Problem::new("unreadable_checkout", format!("`{shown}`: {error}"))
+        };
+        let kind = fs::symlink_metadata(path)
+            .map_err(|error| unreadable(&error))?
+            .file_type();
+        if kind.is_symlink() {
+            return Err(Problem::new(
+                "path_is_link",
+                format!("`{shown}` is a link, not a worktree directory"),
+            ));
+        }
+        if !kind.is_dir() {
+            return Err(Problem::new(
+                "not_a_directory",
+                format!("`{shown}` exists but is not a directory"),
+            ));
+        }
+        let unregistered = || {
+            Problem::new(
+                "unregistered_checkout",
+                format!("`{shown}` exists but is not a worktree that Git registered there"),
+            )
+        };
+        let foreign = || {
+            Problem::new(
+                "foreign_repository",
+                format!("`{shown}` belongs to a different Git repository"),
+            )
+        };
+        match fs::symlink_metadata(path.join(".git")) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) if meta.is_dir() => return Err(foreign()),
+            Ok(_) => return Err(unregistered()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(unregistered());
+            }
+            Err(error) => return Err(unreadable(&error)),
+        }
+        let found = run_git(
+            Some(path),
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ],
+        )
+        .map_err(|error| unreadable(&format!("{error:#}")))?;
+        let mut lines = found.lines().map(PathBuf::from);
+        let (Some(top), Some(git_dir), Some(common)) = (lines.next(), lines.next(), lines.next())
+        else {
+            return Err(unreadable(&"unexpected output from git rev-parse"));
+        };
+        if !same_path(&common, &self.common_dir) {
+            return Err(foreign());
+        }
+        let registered = self
+            .worktrees
+            .iter()
+            .any(|entry| entry.role == WorktreeRole::Linked && same_path(&entry.path, path));
+        let back_pointer = fs::read_to_string(git_dir.join("gitdir"))
+            .map(|raw| git_dir.join(raw.trim()))
+            .is_ok_and(|target| same_path(&target, &path.join(".git")));
+        if !registered || !back_pointer || !same_path(&top, path) {
+            return Err(unregistered());
+        }
+        Ok(git_dir)
+    }
+}
+
+/// Observes every task whose claimability depends on its checkout.
+// @spec WCTL-REC-002
+#[must_use]
+pub fn observe(cwd: &Path, tasks: &[TaskRecord], now: i64) -> Observations {
+    let candidates: Vec<&TaskRecord> = tasks
+        .iter()
+        .filter(|task| {
+            task.state == "ready" || (task.state == "claimed" && !is_active_task_claim(task, now))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Observations::new();
+    }
+    match RepoLayout::discover(cwd) {
+        Ok(layout) => candidates
+            .into_iter()
+            .map(|task| (task.id.clone(), layout.inspect(task, tasks)))
+            .collect(),
+        Err(error) => candidates
+            .into_iter()
+            .map(|task| {
+                let detail = format!("the repository's worktrees cannot be read: {error:#}");
+                let checkout = Checkout::new(None, String::new())
+                    .refuse(Problem::new("unreadable_checkout", detail));
+                (task.id.clone(), checkout)
+            })
+            .collect(),
+    }
+}
+
+fn check_id(id: &str, all: &[TaskRecord]) -> Result<(), Problem> {
+    validate_task_id(id).map_err(|reason| Problem::new("unsafe_task_id", reason))?;
+    let clash = all
+        .iter()
+        .find(|other| other.id != id && other.id.eq_ignore_ascii_case(id));
+    clash.map_or(Ok(()), |other| {
+        Err(Problem::new(
+            "ambiguous_task_id",
+            format!("tasks `{id}` and `{}` map to the same checkout", other.id),
+        ))
+    })
+}
+
+/// Accepts IDs that are one safe path segment and one safe Git ref component on every platform.
+// @spec WCTL-LEASE-006
+pub fn validate_task_id(id: &str) -> Result<(), String> {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
+    let starts_well = id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric());
+    let reserved = id.ends_with('.') || id.to_lowercase().ends_with(".lock") || id.contains("..");
+    if starts_well && id.len() <= MAX_ID_LEN && !reserved && id.bytes().all(allowed) {
+        return Ok(());
+    }
+    Err(format!(
+        "task ID `{}` is not safe to use in a path; use letters, digits, `-`, `_` and single `.` characters, starting with a letter or digit",
+        id.escape_debug()
+    ))
+}
+
+fn read_lease_file(root: &Path) -> Result<LeaseFile, Problem> {
+    let path = root.join(LEASE_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(LeaseFile::Missing),
+        Ok(meta) if meta.is_file() => Ok(fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .map_or(LeaseFile::Unreadable, LeaseFile::Present)),
+        _ => Err(Problem::new(
+            "lease_file_unsafe",
+            format!("`{LEASE_FILE}` is not a regular file"),
+        )),
+    }
+}
+
+/// Reads a live task's lease file for diagnostics, without judging the rest of the checkout.
+#[must_use]
+pub fn peek_lease_file(root: &Path) -> LeaseFile {
+    read_lease_file(root).unwrap_or(LeaseFile::Unreadable)
+}
+
+/// Runs `git status` without refreshing the index and without repository-supplied helpers.
+// @spec WCTL-REC-001, WCTL-DOC-004
+pub fn status_output(root: &Path, format: &[&str]) -> Result<Vec<u8>> {
+    let mut args = vec![
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "status",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    args.extend_from_slice(format);
+    let output = git_output(Some(root), &args)?;
+    checked_git_output(&output, &args)?;
+    Ok(output.stdout)
+}
+
+fn read_status(checkout: &mut Checkout, root: &Path, git_dir: &Path) -> Result<()> {
+    checkout.operation = operation_in_progress(git_dir);
+    let output = status_output(root, &["--porcelain=v2", "--branch", "--no-renames"])?;
+    let mut own = BTreeSet::new();
+    own.insert(LEASE_FILE.as_bytes());
+    own.insert(LEASE_TEMP_FILE.as_bytes());
+    for record in output.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
+        if let Some(header) = record.strip_prefix(b"# ") {
+            read_header(checkout, &String::from_utf8_lossy(header));
+            continue;
+        }
+        let (change, path) = parse_record(record)?;
+        if own.contains(path) {
+            continue;
+        }
+        for kind in &change.kinds {
+            checkout.changes.add(*kind);
+        }
+        checkout.entries.extend_from_slice(record);
+        checkout.entries.push(0);
+        if let Ok(meta) = fs::symlink_metadata(root.join(&change.path)) {
+            checkout.stamps.push(Stamp {
+                path: change.path.clone(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            });
+        }
+        checkout.raw.push(change);
+    }
+    Ok(())
+}
+
+fn read_header(checkout: &mut Checkout, header: &str) {
+    if let Some(oid) = header.strip_prefix("branch.oid ") {
+        checkout.head = (oid != "(initial)").then(|| oid.to_owned());
+    } else if let Some(branch) = header.strip_prefix("branch.head ") {
+        checkout.observed_branch = (branch != "(detached)").then(|| branch.to_owned());
+    }
+}
+
+/// Parses one porcelain v2 entry. Renames are disabled, so every record has a single path.
+fn parse_record(record: &[u8]) -> Result<(RawChange, &[u8])> {
+    let kind = record.first().copied().unwrap_or_default();
+    // Fields before the path: see "Changed Tracked Entries" in git-status(1).
+    let skipped = match kind {
+        b'?' => 1,
+        b'1' => 8,
+        b'u' => 10,
+        _ => anyhow::bail!("unexpected entry in git status output"),
+    };
+    let path = record
+        .splitn(skipped + 1, |byte| *byte == b' ')
+        .nth(skipped)
+        .context("git status entry has no path")?;
+    let changed = |at: usize| record.get(at).is_some_and(|code| *code != b'.');
+    let kinds = match kind {
+        b'?' => vec![ChangeKind::Untracked],
+        b'u' => vec![ChangeKind::Unmerged],
+        _ => [(2, ChangeKind::Staged), (3, ChangeKind::Unstaged)]
+            .into_iter()
+            .filter_map(|(at, kind)| changed(at).then_some(kind))
+            .collect(),
+    };
+    Ok((
+        RawChange {
+            path: bytes_to_path(path)?,
+            display: String::from_utf8_lossy(path).into_owned(),
+            kinds,
+        },
+        path,
+    ))
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "other platforms can reject a path that is not UTF-8"
+)]
+fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
+    Ok(PathBuf::from(
+        std::str::from_utf8(bytes).context("Git reported a path that is not UTF-8")?,
+    ))
+}
+
+fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
+    [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(marker, _)| git_dir.join(marker).exists())
+    .map(|(_, name)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // @spec WCTL-REC-001
+    #[test]
+    fn parses_each_kind_of_status_entry_with_spaces_in_the_path() -> Result<()> {
+        let zero = "0000000000000000000000000000000000000000";
+        let both = format!("1 MM N... 100644 100644 100644 {zero} {zero} a dir/a file.txt");
+        let (change, path) = parse_record(both.as_bytes())?;
+        assert_eq!(path, b"a dir/a file.txt");
+        assert_eq!(change.kinds, [ChangeKind::Staged, ChangeKind::Unstaged]);
+
+        let deleted = format!("1 .D N... 100644 100644 000000 {zero} {zero} gone");
+        let (change, _) = parse_record(deleted.as_bytes())?;
+        assert_eq!(change.kinds, [ChangeKind::Unstaged]);
+
+        let conflict =
+            format!("u UU N... 100644 100644 100644 100644 {zero} {zero} {zero} both sides");
+        let (change, path) = parse_record(conflict.as_bytes())?;
+        assert_eq!(path, b"both sides");
+        assert_eq!(change.kinds, [ChangeKind::Unmerged]);
+
+        let (change, path) = parse_record(b"? new file")?;
+        assert_eq!(path, b"new file");
+        assert_eq!(change.kinds, [ChangeKind::Untracked]);
+        assert!(parse_record(b"x nonsense").is_err());
+        assert!(parse_record(b"1 M.").is_err());
+        Ok(())
+    }
+
+    // @spec WCTL-REC-001
+    #[test]
+    fn describes_only_the_changes_that_exist() {
+        let counts = ChangeCounts {
+            staged: 1,
+            untracked: 2,
+            ..ChangeCounts::default()
+        };
+        assert_eq!(counts.describe(), "1 staged, 2 untracked");
+        assert_eq!(ChangeCounts::default().describe(), "no changed files");
+    }
+
+    // @spec WCTL-LEASE-006
+    #[test]
+    fn accepts_only_ids_that_stay_inside_one_path_segment() {
+        for id in ["T-1", "a", "Fix_42.b", &"x".repeat(MAX_ID_LEN)] {
+            assert!(validate_task_id(id).is_ok(), "{id}");
+        }
+        for id in [
+            "", ".", "..", "a/b", "a\\b", "-a", "a..b", "a.LOCK", "a.", "a b", "\u{e9}",
+        ] {
+            assert!(validate_task_id(id).is_err(), "{id}");
+        }
+        assert!(validate_task_id(&"x".repeat(MAX_ID_LEN + 1)).is_err());
+    }
+}

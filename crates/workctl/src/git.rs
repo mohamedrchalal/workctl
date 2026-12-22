@@ -10,7 +10,6 @@ use std::process::{ExitStatus, Output, Stdio};
 use anyhow::{Context, Result, bail};
 
 use crate::command;
-use crate::scope::normalize_path;
 
 /// Runs Git and preserves its exit status for commands with meaningful nonzero codes.
 pub fn git_output(cwd: Option<&Path>, args: &[&str]) -> Result<Output> {
@@ -76,31 +75,35 @@ pub fn current_branch() -> Result<String> {
     run_git(None, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
-/// Lists staged file paths (or working-tree changed files if `staged` is false), normalized to POSIX slashes.
+/// Lists staged file paths (or working-tree changed files if `staged` is false), normalized to
+/// POSIX slashes. Renames are reported as a removal plus an addition, and every change type counts.
+// @spec WCTL-SCOPE-003
 pub fn changed_files(staged: bool) -> Result<Vec<String>> {
-    let args: &[&str] = if staged {
-        &["diff", "--cached", "--name-only", "--diff-filter=ACMRD"]
-    } else {
-        &["diff", "--name-only", "--diff-filter=ACMRD"]
-    };
-    let output = run_git(None, args)?;
-    let files = output
-        .lines()
-        .map(normalize_path)
-        .filter(|line| !line.is_empty())
-        .collect();
-    Ok(files)
+    let mut args = vec!["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"];
+    if staged {
+        args.push("--cached");
+    }
+    let output = git_output(None, &args)?;
+    checked_git_output(&output, &args)?;
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            std::str::from_utf8(path)
+                .context("a changed path is not valid UTF-8 and cannot be matched to a scope")
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
-/// Creates or reuses a sibling Git worktree on `branch`.
+/// Creates a sibling Git worktree on `branch`. The caller has verified that nothing is there.
 pub fn provision_worktree(repo_root: &Path, branch: &str, worktree_path: &Path) -> Result<()> {
-    if worktree_path.exists() {
-        return Ok(());
-    }
     let wt_str = worktree_path
         .to_str()
         .context("worktree path is not valid UTF-8")?;
-    let branch_exists = run_git(Some(repo_root), &["rev-parse", "--verify", branch]).is_ok();
+    let branch_ref = format!("refs/heads/{branch}");
+    let branch_exists = run_git(Some(repo_root), &["rev-parse", "--verify", &branch_ref]).is_ok();
     if branch_exists {
         run_git(Some(repo_root), &["worktree", "add", wt_str, branch])?;
     } else {
@@ -118,19 +121,12 @@ pub fn provision_worktree(repo_root: &Path, branch: &str, worktree_path: &Path) 
 }
 
 /// Reads a UTF-8 file from disk.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "workctl reads lease files and spec/source files directly"
-)]
 pub fn read_text_file(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
 }
 
-/// Writes UTF-8 text to disk, creating parent directories as needed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "workctl writes .worktree-lease.json directly"
-)]
+/// Writes a UTF-8 test fixture, creating parent directories as needed.
+#[cfg(test)]
 pub fn write_text_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

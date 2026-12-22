@@ -1,38 +1,25 @@
 //! SQLite WAL task queue, fenced worktree leases, and write verification for `workctl`.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
-use serde::{Deserialize, Serialize};
 
-use crate::git::{
-    changed_files, current_branch, provision_worktree, read_text_file, repo_root, write_text_file,
-};
+use crate::checkout::{Checkout, LEASE_FILE, Observations, validate_task_id};
+use crate::fixture::{FaultPoint, fault};
+use crate::git::{changed_files, current_branch, read_text_file, repo_root};
+use crate::lease::{ClaimIdentity, WorktreeLease};
 use crate::readiness::{
-    evaluate_task, format_claim_rejection, is_active_task_claim, load_open_integration_leases,
+    ReadinessBlocker, TaskReadiness, evaluate_task, format_blocker_line, format_claim_rejection,
+    is_active_task_claim, load_open_integration_leases,
 };
 use crate::scope::{is_hotspot, is_in_scope};
 
 /// Default lease TTL in seconds (30 minutes).
 pub const LEASE_TTL_SECS: i64 = 30 * 60;
-
-/// Lease file written into each claimed worktree root as `.worktree-lease.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorktreeLease {
-    /// Claimed task identifier.
-    pub task_id: String,
-    /// Agent holding the lease.
-    pub agent: String,
-    /// Monotonic fencing token preventing zombie worktree commits.
-    pub fence_token: i64,
-    /// Dedicated task branch name (`task/<id-lowercase>`).
-    pub branch: String,
-}
 
 /// Task row stored in `<git-common-dir>/workctl.db`.
 #[derive(Debug, Clone)]
@@ -74,16 +61,11 @@ pub struct NewTaskSpec {
     pub allow_hotspot: bool,
 }
 
-/// Claim outcome returned to the CLI.
-#[derive(Debug, Clone)]
-pub struct ClaimOutcome {
-    pub lease: WorktreeLease,
-    pub worktree_path: PathBuf,
-    pub lease_expires_at: i64,
-}
-
 /// Returns current Unix epoch seconds.
 pub fn now_epoch_secs() -> Result<i64> {
+    if let Some(now) = crate::fixture::now_override()? {
+        return Ok(now);
+    }
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock precedes Unix epoch")?;
@@ -179,7 +161,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             worktree_path TEXT,
             summary TEXT,
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            claim_token TEXT
         );
         CREATE TABLE IF NOT EXISTS events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -193,14 +176,37 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_events_task_id ON events(task_id, id);",
     )
     .context("failed to initialize workctl SQLite schema")?;
+    if !has_claim_token(conn)? {
+        add_claim_token_column(conn)?;
+    }
+    Ok(())
+}
+
+fn has_claim_token(conn: &Connection) -> Result<bool> {
+    let found: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'claim_token'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(found > 0)
+}
+
+/// Upgrades a ledger written before claims had identities. Older binaries ignore the new column.
+// @spec WCTL-LEASE-004
+fn add_claim_token_column(conn: &Connection) -> Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Another process may have upgraded the ledger while this one waited for the write lock.
+    if !has_claim_token(&tx)? {
+        tx.execute_batch("ALTER TABLE tasks ADD COLUMN claim_token TEXT")?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
 /// Registers a new task inside `BEGIN IMMEDIATE`.
+// @spec WCTL-LEASE-006
 pub fn add_task(conn: &mut Connection, spec: &NewTaskSpec) -> Result<()> {
-    if spec.id.trim().is_empty() {
-        bail!("task ID cannot be empty");
-    }
+    validate_task_id(&spec.id).map_err(anyhow::Error::msg)?;
     if spec.scope_paths.is_empty() {
         bail!("task `{}` must declare at least one scope glob", spec.id);
     }
@@ -208,6 +214,19 @@ pub fn add_task(conn: &mut Connection, spec: &NewTaskSpec) -> Result<()> {
     let scopes_json = serde_json::to_string(&spec.scope_paths)?;
     let deps_json = serde_json::to_string(&spec.depends_on)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let clash: Option<String> = tx
+        .query_row(
+            "SELECT id FROM tasks WHERE id <> ?1 AND lower(id) = lower(?1) LIMIT 1",
+            params![spec.id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(other) = clash {
+        bail!(
+            "task ID `{}` differs from `{other}` only by case; both would use the same checkout",
+            spec.id
+        );
+    }
     tx.execute(
         "INSERT INTO tasks (
             id, segment, title, state, scope_paths, depends_on,
@@ -264,7 +283,7 @@ pub fn list_tasks(conn: &Connection) -> Result<Vec<TaskRecord>> {
 #[cfg(test)]
 pub(crate) fn list_ready_tasks_at(conn: &Connection, now: i64) -> Result<Vec<(TaskRecord, bool)>> {
     let tasks = list_tasks(conn)?;
-    let by_id: BTreeMap<&str, &TaskRecord> =
+    let by_id: std::collections::BTreeMap<&str, &TaskRecord> =
         tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let evaluated = crate::readiness::evaluate_queue_at(conn, now)?;
     let mut ready = Vec::new();
@@ -304,145 +323,210 @@ pub fn get_task_context(conn: &Connection, id: &str) -> Result<(TaskRecord, Vec<
     Ok((task, events))
 }
 
-/// Atomically claims a task, provisions its sibling Git worktree, and writes `.worktree-lease.json`.
-// @spec WCTL-LEASE-002
-pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimOutcome> {
-    if agent.trim().is_empty() {
-        bail!("--agent cannot be empty");
-    }
-    let root = repo_root()?;
-    let parent = root
-        .parent()
-        .context("repository root has no parent directory for sibling worktree")?;
-    let slug = id.to_lowercase();
-    let branch = format!("task/{slug}");
-    let worktree_path = parent.join(format!("wt-{slug}"));
-    let wt_str = worktree_path.to_string_lossy().into_owned();
-
-    let (lease, expires_at) = claim_task_in_db(conn, id, agent, &branch, &wt_str)?;
-
-    if let Err(err) = provision_worktree(&root, &branch, &worktree_path) {
-        let _ = revert_failed_claim(conn, id, lease.fence_token, &err.to_string());
-        return Err(err);
-    }
-
-    let lease_json = serde_json::to_string_pretty(&lease)?;
-    let lease_path = worktree_path.join(".worktree-lease.json");
-    if let Err(err) = write_text_file(&lease_path, &lease_json) {
-        let _ = revert_failed_claim(conn, id, lease.fence_token, &err.to_string());
-        return Err(err);
-    }
-
-    Ok(ClaimOutcome {
-        lease,
-        worktree_path,
-        lease_expires_at: expires_at,
-    })
+/// Ownership change prepared by the claim and transfer sequence.
+#[derive(Debug)]
+pub struct Grant<'a> {
+    pub lease: &'a WorktreeLease,
+    pub identity: &'a ClaimIdentity,
+    pub worktree: &'a str,
+    /// Ledger row that the caller evaluated.
+    pub previous: &'a TaskRecord,
+    pub event: &'a str,
+    /// Extra fields for the audit event.
+    pub detail: serde_json::Value,
 }
 
-fn claim_task_in_db(
-    conn: &mut Connection,
+/// Evaluates one task against the current ledger with an already observed checkout.
+// @spec WCTL-READY-001, WCTL-READY-003, WCTL-REC-002
+pub fn evaluate_in_ledger(
+    conn: &Connection,
     id: &str,
-    agent: &str,
-    branch: &str,
-    wt_str: &str,
-) -> Result<(WorktreeLease, i64)> {
-    let now = now_epoch_secs()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let all = list_tasks(&tx)?;
-    let open_integrations = load_open_integration_leases(&tx)?;
-    let by_id: BTreeMap<&str, &TaskRecord> = all.iter().map(|t| (t.id.as_str(), t)).collect();
-    let task = by_id
-        .get(id)
-        .copied()
+    checkout: Option<&Checkout>,
+    now: i64,
+) -> Result<TaskReadiness> {
+    let all = list_tasks(conn)?;
+    let open_integrations = load_open_integration_leases(conn)?;
+    let task = all
+        .iter()
+        .find(|task| task.id == id)
         .with_context(|| format!("task `{id}` not found"))?;
-
-    validate_claimable(task, &all, &open_integrations, now)?;
-
-    let new_fence = task.fence_token + 1;
-    let expires_at = now + LEASE_TTL_SECS;
-    tx.execute(
-        "UPDATE tasks
-         SET state = 'claimed', agent = ?1, fence_token = ?2,
-             lease_expires_at = ?3, branch = ?4, worktree_path = ?5, updated_at = ?6
-         WHERE id = ?7",
-        params![agent, new_fence, expires_at, branch, wt_str, now, id],
-    )?;
-    append_event(
-        &tx,
-        id,
-        "task_claimed",
-        Some(agent),
-        Some(new_fence),
-        &serde_json::json!({
-            "branch": branch,
-            "worktree_path": wt_str,
-            "lease_expires_at": expires_at,
-        })
-        .to_string(),
+    let observations: Observations = checkout
+        .map(|found| (id.to_owned(), found.clone()))
+        .into_iter()
+        .collect();
+    Ok(evaluate_task(
+        task,
+        &all,
+        &open_integrations,
+        &observations,
         now,
-    )?;
-    tx.commit()?;
-
-    Ok((
-        WorktreeLease {
-            task_id: id.to_owned(),
-            agent: agent.to_owned(),
-            fence_token: new_fence,
-            branch: branch.to_owned(),
-        },
-        expires_at,
     ))
 }
 
-// @spec WCTL-READY-001, WCTL-READY-003
-fn validate_claimable(
-    task: &TaskRecord,
-    all: &[TaskRecord],
-    open_integrations: &[crate::readiness::OpenIntegrationLease],
-    now: i64,
-) -> Result<()> {
-    let eval = evaluate_task(task, all, open_integrations, now);
-    if !eval.claimable {
-        bail!("{}", format_claim_rejection(&eval));
-    }
-    Ok(())
-}
-
-fn revert_failed_claim(conn: &mut Connection, id: &str, fence: i64, reason: &str) -> Result<()> {
-    let now = now_epoch_secs()?;
+/// Moves ownership to the prepared lease, or changes nothing.
+///
+/// `recheck` observes the checkout again inside the transaction and fails if it moved on.
+// @spec WCTL-LEASE-002, WCTL-REC-003, WCTL-REC-006
+pub fn commit_grant(
+    conn: &mut Connection,
+    grant: Grant<'_>,
+    recheck: impl FnOnce(&TaskRecord, &[TaskRecord]) -> Result<Checkout>,
+) -> Result<i64> {
+    let id = &grant.lease.task_id;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute(
+    let now = now_epoch_secs()?;
+    let all = list_tasks(&tx)?;
+    let task = all
+        .iter()
+        .find(|task| task.id == *id)
+        .with_context(|| format!("task `{id}` not found"))?;
+    if task.fence_token != grant.previous.fence_token || task.state != grant.previous.state {
+        bail!("{}", describe_stale_fence(task, grant.previous.fence_token));
+    }
+    let checkout = recheck(task, &all)?;
+    let verdict = evaluate_in_ledger(&tx, id, Some(&checkout), now)?;
+    // Only an inspected transfer may proceed over unfinished work.
+    let blocker = verdict.blockers.iter().find(
+        |blocker| !matches!(blocker, ReadinessBlocker::Recovery { resumable, .. } if *resumable),
+    );
+    if blocker.is_some() {
+        bail!("{}", format_claim_rejection(&verdict));
+    }
+    let expires_at = now + LEASE_TTL_SECS;
+    let changed = tx.execute(
         "UPDATE tasks
-         SET state = 'ready', agent = NULL, lease_expires_at = NULL, updated_at = ?1
-         WHERE id = ?2 AND fence_token = ?3",
-        params![now, id, fence],
+         SET state = 'claimed', agent = ?1, fence_token = ?2, lease_expires_at = ?3,
+             branch = ?4, worktree_path = ?5, claim_token = ?6, updated_at = ?7
+         WHERE id = ?8 AND fence_token = ?9",
+        params![
+            grant.lease.agent,
+            grant.lease.fence_token,
+            expires_at,
+            grant.lease.branch,
+            grant.worktree,
+            grant.identity.to_string(),
+            now,
+            id,
+            grant.previous.fence_token
+        ],
     )?;
+    if changed != 1 {
+        bail!("the claim on `{id}` changed; nothing was transferred");
+    }
+    let mut payload = serde_json::json!({
+        "branch": grant.lease.branch,
+        "worktree_path": grant.worktree,
+        "lease_expires_at": expires_at,
+    });
+    if let (Some(fields), serde_json::Value::Object(extra)) =
+        (payload.as_object_mut(), grant.detail)
+    {
+        fields.extend(extra);
+    }
     append_event(
         &tx,
         id,
-        "claim_reverted",
-        None,
-        Some(fence),
-        &serde_json::json!({ "reason": reason }).to_string(),
+        grant.event,
+        Some(&grant.lease.agent),
+        Some(grant.lease.fence_token),
+        &payload.to_string(),
         now,
     )?;
+    fault(FaultPoint::BeforeCommit);
     tx.commit()?;
-    Ok(())
+    Ok(expires_at)
 }
 
-/// Extends an active lease by 30 minutes.
-pub fn heartbeat_task(conn: &mut Connection, id: &str, agent: &str) -> Result<i64> {
-    let now = now_epoch_secs()?;
-    let expires_at = now + LEASE_TTL_SECS;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = fetch_task(&tx, id)?.with_context(|| format!("task `{id}` not found"))?;
-    if task.state != "claimed" || task.agent.as_deref() != Some(agent) {
+/// Explains why an expected fence no longer applies.
+#[must_use]
+pub fn describe_stale_fence(task: &TaskRecord, expected: i64) -> String {
+    format!(
+        "stale state for `{}`: expected fence {expected}, but the task is `{}` at fence {} (agent=`{}`); inspect it again",
+        task.id,
+        task.state,
+        task.fence_token,
+        task.agent.as_deref().unwrap_or("-")
+    )
+}
+
+/// Draws 128 random bits from SQLite, which seeds its generator from the operating system.
+pub fn new_claim_secret(conn: &Connection) -> Result<String> {
+    Ok(conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?)
+}
+
+/// Returns the agent that most recently claimed or recovered a task, even after it was released.
+pub fn last_holder(conn: &Connection, id: &str) -> Result<Option<String>> {
+    if !table_exists(conn, "events")? {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT agent FROM events
+             WHERE task_id = ?1 AND event_type IN ('task_claimed', 'task_recovered')
+             ORDER BY id DESC LIMIT 1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Loads a claimed task and proves that the caller holds its current claim.
+// @spec WCTL-LEASE-004
+fn held_task(
+    conn: &Connection,
+    action: &str,
+    id: &str,
+    agent: &str,
+    identity: &ClaimIdentity,
+) -> Result<TaskRecord> {
+    let task = fetch_task(conn, id)?.with_context(|| format!("task `{id}` not found"))?;
+    if task.state != "claimed" {
         bail!(
-            "cannot heartbeat `{id}`: expected state=`claimed` and agent=`{agent}`, found state=`{}` agent=`{}`",
+            "cannot {action} `{id}`: expected state=`claimed`, found state=`{}` agent=`{}`",
             task.state,
             task.agent.as_deref().unwrap_or("-")
         );
+    }
+    check_identity(conn, &task, identity)?;
+    if task.agent.as_deref() != Some(agent) {
+        bail!(
+            "cannot {action} `{id}`: this claim was made by agent=`{}`, not `{agent}`",
+            task.agent.as_deref().unwrap_or("-")
+        );
+    }
+    Ok(task)
+}
+
+fn check_identity(conn: &Connection, task: &TaskRecord, identity: &ClaimIdentity) -> Result<()> {
+    let stored: Option<String> = conn.query_row(
+        "SELECT claim_token FROM tasks WHERE id = ?1",
+        params![task.id],
+        |row| row.get(0),
+    )?;
+    identity.check(task, stored.as_deref())
+}
+
+/// Extends a lease by 30 minutes for the caller that holds it.
+// @spec WCTL-LEASE-004, WCTL-LEASE-005
+pub fn heartbeat_task(
+    conn: &mut Connection,
+    id: &str,
+    agent: &str,
+    identity: &ClaimIdentity,
+) -> Result<i64> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_epoch_secs()?;
+    let expires_at = now + LEASE_TTL_SECS;
+    let task = held_task(&tx, "heartbeat", id, agent, identity)?;
+    if !is_active_task_claim(&task, now) {
+        // Another task may have been claimed since this lease ran out.
+        let verdict = evaluate_in_ledger(&tx, id, None, now)?;
+        if let Some(blocker) = verdict.blockers.first() {
+            bail!(
+                "the lease on `{id}` expired and can no longer be renewed: {}",
+                format_blocker_line(blocker)
+            );
+        }
     }
     tx.execute(
         "UPDATE tasks SET lease_expires_at = ?1, updated_at = ?2 WHERE id = ?3",
@@ -461,13 +545,13 @@ pub fn heartbeat_task(conn: &mut Connection, id: &str, agent: &str) -> Result<i6
     Ok(expires_at)
 }
 
-/// Verifies branch protection, active fenced lease, Hotspot rules, and scope containment.
-// @spec WCTL-LEASE-001, WCTL-SCOPE-002, WCTL-HOTSPOT-001
-pub fn verify_write(conn: &Connection, staged: bool) -> Result<usize> {
+/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment.
+// @spec WCTL-LEASE-001, WCTL-LEASE-004, WCTL-SCOPE-002, WCTL-HOTSPOT-001
+pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Result<usize> {
     let branch = current_branch()?;
     if branch == "main" || branch == "master" {
         bail!(
-            "direct commits or pushes to `{branch}` are forbidden; claim a task via `./scripts/workctl claim <ID> --agent <name>`"
+            "direct commits or pushes to `{branch}` are forbidden; claim a task via `workctl claim <ID> --agent <name>`"
         );
     }
     if branch == "HEAD" {
@@ -477,7 +561,7 @@ pub fn verify_write(conn: &Connection, staged: bool) -> Result<usize> {
     }
 
     let root = repo_root()?;
-    let lease_path = root.join(".worktree-lease.json");
+    let lease_path = root.join(LEASE_FILE);
     let raw_lease = read_text_file(&lease_path).with_context(|| {
         format!(
             "missing or unreadable {}; claim a task before committing",
@@ -487,7 +571,8 @@ pub fn verify_write(conn: &Connection, staged: bool) -> Result<usize> {
     let lease: WorktreeLease =
         serde_json::from_str(&raw_lease).context("invalid JSON in .worktree-lease.json")?;
 
-    let task = validate_active_lease(conn, &lease, &branch)?;
+    let identity = ClaimIdentity::from_caller(claim)?;
+    let task = validate_active_lease(conn, &lease, &branch, &identity)?;
     let files = changed_files(staged)?;
     validate_file_scopes(&task, &files)?;
     Ok(files.len())
@@ -497,6 +582,7 @@ fn validate_active_lease(
     conn: &Connection,
     lease: &WorktreeLease,
     current_branch_name: &str,
+    identity: &ClaimIdentity,
 ) -> Result<TaskRecord> {
     let now = now_epoch_secs()?;
     let task = fetch_task(conn, &lease.task_id)?.with_context(|| {
@@ -513,6 +599,7 @@ fn validate_active_lease(
             task.state
         );
     }
+    check_identity(conn, &task, identity)?;
     if task.agent.as_deref() != Some(lease.agent.as_str()) {
         bail!(
             "lease agent mismatch for `{}`: lease=`{}`, db=`{}`",
@@ -537,9 +624,9 @@ fn validate_active_lease(
             task.branch.as_deref().unwrap_or("-")
         );
     }
-    if !is_active_claim(&task, now) {
+    if !is_active_task_claim(&task, now) {
         bail!(
-            "lease expired for `{}`; re-claim or renew via `./scripts/workctl heartbeat {} --agent {}`",
+            "lease expired for `{}`; renew it with `workctl heartbeat {} --agent {}`",
             task.id,
             task.id,
             lease.agent
@@ -662,21 +749,21 @@ fn observe_legacy_submission(
 }
 
 /// Transitions a claimed task to `in_review`, pinning the submitted branch and commit.
-// @spec WCTL-INT-001, WCTL-INT-004
-pub fn finish_task(conn: &mut Connection, id: &str, agent: &str, summary: &str) -> Result<()> {
+// @spec WCTL-INT-001, WCTL-INT-004, WCTL-LEASE-004
+pub fn finish_task(
+    conn: &mut Connection,
+    id: &str,
+    agent: &str,
+    identity: &ClaimIdentity,
+    summary: &str,
+) -> Result<()> {
     let now = now_epoch_secs()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = fetch_task(&tx, id)?.with_context(|| format!("task `{id}` not found"))?;
-    if task.state != "claimed" || task.agent.as_deref() != Some(agent) {
-        bail!(
-            "cannot finish `{id}`: expected state=`claimed` and agent=`{agent}`, found state=`{}` agent=`{}`",
-            task.state,
-            task.agent.as_deref().unwrap_or("-")
-        );
-    }
+    let task = held_task(&tx, "finish", id, agent, identity)?;
     let submitted_oid = task_branch_oid(&task)?;
     tx.execute(
-        "UPDATE tasks SET state = 'in_review', summary = ?1, updated_at = ?2 WHERE id = ?3",
+        "UPDATE tasks SET state = 'in_review', summary = ?1, claim_token = NULL, updated_at = ?2
+         WHERE id = ?3",
         params![summary, now, id],
     )?;
     append_event(
@@ -784,10 +871,6 @@ pub(super) fn append_event(
     Ok(())
 }
 
-fn is_active_claim(task: &TaskRecord, now: i64) -> bool {
-    is_active_task_claim(task, now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,6 +879,33 @@ mod tests {
         let conn = Connection::open_in_memory()?;
         init_schema(&conn)?;
         Ok(conn)
+    }
+
+    fn claim_task_in_db(
+        conn: &mut Connection,
+        id: &str,
+        agent: &str,
+        branch: &str,
+        worktree: &str,
+    ) -> Result<(WorktreeLease, i64)> {
+        let previous = fetch_task(conn, id)?.context("missing test task")?;
+        let lease = WorktreeLease {
+            task_id: id.to_owned(),
+            agent: agent.to_owned(),
+            fence_token: previous.fence_token + 1,
+            branch: branch.to_owned(),
+        };
+        let identity = ClaimIdentity::issue(conn, lease.fence_token)?;
+        let grant = Grant {
+            lease: &lease,
+            identity: &identity,
+            worktree,
+            previous: &previous,
+            event: "task_claimed",
+            detail: serde_json::json!({}),
+        };
+        let expires_at = commit_grant(conn, grant, |_, _| Ok(Checkout::absent(branch)))?;
+        Ok((lease, expires_at))
     }
 
     fn seed_task(conn: &mut Connection, id: &str) -> Result<()> {

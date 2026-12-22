@@ -2,15 +2,19 @@
 
 mod build_lock;
 mod build_target;
+mod checkout;
 mod command;
 mod dashboard;
 mod db;
 mod doctor;
+mod fixture;
 mod gc;
 mod git;
 mod integration;
 mod integration_git;
+mod lease;
 mod readiness;
+mod recovery;
 mod scope;
 mod spec_check;
 mod summary;
@@ -23,17 +27,21 @@ use clap::{Parser, Subcommand};
 
 use crate::build_lock::exec_with_build_lock;
 use crate::db::{
-    NewTaskSpec, add_task, claim_task, finish_task, get_task_context, heartbeat_task, init_schema,
-    list_tasks, now_epoch_secs, open_db, open_db_readonly, reopen_task, verify_write,
+    NewTaskSpec, add_task, finish_task, get_task_context, heartbeat_task, init_schema, open_db,
+    open_db_readonly, reopen_task, verify_write,
 };
 use crate::git::{git_common_dir, repo_root};
+use crate::lease::{ClaimIdentity, ClaimOutcome, claim_task};
+use crate::readiness::{ReadinessStatus, TaskReadiness};
+use crate::recovery::{ResumeRequest, SCHEMA_VERSION};
 use crate::scope::{parse_csv, parse_scope_csv};
 use crate::spec_check::run_spec_check;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "workctl",
-    about = "Multi-agent SQLite WAL workstream lock & LID guardrail CLI"
+    about = "Coordinates coding agents that share one Git repository: tasks, worktree leases, recovery and verified merges",
+    version
 )]
 struct Cli {
     #[command(subcommand)]
@@ -45,25 +53,7 @@ enum Command {
     /// Initialize `<git-common-dir>/workctl.db` in WAL mode.
     Init,
     /// Register a new task in the shared queue.
-    Add {
-        /// Unique task ID (e.g. T-001).
-        id: String,
-        /// Target architecture segment (e.g. contracts, canon).
-        #[arg(long)]
-        segment: String,
-        /// Short task title.
-        #[arg(long)]
-        title: String,
-        /// Comma-separated allowed scope globs.
-        #[arg(long)]
-        scope: String,
-        /// Comma-separated upstream task IDs that must be `done` first.
-        #[arg(long, default_value = "")]
-        depends: String,
-        /// Allow editing protected Hotspot files.
-        #[arg(long, default_value_t = false)]
-        hotspot: bool,
-    },
+    Add(AddArgs),
     /// List claimable tasks, or inspect full-queue / single-task readiness blockers (read-only).
     Ready {
         /// Include all tasks (claimable and blocked/non-claimable) with blocker explanations.
@@ -99,27 +89,36 @@ enum Command {
         /// Task ID to inspect.
         id: String,
     },
-    /// Atomically claim a task, create sibling worktree `../wt-<id>`, and write `.worktree-lease.json`.
+    /// Claim a task in its own sibling worktree `../wt-<id>` and print your claim identity.
     Claim {
         /// Task ID to claim.
         id: String,
         /// Agent identifier claiming the lease.
         #[arg(long)]
         agent: String,
+        /// Emit versioned machine-readable JSON output.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
-    /// Extend an active lease TTL by 30 minutes.
+    /// Extend your lease by 30 minutes.
     Heartbeat {
         /// Task ID to renew.
         id: String,
         /// Agent identifier holding the lease.
         #[arg(long)]
         agent: String,
+        #[command(flatten)]
+        identity: IdentityArg,
     },
+    /// Inspect interrupted work (read-only), or resume it in place under a new owner.
+    Recover(RecoverArgs),
     /// Verify branch protection, active fenced lease, Hotspot rules, and staged file scopes.
     VerifyWrite {
         /// Check staged files from the Git index.
         #[arg(long, default_value_t = true)]
         staged: bool,
+        #[command(flatten)]
+        identity: IdentityArg,
     },
     /// Transition a claimed task to `in_review` with a handoff summary.
     Finish {
@@ -131,6 +130,8 @@ enum Command {
         /// Concise handoff summary.
         #[arg(long)]
         summary: String,
+        #[command(flatten)]
+        identity: IdentityArg,
     },
     /// Transition an `in_review` or `blocked` task back to `ready` for re-claim.
     Reopen {
@@ -175,6 +176,69 @@ enum Command {
     },
     /// Query read-only event timeline history and per-agent throughput statistics.
     Timeline(TimelineArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct AddArgs {
+    /// Unique task ID (e.g. T-001).
+    id: String,
+    /// Target architecture segment (e.g. contracts, canon).
+    #[arg(long)]
+    segment: String,
+    /// Short task title.
+    #[arg(long)]
+    title: String,
+    /// Comma-separated allowed scope globs.
+    #[arg(long)]
+    scope: String,
+    /// Comma-separated upstream task IDs that must be `done` first.
+    #[arg(long, default_value = "")]
+    depends: String,
+    /// Allow editing protected Hotspot files.
+    #[arg(long, default_value_t = false)]
+    hotspot: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct IdentityArg {
+    /// Claim identity printed when you claimed or recovered the task.
+    #[arg(
+        long,
+        value_name = "IDENTITY",
+        env = "WORKCTL_CLAIM",
+        hide_env_values = true
+    )]
+    claim: Option<String>,
+}
+
+impl IdentityArg {
+    fn read(&self) -> Result<ClaimIdentity> {
+        ClaimIdentity::from_caller(self.claim.as_deref())
+    }
+}
+
+#[derive(Debug, clap::Args)]
+struct RecoverArgs {
+    /// Task ID to inspect or resume.
+    id: String,
+    /// Take over the inspected checkout in place. Nothing in it is reset, cleaned or committed.
+    #[arg(long, default_value_t = false, requires_all = ["agent", "fence", "state", "reason"])]
+    resume: bool,
+    /// New owner of the task.
+    #[arg(long, requires = "resume")]
+    agent: Option<String>,
+    /// Fence shown by the inspection.
+    #[arg(long, requires = "resume")]
+    fence: Option<i64>,
+    /// State digest shown by the inspection.
+    #[arg(long, requires = "resume")]
+    state: Option<String>,
+    /// Why the task is changing hands. Recorded in the task history.
+    #[arg(long, requires = "resume")]
+    reason: Option<String>,
+    /// Emit versioned machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -292,46 +356,43 @@ fn run() -> Result<ExitCode> {
                 common_dir.join("workctl.db").display()
             );
         }
-        Command::Add {
-            id,
-            segment,
-            title,
-            scope,
-            depends,
-            hotspot,
-        } => {
-            let mut conn = open_initialized_db()?;
-            let spec = NewTaskSpec {
-                id: id.clone(),
-                segment,
-                title,
-                scope_paths: parse_scope_csv(&scope),
-                depends_on: parse_csv(&depends),
-                allow_hotspot: hotspot,
-            };
-            add_task(&mut conn, &spec)?;
-            println!("Added task {id}");
-        }
+        Command::Add(args) => run_add(args)?,
         Command::Ready { all, task, json } => print_ready(all, task.as_deref(), json)?,
         Command::Explain { id, json } => print_explain(&id, json)?,
         Command::Status => print_status()?,
         Command::Summary => print_summary()?,
         Command::Dashboard { bind } => dashboard::serve(bind)?,
         Command::Context { id } => print_context(&id)?,
-        Command::Claim { id, agent } => run_claim(&id, &agent)?,
-        Command::Heartbeat { id, agent } => {
-            let mut conn = open_initialized_db()?;
-            let exp = heartbeat_task(&mut conn, &id, &agent)?;
+        Command::Claim { id, agent, json } => run_claim(&id, &agent, json)?,
+        Command::Recover(args) => run_recover(&args)?,
+        Command::Heartbeat {
+            id,
+            agent,
+            identity,
+        } => {
+            let identity = identity.read()?;
+            let exp = heartbeat_task(&mut open_initialized_db()?, &id, &agent, &identity)?;
             println!("Renewed lease for {id} (agent={agent}, expires_epoch={exp})");
         }
-        Command::VerifyWrite { staged } => {
+        Command::VerifyWrite { staged, identity } => {
             let conn = open_initialized_db()?;
-            let count = verify_write(&conn, staged)?;
+            let count = verify_write(&conn, staged, identity.claim.as_deref())?;
             println!("verify-write passed ({count} file(s) validated)");
         }
-        Command::Finish { id, agent, summary } => {
-            let mut conn = open_initialized_db()?;
-            finish_task(&mut conn, &id, &agent, &summary)?;
+        Command::Finish {
+            id,
+            agent,
+            summary,
+            identity,
+        } => {
+            let identity = identity.read()?;
+            finish_task(
+                &mut open_initialized_db()?,
+                &id,
+                &agent,
+                &identity,
+                &summary,
+            )?;
             println!("Marked {id} as in_review");
         }
         Command::Reopen { id, reason } => {
@@ -344,8 +405,7 @@ fn run() -> Result<ExitCode> {
             }
         }
         Command::MarkDone { id } => {
-            let mut conn = open_initialized_db()?;
-            integration::mark_done(&mut conn, &id)?;
+            integration::mark_done(&mut open_initialized_db()?, &id)?;
             println!("Marked {id} as done");
         }
         Command::Integrate { action } => run_integration(action)?,
@@ -373,18 +433,84 @@ fn run() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_claim(id: &str, agent: &str) -> Result<()> {
+fn run_add(args: AddArgs) -> Result<()> {
+    let spec = NewTaskSpec {
+        id: args.id,
+        segment: args.segment,
+        title: args.title,
+        scope_paths: parse_scope_csv(&args.scope),
+        depends_on: parse_csv(&args.depends),
+        allow_hotspot: args.hotspot,
+    };
+    add_task(&mut open_initialized_db()?, &spec)?;
+    println!("Added task {}", spec.id);
+    Ok(())
+}
+
+fn run_claim(id: &str, agent: &str, json: bool) -> Result<()> {
     let mut conn = open_initialized_db()?;
     let outcome = claim_task(&mut conn, id, agent)?;
+    print_outcome("claim", "Claimed", &outcome, json)
+}
+
+// @spec WCTL-REC-001, WCTL-REC-003
+fn run_recover(args: &RecoverArgs) -> Result<()> {
+    if let (true, Some(agent), Some(fence), Some(state), Some(reason)) = (
+        args.resume,
+        &args.agent,
+        args.fence,
+        &args.state,
+        &args.reason,
+    ) {
+        let request = ResumeRequest {
+            id: &args.id,
+            agent,
+            fence,
+            state,
+            reason,
+        };
+        let outcome = recovery::resume(&mut open_initialized_db()?, request)?;
+        return print_outcome("recovery", "Recovered", &outcome, args.json);
+    }
+    let report = recovery::inspect(&open_readonly_ledger()?, &repo_root()?, &args.id)?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", recovery::format_text(&report)?);
+    }
+    Ok(())
+}
+
+/// Prints the only copy of the claim identity.
+// @spec WCTL-LEASE-004
+fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool) -> Result<()> {
+    let lease = &outcome.lease;
+    if json {
+        let doc = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "kind": kind,
+            "task_id": lease.task_id,
+            "agent": lease.agent,
+            "fence_token": lease.fence_token,
+            "claim": outcome.identity.to_string(),
+            "branch": lease.branch,
+            "worktree_path": outcome.worktree_path,
+            "lease_expires_at": outcome.lease_expires_at,
+        });
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+        return Ok(());
+    }
     println!(
-        "Claimed {} (agent={}, fence_token={}, branch={}, worktree={}, expires_epoch={})",
-        outcome.lease.task_id,
-        outcome.lease.agent,
-        outcome.lease.fence_token,
-        outcome.lease.branch,
+        "{verb} {} (agent={}, fence_token={}, branch={}, worktree={}, expires_epoch={})",
+        lease.task_id,
+        lease.agent,
+        lease.fence_token,
+        lease.branch,
         outcome.worktree_path.display(),
         outcome.lease_expires_at
     );
+    println!("Your claim identity, shown once. heartbeat, verify-write and finish need it:");
+    println!("  WORKCTL_CLAIM={}", outcome.identity);
     Ok(())
 }
 
@@ -407,7 +533,7 @@ fn print_ready(include_all: bool, task_id: Option<&str>, json_output: bool) -> R
         return print_explain(id, json_output);
     }
     let conn = open_readonly_ledger()?;
-    let (now, evaluations) = readiness::evaluate_queue(&conn)?;
+    let (now, evaluations) = readiness::evaluate_queue(&conn, &repo_root()?)?;
     let rendered = if json_output {
         readiness::format_ready_json(evaluations, now, include_all)?
     } else {
@@ -420,7 +546,7 @@ fn print_ready(include_all: bool, task_id: Option<&str>, json_output: bool) -> R
 // @spec WCTL-READY-001, WCTL-READY-002
 fn print_explain(id: &str, json_output: bool) -> Result<()> {
     let conn = open_readonly_ledger()?;
-    let eval = readiness::explain_task(&conn, id)?;
+    let eval = readiness::explain_task(&conn, &repo_root()?, id)?;
     let rendered = if json_output {
         readiness::format_explain_json(&eval)?
     } else {
@@ -432,7 +558,7 @@ fn print_explain(id: &str, json_output: bool) -> Result<()> {
 
 fn print_summary() -> Result<()> {
     let conn = open_readonly_ledger()?;
-    print!("{}", summary::render(&conn)?);
+    print!("{}", summary::render(&conn, &repo_root()?)?);
     Ok(())
 }
 
@@ -477,20 +603,23 @@ fn run_timeline_command(args: &TimelineArgs) -> Result<()> {
     Ok(())
 }
 
+fn lease_label(task: &TaskReadiness) -> String {
+    match (task.status, task.lease_remaining_seconds) {
+        (ReadinessStatus::RecoveryRequired, _) => "RECOVERY".to_owned(),
+        (ReadinessStatus::ActiveLease, Some(ttl)) => format!("ttl={ttl}s"),
+        _ if task.expired => "EXPIRED".to_owned(),
+        _ => "-".to_owned(),
+    }
+}
+
 fn print_status() -> Result<()> {
     let conn = open_initialized_db()?;
-    let now = now_epoch_secs()?;
-    let tasks = list_tasks(&conn)?;
+    let (_, tasks) = readiness::evaluate_queue(&conn, &repo_root()?)?;
     if tasks.is_empty() {
         println!("No tasks registered.");
         return Ok(());
     }
     for task in tasks {
-        let lease_info = match (task.state.as_str(), task.lease_expires_at) {
-            ("claimed", Some(exp)) if exp > now => format!("ttl={}s", exp - now),
-            ("claimed", Some(_)) => "EXPIRED".to_owned(),
-            _ => "-".to_owned(),
-        };
         let deps = if task.depends_on.is_empty() {
             "-".to_owned()
         } else {
@@ -504,7 +633,7 @@ fn print_status() -> Result<()> {
             task.segment,
             task.agent.as_deref().unwrap_or("-"),
             task.fence_token,
-            lease_info,
+            lease_label(&task),
             hotspot,
             deps,
             task.title

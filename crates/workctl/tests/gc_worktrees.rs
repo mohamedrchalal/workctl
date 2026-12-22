@@ -2,6 +2,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/identity.rs"]
+mod identity;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -111,7 +113,16 @@ fn finish_merge_and_mark_done(repo: &Path, id: &str) -> Result<()> {
     ok(
         repo,
         WORKCTL,
-        &["finish", id, "--agent", "worker", "--summary", "done"],
+        &[
+            "finish",
+            id,
+            "--agent",
+            "worker",
+            "--summary",
+            "done",
+            "--claim",
+            &identity::of(repo, id)?,
+        ],
     )?;
     ok(
         repo,
@@ -245,6 +256,8 @@ fn setup_safety_fixture(repo: &Path) -> Result<SafetyFixture> {
             "worker",
             "--summary",
             "rev",
+            "--claim",
+            &identity::of(repo, "T-REVIEW")?,
         ],
     )?;
 
@@ -270,7 +283,16 @@ fn setup_safety_fixture(repo: &Path) -> Result<SafetyFixture> {
     ok(
         repo,
         WORKCTL,
-        &["finish", "T-LEASE", "--agent", "worker", "--summary", "rev"],
+        &[
+            "finish",
+            "T-LEASE",
+            "--agent",
+            "worker",
+            "--summary",
+            "rev",
+            "--claim",
+            &identity::of(repo, "T-LEASE")?,
+        ],
     )?;
     ok(
         repo,

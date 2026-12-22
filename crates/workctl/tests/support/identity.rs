@@ -1,22 +1,14 @@
-//! Claims a task through the CLI and returns the identity that only the claimant receives.
+//! Looks up a claim identity in a fixture ledger, for suites that are not about identity.
+//! A real client only ever receives it from `claim` or `recover --resume`.
 
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
-pub fn claim(workctl: &str, dir: &Path, id: &str, agent: &str) -> Result<String> {
-    let out = super::command::at(Some(dir), workctl)
-        .args(["claim", id, "--agent", agent, "--json"])
-        .output()
-        .with_context(|| format!("launch claim {id}"))?;
-    ensure!(
-        out.status.success(),
-        "claim {id} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let doc: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    Ok(doc["claim"]
-        .as_str()
-        .context("claim --json returned no claim identity")?
-        .to_owned())
+pub fn of(repo: &Path, id: &str) -> Result<String> {
+    let conn = rusqlite::Connection::open(repo.join(".git").join("workctl.db"))?;
+    conn.query_row("SELECT claim_token FROM tasks WHERE id = ?1", [id], |row| {
+        row.get::<_, Option<String>>(0)
+    })?
+    .with_context(|| format!("task {id} has no claim identity"))
 }

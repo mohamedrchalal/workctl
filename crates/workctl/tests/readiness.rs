@@ -3,6 +3,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/identity.rs"]
+mod identity;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -345,7 +347,16 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
         ok(
             repo,
             WORKCTL,
-            &["finish", "T-REV", "--agent", "author", "--summary", "done"],
+            &[
+                "finish",
+                "T-REV",
+                "--agent",
+                "author",
+                "--summary",
+                "done",
+                "--claim",
+                &identity::of(repo, "T-REV")?,
+            ],
         )?;
         ok(
             repo,

@@ -8,14 +8,15 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::checkout::{ChangeCounts, LeaseFile, Observations, observe, peek_lease_file};
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
 use crate::gc::{
     WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
     same_path,
 };
 use crate::readiness::{
-    OpenIntegrationLease, evaluate_all, in_read_snapshot, is_active_task_claim,
-    live_integration_for_task, load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
+    is_active_task_claim, live_integration_for_task, load_open_integration_leases,
 };
 
 /// Diagnostic finding severity.
@@ -147,12 +148,35 @@ pub struct ExpiredIntegrationLease {
     pub expired_seconds: i64,
 }
 
+/// Task whose checkout must be inspected before anyone can claim it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryRequired {
+    pub task_id: String,
+    pub agent: Option<String>,
+    pub fence_token: i64,
+    pub code: String,
+    pub resumable: bool,
+    pub changes: ChangeCounts,
+    pub detail: String,
+}
+
+/// Claimed task whose lease file does not name the claim recorded in the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct LeaseFileMismatch {
+    pub task_id: String,
+    pub agent: Option<String>,
+    pub fence_token: i64,
+    pub lease_file: String,
+}
+
 /// Task and integration lease health findings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LeaseDiagnostics {
     pub expired_claimed_leases: Vec<ExpiredClaimedLease>,
     pub unintegrated_in_review_tasks: Vec<UnintegratedInReviewTask>,
     pub expired_integration_leases: Vec<ExpiredIntegrationLease>,
+    pub recovery_required: Vec<RecoveryRequired>,
+    pub lease_file_mismatches: Vec<LeaseFileMismatch>,
 }
 
 /// Deterministic read-only diagnostic report emitted by `workctl doctor`.
@@ -200,12 +224,15 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
         let integrations = load_open_integration_leases(conn)?;
         Ok((tasks, integrations))
     })?;
+    let checkouts = observe(current_root, &tasks, now);
     let raw_worktrees = list_worktrees(current_root)?;
     let primary_root = select_primary_root(&raw_worktrees, current_root);
     let observed = observe_worktrees(raw_worktrees)?;
+    let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
+    report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root);
     Ok(evaluate_report(
         &tasks,
-        &integrations,
+        report_leases,
         &observed,
         &primary_root,
         now,
@@ -242,7 +269,7 @@ fn observe_worktrees(entries: Vec<WorktreeEntry>) -> Result<Vec<ObservedWorktree
 // @spec WCTL-DOC-003
 fn evaluate_report(
     tasks: &[TaskRecord],
-    integrations: &[OpenIntegrationLease],
+    leases: LeaseDiagnostics,
     worktrees: &[ObservedWorktree],
     primary_root: &Path,
     now: i64,
@@ -252,7 +279,6 @@ fn evaluate_report(
         tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let dag = diagnose_dag(&by_id);
     let wt_diag = diagnose_worktrees(&by_id, worktrees, primary_root, path_exists);
-    let leases = diagnose_leases(tasks, &by_id, integrations, now);
     assemble_report(now, dag, wt_diag, leases)
 }
 
@@ -487,15 +513,19 @@ fn resolve_worktree_path(primary_root: &Path, recorded: &str) -> PathBuf {
 // @spec WCTL-DOC-002
 fn diagnose_leases(
     tasks: &[TaskRecord],
-    by_id: &BTreeMap<&str, &TaskRecord>,
     integrations: &[OpenIntegrationLease],
+    checkouts: &Observations,
     now: i64,
 ) -> LeaseDiagnostics {
+    let by_id: BTreeMap<&str, &TaskRecord> =
+        tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let open_by_task: BTreeMap<&str, &OpenIntegrationLease> = integrations
         .iter()
         .map(|il| (il.task_id.as_str(), il))
         .collect();
-    let readiness_by_id: BTreeMap<String, bool> = evaluate_all(tasks, integrations, now)
+    let evaluated = evaluate_all(tasks, integrations, checkouts, now);
+    let recovery_required = evaluated.iter().filter_map(recovery_finding).collect();
+    let readiness_by_id: BTreeMap<String, bool> = evaluated
         .into_iter()
         .map(|eval| (eval.id, eval.claimable))
         .collect();
@@ -533,6 +563,76 @@ fn diagnose_leases(
         expired_claimed_leases: expired_claimed.into_iter().collect(),
         unintegrated_in_review_tasks: unintegrated.into_iter().collect(),
         expired_integration_leases: expired_integration,
+        recovery_required,
+        lease_file_mismatches: Vec::new(),
+    }
+}
+
+fn recovery_finding(eval: &TaskReadiness) -> Option<RecoveryRequired> {
+    eval.blockers.iter().find_map(|blocker| {
+        let ReadinessBlocker::Recovery {
+            code,
+            resumable,
+            changes,
+            detail,
+        } = blocker
+        else {
+            return None;
+        };
+        Some(RecoveryRequired {
+            task_id: eval.id.clone(),
+            agent: eval.agent.clone(),
+            fence_token: eval.fence_token,
+            code: code.clone(),
+            resumable: *resumable,
+            changes: *changes,
+            detail: detail.clone(),
+        })
+    })
+}
+
+/// Compares each claimed task's lease file with the ledger. A missing checkout is reported elsewhere.
+// @spec WCTL-DOC-004, WCTL-REC-005
+fn compare_lease_files(tasks: &[TaskRecord], primary_root: &Path) -> Vec<LeaseFileMismatch> {
+    tasks
+        .iter()
+        .filter(|task| task.state == "claimed")
+        .filter_map(|task| {
+            let recorded = non_empty_path(task.worktree_path.as_deref())?;
+            let root = resolve_worktree_path(primary_root, recorded);
+            if !root.is_dir() {
+                return None;
+            }
+            let standing = lease_file_standing(&peek_lease_file(&root), task);
+            (standing != "current").then(|| LeaseFileMismatch {
+                task_id: task.id.clone(),
+                agent: task.agent.clone(),
+                fence_token: task.fence_token,
+                lease_file: standing.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Names how a lease file relates to the claim in the ledger.
+// @spec WCTL-REC-001, WCTL-REC-005
+#[must_use]
+pub fn lease_file_standing(found: &LeaseFile, task: &TaskRecord) -> &'static str {
+    match found {
+        LeaseFile::Missing => "missing",
+        LeaseFile::Unreadable => "unreadable",
+        LeaseFile::Present(lease) if lease.task_id != task.id => "other_task",
+        LeaseFile::Present(lease) if lease.fence_token > task.fence_token => "ahead",
+        LeaseFile::Present(lease) if lease.fence_token < task.fence_token => "behind",
+        LeaseFile::Present(lease)
+            if task
+                .agent
+                .as_deref()
+                .is_none_or(|agent| agent == lease.agent) =>
+        {
+            "current"
+        }
+        LeaseFile::Present(_) => "other_agent",
     }
 }
 
@@ -684,7 +784,42 @@ fn append_worktree_findings(
     }
 }
 
+fn append_recovery_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
+    for item in &leases.recovery_required {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "lease_recovery_required".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "task `{}` needs recovery ({}): {} (run `workctl recover {}`)",
+                item.task_id, item.code, item.detail, item.task_id
+            ),
+        });
+    }
+    for item in &leases.lease_file_mismatches {
+        let hint = if item.lease_file == "ahead" {
+            "a claim or transfer was interrupted; run the same command again"
+        } else {
+            "write checks will be refused until the task is claimed or recovered again"
+        };
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "lease_file_mismatch".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!(
+                "lease file for `{}` is `{}` compared with ledger fence {}: {hint}",
+                item.task_id, item.lease_file, item.fence_token
+            ),
+        });
+    }
+}
+
 fn append_lease_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
+    append_recovery_findings(leases, findings);
     for item in &leases.expired_claimed_leases {
         let elapsed = item
             .expired_seconds
@@ -852,7 +987,7 @@ mod tests {
         })?;
         Ok(evaluate_report(
             &tasks,
-            &integrations,
+            diagnose_leases(&tasks, &integrations, &Observations::new(), now),
             worktrees,
             Path::new("/repo"),
             now,

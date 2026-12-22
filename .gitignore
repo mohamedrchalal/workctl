@@ -1,5 +1,6 @@
 /target/
 **/.worktree-lease.json
+**/.worktree-lease.json.tmp
 *.db
 *.db-shm
 *.db-wal

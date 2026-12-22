@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
+use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
 use crate::db::{
     TaskRecord, init_schema, list_tasks, open_db, open_db_readonly, record_worktree_gc_event,
     table_exists,
@@ -16,7 +17,6 @@ use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_
 use crate::integration;
 
 const MAIN_REF: &str = "refs/heads/main";
-const LEASE_FILE: &str = ".worktree-lease.json";
 
 /// Whether a worktree is the primary checkout or a linked worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,10 +366,12 @@ fn remove_single_worktree(
     git_cwd: &Path,
     item: &EligibleWorktree,
 ) -> Result<()> {
-    let lease_path = item.path.join(LEASE_FILE);
-    if lease_path.exists() {
-        fs::remove_file(&lease_path)
-            .with_context(|| format!("failed to remove {}", lease_path.display()))?;
+    for name in [LEASE_FILE, LEASE_TEMP_FILE] {
+        let lease_path = item.path.join(name);
+        if lease_path.exists() {
+            fs::remove_file(&lease_path)
+                .with_context(|| format!("failed to remove {}", lease_path.display()))?;
+        }
     }
     let wt_str = item
         .path
@@ -448,16 +450,8 @@ fn parse_single_worktree_record(record: &str, role: WorktreeRole) -> Result<Work
 }
 
 pub(crate) fn is_worktree_clean_except_lease(wt_path: &Path) -> Result<bool> {
-    let args = [
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=all",
-        "--ignore-submodules=none",
-    ];
-    let output = git_output(Some(wt_path), &args)?;
-    checked_git_output(&output, &args)?;
-    Ok(!has_non_lease_changes(&output.stdout))
+    let output = status_output(wt_path, &["--porcelain=v1"])?;
+    Ok(!has_non_lease_changes(&output))
 }
 
 fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
@@ -475,7 +469,8 @@ fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
             let _orig = iter.next();
             return true;
         }
-        if &entry[3..] != LEASE_FILE.as_bytes() {
+        let path = &entry[3..];
+        if path != LEASE_FILE.as_bytes() && path != LEASE_TEMP_FILE.as_bytes() {
             return true;
         }
     }

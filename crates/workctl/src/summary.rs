@@ -1,14 +1,16 @@
 //! Read-only compact dashboard of the shared multi-agent queue.
 
 use std::fmt::Write;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
+use crate::checkout::{Observations, observe};
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
 use crate::readiness::{
-    OpenIntegrationLease, TaskReadiness, evaluate_all, is_active_task_claim,
-    load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
+    is_active_task_claim, load_open_integration_leases,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -32,29 +34,32 @@ impl StateCounts {
 }
 
 /// Renders the compact multi-agent dashboard for the open queue.
-// @spec WCTL-SUM-001, WCTL-READY-001
-pub fn render(conn: &Connection) -> Result<String> {
-    render_at(conn, now_epoch_secs()?)
+// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-REC-002
+pub fn render(conn: &Connection, cwd: &Path) -> Result<String> {
+    let now = now_epoch_secs()?;
+    render_with(conn, now, |tasks| observe(cwd, tasks, now))
 }
 
+#[cfg(test)]
 fn render_at(conn: &Connection, now: i64) -> Result<String> {
-    if !conn.is_autocommit() {
-        return render_snapshot(conn, now);
-    }
-    let snapshot = conn.unchecked_transaction()?;
-    let report = render_snapshot(conn, now)?;
-    snapshot.commit()?;
-    Ok(report)
+    render_with(conn, now, |_| Observations::new())
 }
 
-fn render_snapshot(conn: &Connection, now: i64) -> Result<String> {
-    let tasks = list_tasks(conn)?;
+fn render_with(
+    conn: &Connection,
+    now: i64,
+    observe: impl FnOnce(&[TaskRecord]) -> Observations,
+) -> Result<String> {
+    let (tasks, open_integrations) = in_read_snapshot(conn, || {
+        Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
+    })?;
     let counts = count_states(&tasks)?;
     let leases = format_active_leases(&tasks, now)?;
-    let open_integrations = load_open_integration_leases(conn)?;
     let integrations = format_open_integrations(&open_integrations, now)?;
-    let queue = format_ready_queue(&tasks, &open_integrations, now);
-    assemble(&counts, &leases, &integrations, &queue)
+    let evaluated = evaluate_all(&tasks, &open_integrations, &observe(&tasks), now);
+    let queue = format_ready_queue(&evaluated);
+    let recover = format_recovery(&evaluated);
+    assemble(&counts, &leases, &integrations, &queue, &recover)
 }
 
 fn count_states(tasks: &[TaskRecord]) -> Result<StateCounts> {
@@ -144,15 +149,34 @@ fn ttl_label(expires_at: i64, now: i64) -> Result<String> {
     Ok(format!("{ttl}s"))
 }
 
-fn format_ready_queue(
-    tasks: &[TaskRecord],
-    open_integrations: &[OpenIntegrationLease],
-    now: i64,
-) -> Vec<String> {
-    evaluate_all(tasks, open_integrations, now)
+fn format_ready_queue(evaluated: &[TaskReadiness]) -> Vec<String> {
+    evaluated
         .iter()
         .filter(|eval| eval.claimable)
         .map(format_ready)
+        .collect()
+}
+
+fn format_recovery(evaluated: &[TaskReadiness]) -> Vec<String> {
+    evaluated
+        .iter()
+        .flat_map(|eval| {
+            eval.blockers.iter().filter_map(move |blocker| {
+                let ReadinessBlocker::Recovery { code, changes, .. } = blocker else {
+                    return None;
+                };
+                Some(format!(
+                    "{} | {code} | agent={} | fence={} | staged={} | unstaged={} | untracked={} | unmerged={}",
+                    eval.id,
+                    eval.agent.as_deref().unwrap_or("-"),
+                    eval.fence_token,
+                    changes.staged,
+                    changes.unstaged,
+                    changes.untracked,
+                    changes.unmerged
+                ))
+            })
+        })
         .collect()
 }
 
@@ -173,6 +197,7 @@ fn assemble(
     leases: &[String],
     integrations: &[String],
     queue: &[String],
+    recover: &[String],
 ) -> Result<String> {
     let mut out = String::new();
     let total = counts.total()?;
@@ -185,6 +210,7 @@ fn assemble(
     write_section(&mut out, "lease", leases)?;
     write_section(&mut out, "integrate", integrations)?;
     write_section(&mut out, "queue", queue)?;
+    write_section(&mut out, "recover", recover)?;
     Ok(out)
 }
 
@@ -360,6 +386,7 @@ states | ready=0 | claimed=0 | in_review=0 | done=0 | blocked=0 | total=0
 lease | (none)
 integrate | (none)
 queue | (none)
+recover | (none)
 "
         );
         Ok(())
@@ -464,6 +491,7 @@ integrate | T-08 | agent=bob | fence=1 | phase=claimed | ttl=EXPIRED
 integrate | T-10 | agent=cara | fence=7 | phase=checking | ttl=1800s
 queue | T-01 | READY | segment=workctl | Title T-01
 queue | T-03 | EXPIRED-RECLAIMABLE | segment=workctl | Title T-03
+recover | (none)
 "
         );
         Ok(())

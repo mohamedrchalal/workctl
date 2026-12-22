@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
+use crate::checkout::{ChangeCounts, Checkout, CheckoutStatus, Observations, observe};
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, table_exists};
 use crate::scope::find_all_scope_overlaps;
 
@@ -45,6 +47,7 @@ impl LeaseKind {
 pub enum ReadinessStatus {
     Ready,
     ExpiredReclaimable,
+    RecoveryRequired,
     Blocked,
     ActiveLease,
     InReview,
@@ -52,10 +55,12 @@ pub enum ReadinessStatus {
 }
 
 impl ReadinessStatus {
-    const fn as_label(self) -> &'static str {
+    /// Uppercase label used by text output.
+    pub const fn as_label(self) -> &'static str {
         match self {
             Self::Ready => "READY",
             Self::ExpiredReclaimable => "EXPIRED-RECLAIMABLE",
+            Self::RecoveryRequired => "RECOVERY-REQUIRED",
             Self::Blocked => "BLOCKED",
             Self::ActiveLease => "ACTIVE-LEASE",
             Self::InReview => "IN-REVIEW",
@@ -67,6 +72,7 @@ impl ReadinessStatus {
         match self {
             Self::Ready => "ready",
             Self::ExpiredReclaimable => "expired_reclaimable",
+            Self::RecoveryRequired => "recovery_required",
             Self::Blocked => "blocked",
             Self::ActiveLease => "active_lease",
             Self::InReview => "in_review",
@@ -119,6 +125,13 @@ pub enum ReadinessBlocker {
         lease_expires_at: i64,
         lease_remaining_seconds: i64,
         integration_phase: Option<String>,
+        detail: String,
+    },
+    /// The task's checkout must be inspected with `workctl recover` before anyone claims it.
+    Recovery {
+        code: String,
+        resumable: bool,
+        changes: ChangeCounts,
         detail: String,
     },
 }
@@ -201,32 +214,46 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
     Ok(open)
 }
 
-/// Evaluates readiness for all tasks in `conn` at the current system epoch second inside one snapshot.
-// @spec WCTL-READY-001, WCTL-READY-002
-pub fn evaluate_queue(conn: &Connection) -> Result<(i64, Vec<TaskReadiness>)> {
+/// Evaluates readiness for all tasks at the current epoch second, including their checkouts.
+// @spec WCTL-READY-001, WCTL-READY-002, WCTL-REC-002
+pub fn evaluate_queue(conn: &Connection, cwd: &Path) -> Result<(i64, Vec<TaskReadiness>)> {
     let now = now_epoch_secs()?;
-    let evaluations = evaluate_queue_at(conn, now)?;
-    Ok((now, evaluations))
+    let (tasks, integrations) = in_read_snapshot(conn, || {
+        Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
+    })?;
+    let checkouts = observe(cwd, &tasks, now);
+    Ok((now, evaluate_all(&tasks, &integrations, &checkouts, now)))
 }
 
-/// Evaluates readiness for all tasks in `conn` at `now` inside one consistent read snapshot.
+/// Evaluates ledger rows at `now` inside one consistent read snapshot, without any checkout.
 // @spec WCTL-READY-001, WCTL-READY-002
+#[cfg(test)]
 pub fn evaluate_queue_at(conn: &Connection, now: i64) -> Result<Vec<TaskReadiness>> {
     in_read_snapshot(conn, || {
         let tasks = list_tasks(conn)?;
         let integrations = load_open_integration_leases(conn)?;
-        Ok(evaluate_all(&tasks, &integrations, now))
+        Ok(evaluate_all(
+            &tasks,
+            &integrations,
+            &Observations::new(),
+            now,
+        ))
     })
 }
 
-/// Evaluates readiness for one task by ID at the current system epoch second inside one snapshot.
+/// Evaluates readiness for one task by ID at the current epoch second, including its checkout.
 // @spec WCTL-READY-001, WCTL-READY-002
-pub fn explain_task(conn: &Connection, id: &str) -> Result<TaskReadiness> {
-    explain_task_at(conn, id, now_epoch_secs()?)
+pub fn explain_task(conn: &Connection, cwd: &Path, id: &str) -> Result<TaskReadiness> {
+    evaluate_queue(conn, cwd)?
+        .1
+        .into_iter()
+        .find(|eval| eval.id == id)
+        .with_context(|| format!("task `{id}` not found"))
 }
 
-/// Evaluates readiness for one task by ID at `now` inside one consistent read snapshot.
+/// Evaluates one ledger row by ID at `now`, without its checkout.
 // @spec WCTL-READY-001, WCTL-READY-002
+#[cfg(test)]
 pub fn explain_task_at(conn: &Connection, id: &str, now: i64) -> Result<TaskReadiness> {
     let all = evaluate_queue_at(conn, now)?;
     all.into_iter()
@@ -240,6 +267,7 @@ pub fn explain_task_at(conn: &Connection, id: &str, now: i64) -> Result<TaskRead
 pub fn evaluate_all(
     tasks: &[TaskRecord],
     integrations: &[OpenIntegrationLease],
+    checkouts: &Observations,
     now: i64,
 ) -> Vec<TaskReadiness> {
     let by_id: BTreeMap<&str, &TaskRecord> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
@@ -250,7 +278,10 @@ pub fn evaluate_all(
     let holders = collect_active_holders(&by_id, &open_by_task, now);
     by_id
         .values()
-        .map(|task| evaluate_one(task, &by_id, &open_by_task, &holders, now))
+        .map(|task| {
+            let checkout = checkouts.get(&task.id);
+            evaluate_one(task, &by_id, &open_by_task, &holders, checkout, now)
+        })
         .collect()
 }
 
@@ -261,6 +292,7 @@ pub fn evaluate_task(
     task: &TaskRecord,
     all_tasks: &[TaskRecord],
     integrations: &[OpenIntegrationLease],
+    checkouts: &Observations,
     now: i64,
 ) -> TaskReadiness {
     let by_id: BTreeMap<&str, &TaskRecord> = all_tasks.iter().map(|t| (t.id.as_str(), t)).collect();
@@ -269,7 +301,8 @@ pub fn evaluate_task(
         .map(|il| (il.task_id.as_str(), il))
         .collect();
     let holders = collect_active_holders(&by_id, &open_by_task, now);
-    evaluate_one(task, &by_id, &open_by_task, &holders, now)
+    let checkout = checkouts.get(&task.id);
+    evaluate_one(task, &by_id, &open_by_task, &holders, checkout, now)
 }
 
 pub(crate) fn in_read_snapshot<T>(
@@ -348,6 +381,7 @@ fn evaluate_one(
     by_id: &BTreeMap<&str, &TaskRecord>,
     open_by_task: &BTreeMap<&str, &OpenIntegrationLease>,
     holders: &[ActiveHolder<'_>],
+    checkout: Option<&Checkout>,
     now: i64,
 ) -> TaskReadiness {
     let expired = task.state == "claimed" && !is_active_task_claim(task, now);
@@ -357,13 +391,16 @@ fn evaluate_one(
     if !eligible_state {
         blockers.push(build_state_blocker(task, open_by_task, now));
     }
+    if eligible_state {
+        blockers.extend(checkout.and_then(build_recovery_blocker));
+    }
     if eligible_state || task.state == "blocked" {
         append_dependency_blockers(task, by_id, &mut blockers);
         append_lease_conflict_blockers(task, holders, now, &mut blockers);
     }
 
     let claimable = eligible_state && blockers.is_empty();
-    let status = classify_status(task, expired, claimable);
+    let status = classify_status(task, expired, claimable, &blockers);
     let lease_remaining_seconds = task
         .lease_expires_at
         .map(|exp| exp.saturating_sub(now).max(0));
@@ -390,12 +427,41 @@ fn evaluate_one(
     }
 }
 
-fn classify_status(task: &TaskRecord, expired: bool, claimable: bool) -> ReadinessStatus {
+/// Turns an observed checkout into a blocker, unless an ordinary claim can use it safely.
+// @spec WCTL-REC-002, WCTL-REC-004
+fn build_recovery_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
+    if matches!(
+        checkout.status,
+        CheckoutStatus::Absent | CheckoutStatus::Clean
+    ) {
+        return None;
+    }
+    let problem = checkout.problem.as_ref()?;
+    Some(ReadinessBlocker::Recovery {
+        code: problem.code.to_owned(),
+        resumable: checkout.resumable(),
+        changes: checkout.changes,
+        detail: problem.detail.clone(),
+    })
+}
+
+fn classify_status(
+    task: &TaskRecord,
+    expired: bool,
+    claimable: bool,
+    blockers: &[ReadinessBlocker],
+) -> ReadinessStatus {
     if claimable {
         if expired {
             return ReadinessStatus::ExpiredReclaimable;
         }
         return ReadinessStatus::Ready;
+    }
+    if blockers
+        .iter()
+        .any(|blocker| matches!(blocker, ReadinessBlocker::Recovery { .. }))
+    {
+        return ReadinessStatus::RecoveryRequired;
     }
     match task.state.as_str() {
         "claimed" if !expired => ReadinessStatus::ActiveLease,
@@ -593,7 +659,7 @@ pub fn format_overlap_pairs(overlaps: &[ScopeOverlap]) -> String {
         .join(", ")
 }
 
-/// Formats a concise authoritative rejection reason for `workctl claim`.
+/// Formats a concise authoritative rejection reason for `workctl claim` and `workctl recover`.
 // @spec WCTL-READY-001, WCTL-READY-003
 #[must_use]
 pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
@@ -645,6 +711,10 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             eval.id,
             lease_kind.as_str(),
             agent.as_deref().unwrap_or("-")
+        ),
+        ReadinessBlocker::Recovery { detail, .. } => format!(
+            "task `{}` needs recovery: {detail}. Nothing was changed. Inspect it with `workctl recover {}`",
+            eval.id, eval.id
         ),
     }
 }
@@ -760,7 +830,9 @@ pub fn format_explain_text(eval: &TaskReadiness) -> Result<String> {
     Ok(out)
 }
 
-fn format_blocker_line(blocker: &ReadinessBlocker) -> String {
+/// Formats one blocker for text output.
+#[must_use]
+pub fn format_blocker_line(blocker: &ReadinessBlocker) -> String {
     match blocker {
         ReadinessBlocker::State { detail, .. } => format!("[state] {detail}"),
         ReadinessBlocker::Dependency {
@@ -811,6 +883,9 @@ fn format_blocker_line(blocker: &ReadinessBlocker) -> String {
                 lease_kind.as_str(),
                 agent.as_deref().unwrap_or("-")
             )
+        }
+        ReadinessBlocker::Recovery { code, detail, .. } => {
+            format!("[recovery] {code}: {detail}")
         }
     }
 }

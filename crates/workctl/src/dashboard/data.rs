@@ -4,6 +4,7 @@ use anyhow::Result;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use crate::checkout::Observations;
 use crate::db::{TaskRecord, list_tasks, table_exists};
 use crate::readiness::{
     ReadinessBlocker, TaskReadiness, evaluate_all, format_overlap_pairs,
@@ -11,14 +12,37 @@ use crate::readiness::{
 };
 
 // @spec WCTL-DASH-001
+#[cfg(test)]
 pub(super) fn state_at(conn: &Connection, now: i64) -> Result<Value> {
-    snapshot(conn, || build_state(conn, now))
+    state_with(conn, now, |_| Observations::new())
+}
+
+/// Projects the whole queue. `observe` supplies the checkouts of claimable or expired tasks.
+// @spec WCTL-DASH-001, WCTL-DASH-006
+pub(super) fn state_with(
+    conn: &Connection,
+    now: i64,
+    observe: impl FnOnce(&[TaskRecord]) -> Observations,
+) -> Result<Value> {
+    snapshot(conn, || build_state(conn, now, observe))
 }
 
 // @spec WCTL-DASH-001
+#[cfg(test)]
 pub(super) fn detail_at(conn: &Connection, now: i64, id: &str) -> Result<Option<Value>> {
+    detail_with(conn, now, id, |_| Observations::new())
+}
+
+/// Projects one task with its history.
+// @spec WCTL-DASH-001, WCTL-DASH-006
+pub(super) fn detail_with(
+    conn: &Connection,
+    now: i64,
+    id: &str,
+    observe: impl FnOnce(&[TaskRecord]) -> Observations,
+) -> Result<Option<Value>> {
     snapshot(conn, || {
-        let state = build_state(conn, now)?;
+        let state = build_state(conn, now, observe)?;
         let task = state["tasks"]
             .as_array()
             .and_then(|tasks| tasks.iter().find(|task| task["id"] == id));
@@ -43,13 +67,19 @@ fn snapshot<T>(conn: &Connection, read: impl FnOnce() -> Result<T>) -> Result<T>
 }
 
 // @spec WCTL-DASH-001, WCTL-READY-001
-fn build_state(conn: &Connection, now: i64) -> Result<Value> {
+fn build_state(
+    conn: &Connection,
+    now: i64,
+    observe: impl FnOnce(&[TaskRecord]) -> Observations,
+) -> Result<Value> {
     let tasks = list_tasks(conn)?;
     let open_integrations = load_open_integration_leases(conn)?;
-    let evaluated: BTreeMap<String, TaskReadiness> = evaluate_all(&tasks, &open_integrations, now)
-        .into_iter()
-        .map(|eval| (eval.id.clone(), eval))
-        .collect();
+    let checkouts = observe(&tasks);
+    let evaluated: BTreeMap<String, TaskReadiness> =
+        evaluate_all(&tasks, &open_integrations, &checkouts, now)
+            .into_iter()
+            .map(|eval| (eval.id.clone(), eval))
+            .collect();
     let mut times = conn.prepare("SELECT id,created_at,updated_at FROM tasks")?;
     let times = times
         .query_map([], |row| {
@@ -84,7 +114,7 @@ fn task_view(task: &TaskRecord, eval: Option<&TaskReadiness>, now: i64) -> Value
         eval.map_or_else(Vec::new, |e| {
             e.blockers
                 .iter()
-                .filter_map(dashboard_blocker_json)
+                .filter_map(|blocker| dashboard_blocker_json(&task.id, blocker))
                 .collect()
         })
     } else {
@@ -94,12 +124,12 @@ fn task_view(task: &TaskRecord, eval: Option<&TaskReadiness>, now: i64) -> Value
         "scope_paths":task.scope_paths,"depends_on":task.depends_on,"allow_hotspot":task.allow_hotspot,
         "agent":task.agent,"fence_token":task.fence_token,"lease_expires_at":task.lease_expires_at,
         "branch":task.branch,"worktree_path":task.worktree_path,"summary":task.summary,
-        "claimable":claimable,"expired":expired,
+        "claimable":claimable,"expired":expired,"status":eval.map(|e| e.status),
         "lease_remaining_seconds":task.lease_expires_at.map(|expiry|expiry.saturating_sub(now)),
         "blockers":blockers})
 }
 
-fn dashboard_blocker_json(blocker: &ReadinessBlocker) -> Option<Value> {
+fn dashboard_blocker_json(id: &str, blocker: &ReadinessBlocker) -> Option<Value> {
     match blocker {
         ReadinessBlocker::Dependency { task_id, state, .. } => Some(json!({
             "kind": "dependency",
@@ -118,6 +148,19 @@ fn dashboard_blocker_json(blocker: &ReadinessBlocker) -> Option<Value> {
         } => Some(json!({
             "kind": "hotspot",
             "task_id": task_id,
+            "detail": detail
+        })),
+        ReadinessBlocker::Recovery {
+            code,
+            resumable,
+            changes,
+            detail,
+        } => Some(json!({
+            "kind": "recovery",
+            "task_id": id,
+            "code": code,
+            "resumable": resumable,
+            "changes": changes,
             "detail": detail
         })),
         ReadinessBlocker::State { .. } => None,

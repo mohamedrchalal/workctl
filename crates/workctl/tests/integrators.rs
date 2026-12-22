@@ -2,6 +2,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/identity.rs"]
+mod identity;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -91,7 +93,16 @@ fn submit(repo: &Path, id: &str) -> Result<PathBuf> {
     ok(
         repo,
         WORKCTL,
-        &["finish", id, "--agent", "author", "--summary", "ready"],
+        &[
+            "finish",
+            id,
+            "--agent",
+            "author",
+            "--summary",
+            "ready",
+            "--claim",
+            &identity::of(repo, id)?,
+        ],
     )?;
     Ok(tree)
 }

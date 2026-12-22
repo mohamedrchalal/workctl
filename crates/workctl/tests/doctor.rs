@@ -2,6 +2,8 @@
 
 #[path = "../src/command.rs"]
 mod command;
+#[path = "support/identity.rs"]
+mod identity;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -211,7 +213,16 @@ fn detects_prunable_done_dirty_and_missing_active_worktrees() -> Result<()> {
         ok(
             repo,
             WORKCTL,
-            &["finish", "T-DONE", "--agent", "worker", "--summary", "done"],
+            &[
+                "finish",
+                "T-DONE",
+                "--agent",
+                "worker",
+                "--summary",
+                "done",
+                "--claim",
+                &identity::of(repo, "T-DONE")?,
+            ],
         )?;
         ok(
             repo,
@@ -279,6 +290,8 @@ fn detects_expired_claimed_leases_unintegrated_reviews_and_expired_integrations(
                 "author",
                 "--summary",
                 "rev",
+                "--claim",
+                &identity::of(repo, "T-ORPHAN")?,
             ],
         )?;
 
@@ -295,6 +308,8 @@ fn detects_expired_claimed_leases_unintegrated_reviews_and_expired_integrations(
                 "author",
                 "--summary",
                 "rev2",
+                "--claim",
+                &identity::of(repo, "T-INT-EXP")?,
             ],
         )?;
         ok(
@@ -316,6 +331,8 @@ fn detects_expired_claimed_leases_unintegrated_reviews_and_expired_integrations(
                 "author",
                 "--summary",
                 "rev3",
+                "--claim",
+                &identity::of(repo, "T-INT-OK")?,
             ],
         )?;
         ok(

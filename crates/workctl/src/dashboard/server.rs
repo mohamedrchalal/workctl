@@ -7,7 +7,8 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 use super::{DashboardContext, data};
-use crate::db::{now_epoch_secs, open_db_readonly};
+use crate::checkout::observe;
+use crate::db::{TaskRecord, now_epoch_secs, open_db_readonly};
 
 pub(super) struct Response {
     pub status: u16,
@@ -127,10 +128,11 @@ fn read_state(context: &DashboardContext, id: Option<&str>) -> Result<Option<Val
         &["rev-parse", "--verify", "refs/heads/main"],
     )
     .ok();
+    let observe = |tasks: &[TaskRecord]| observe(&context.repository, tasks, now);
     let value = if let Some(id) = id {
-        data::detail_at(&conn, now, id)?
+        data::detail_with(&conn, now, id, observe)?
     } else {
-        let mut state = data::state_at(&conn, now)?;
+        let mut state = data::state_with(&conn, now, observe)?;
         state["repository"] = json!({"name":context.repository.file_name().map(|name|name.to_string_lossy()),"path":context.repository,"main_oid":main});
         state["build_lock"] = json!({"state":build_lock(context)});
         Some(state)

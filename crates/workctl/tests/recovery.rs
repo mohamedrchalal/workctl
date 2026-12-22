@@ -367,6 +367,45 @@ fn an_overlapping_claim_is_explained_and_unrelated_work_proceeds() -> Result<()>
     Ok(())
 }
 
+// @spec WCTL-LEASE-002, WCTL-READY-001
+#[test]
+fn simultaneous_claims_on_overlapping_tasks_have_one_winner() -> Result<()> {
+    let lab = Lab::new()?;
+    let ids = ["DEMO-1", "DEMO-2", "DEMO-3", "DEMO-4"];
+    for id in ids {
+        lab.add(id, "demo/**")?;
+    }
+    lab.add("FREE-1", "other/**")?;
+    let barrier = Barrier::new(ids.len() * 2 + 1);
+    let won = std::thread::scope(|scope| -> Result<usize> {
+        let mut handles = Vec::new();
+        for id in ids.iter().chain(&ids).chain(&["FREE-1"]) {
+            let (barrier, lab) = (&barrier, &lab);
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                lab.at(T0).run(&["claim", id, "--agent", "racer"])
+            }));
+        }
+        let mut won = 0;
+        for handle in handles {
+            let out = handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("thread failed"))??;
+            won += usize::from(out.status.success());
+        }
+        Ok(won)
+    })?;
+    ensure!(
+        won == 2,
+        "one overlapping task and FREE-1 should win, got {won}"
+    );
+    ensure!(lab.owner("FREE-1")?.0 == "claimed");
+    // A refused claim leaves no worktree behind.
+    let trees = ids.iter().filter(|id| lab.tree(id).exists()).count();
+    ensure!(trees == 1, "{trees} worktrees");
+    Ok(())
+}
+
 // @spec WCTL-REC-001, WCTL-REC-002, WCTL-DOC-004, WCTL-SUM-001
 #[test]
 fn inspection_and_ordinary_claim_change_nothing() -> Result<()> {
@@ -929,16 +968,33 @@ fn snapshot(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     Ok(files)
 }
 
-// @spec WCTL-REC-004
-#[test]
-fn an_unsafe_checkout_is_named_and_never_written() -> Result<()> {
-    type Tamper = fn(&Lab, &Path) -> Result<()>;
-    let cases: [(&str, Tamper); 11] = [
+type Tamper = fn(&Lab, &Path) -> Result<()>;
+
+/// Ways to replace a task's checkout, with the code each one must produce.
+fn unsafe_checkouts() -> [(&'static str, Tamper); 12] {
+    [
         ("foreign_repository", |_, tree| {
             fs::remove_dir_all(tree)?;
             init_repo(tree)?;
             git(tree, &["checkout", "-qb", "task/demo-1"])?;
             write(&tree.join("theirs.txt"), b"not ours")
+        }),
+        ("foreign_repository", |lab, tree| {
+            // A linked worktree has a `.git` file like ours, but belongs to another repository.
+            fs::remove_dir_all(tree)?;
+            let other = lab.root.join("unrelated");
+            init_repo(&other)?;
+            git(
+                &other,
+                &[
+                    "worktree",
+                    "add",
+                    "-qb",
+                    "task/demo-1",
+                    &tree.to_string_lossy(),
+                ],
+            )
+            .map(drop)
         }),
         ("unregistered_checkout", |_, tree| {
             fs::remove_dir_all(tree)?;
@@ -993,8 +1049,13 @@ fn an_unsafe_checkout_is_named_and_never_written() -> Result<()> {
             fs::remove_file(tree.join(".worktree-lease.json"))?;
             write(&tree.join(".worktree-lease.json/keep.txt"), b"keep")
         }),
-    ];
-    for (code, tamper) in cases {
+    ]
+}
+
+// @spec WCTL-REC-004
+#[test]
+fn an_unsafe_checkout_is_named_and_never_written() -> Result<()> {
+    for (code, tamper) in unsafe_checkouts() {
         let lab = Lab::new()?;
         lab.interrupted("DEMO-1")?;
         let tree = lab.tree("DEMO-1");

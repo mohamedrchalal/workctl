@@ -328,7 +328,7 @@ mod tests {
     fn distinct_checkouts_resolve_distinct_targets_even_with_cross_checkout_ambient() -> Result<()>
     {
         let root = temp_workspace("distinct")?;
-        let main_tree = root.join("example-project");
+        let main_tree = root.join("primary");
         let wt_a = root.join("wt-t-067");
         let wt_b = root.join("wt-t-068");
         for dir in [&main_tree, &wt_a, &wt_b] {
