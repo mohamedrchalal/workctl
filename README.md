@@ -98,7 +98,8 @@ Only `schema_version` and `profile` are required. The `generic` profile assumes 
 
 ```sh
 workctl config --check               # validate the file before you commit it
-git commit workctl.toml -m "Configure workctl"
+git add workctl.toml
+git commit -m "Configure workctl"
 workctl init --target develop        # once per clone
 workctl config                       # what is in force, and where each value comes from
 ```
@@ -122,7 +123,7 @@ Approval is stored in the ledger inside your Git directory. It is never committe
 ### Changing the file later
 
 - An active claim keeps the lease length and protected files it started with. The next claim gets the new ones.
-- Existing checkouts stay where they are. A new `worktree_path` applies only to tasks without one.
+- Existing checkouts stay where they are. A new `worktree_path` applies only to tasks without one. A location inside the repository must be ignored by Git.
 - An unknown or invalid setting stops new claims, reviews and verification with a message that names it. Agents that already hold a claim can renew, commit and finish.
 - Fix a broken file by committing directly to the target branch. A review cannot publish one that would break it.
 
