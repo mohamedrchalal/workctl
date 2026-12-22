@@ -1,6 +1,6 @@
 # workctl
 
-Run Claude, Codex and other coding agents against one Git repository without them overwriting each other. workctl gives each task its own worktree and a lease, keeps overlapping work apart, hands over unfinished work when an agent stops, and merges only what was verified against the current main branch.
+Run Claude, Codex and other coding agents against one Git repository without them overwriting each other. workctl gives each task its own worktree and a lease, keeps overlapping work apart, hands over unfinished work when an agent stops, and merges only what was verified against the current target branch. It works for any language.
 
 Everything is local: one binary, one SQLite file inside your repository's Git directory, no accounts and no network access.
 
@@ -13,11 +13,11 @@ Everything is local: one binary, one SQLite file inside your repository's Git di
 | Two agents want the same files | The second claim is refused, naming the task, agent, paths and time left. |
 | An agent stops halfway | Its staged, unstaged and untracked work stays put. The task shows as *needs recovery* until someone reviews and resumes it. |
 | The stopped agent wakes up later | Its old claim can no longer renew, finish or pass a write check, even under the same agent name. |
-| Main moves after a review | The verified candidate is refused until it is verified again. |
+| The target branch moves after a review | The verified candidate is refused until it is verified again. |
 
 ## Build
 
-You need Git, a recent stable Rust toolchain and a C compiler for the bundled SQLite. The integration tests also use [`just`](https://github.com/casey/just).
+You need Git, a recent stable Rust toolchain and a C compiler for the bundled SQLite. The integration tests also use [`just`](https://github.com/casey/just). Once built, the binary needs only Git and whatever your own checks use.
 
 ```sh
 cargo build --locked
@@ -29,7 +29,7 @@ The binary is `target/debug/workctl`, or `target\debug\workctl.exe` on Windows. 
 
 ## Quickstart
 
-Run this in a repository with at least one commit on `main`. Task worktrees are created beside it, as `../wt-<task>`.
+Run this in a repository with at least one commit on `main`. Task worktrees are created beside it, as `../wt-<task>`. For another branch, or a project that does not use Cargo and `just`, see [Configuration](#configuration).
 
 ```sh
 echo .worktree-lease.json >> .gitignore      # then commit it
@@ -46,7 +46,7 @@ cd ../wt-cart-1
 # edit and git add
 workctl verify-write                         # also works as a pre-commit hook
 git commit -m "Round totals"
-workctl heartbeat CART-1 --agent claude-1    # leases last 30 minutes
+workctl heartbeat CART-1 --agent claude-1    # leases last 30 minutes by default
 workctl finish CART-1 --agent claude-1 --summary "Rounds half up"
 ```
 
@@ -79,6 +79,53 @@ If the checkout is not what workctl expects, such as another repository, a link,
 
 An expired task with a clean checkout needs none of this. Claim it as usual.
 
+## Configuration
+
+Without a configuration file, workctl publishes to `main`, runs `just check` and `just test`, and protects a built-in list of Rust project files. To change that, commit a `workctl.toml` at the root of the repository:
+
+```toml
+schema_version = 1
+profile = "generic"                  # or "rust", which keeps the built-in behavior as defaults
+
+target_branch = "develop"
+worktree_path = "../wt-{id}"         # relative to the primary checkout
+lease_minutes = 45
+protected_files = ["package.json", "package-lock.json", "infra/**"]
+checks = [["npm", "run", "lint"], ["npm", "test"]]
+```
+
+Only `schema_version` and `profile` are required. The `generic` profile assumes no toolchain: it has no protected files and no checks until you list them. The `rust` profile fills in today's defaults and also accepts `spec_check = false`.
+
+```sh
+workctl config --check               # validate the file before you commit it
+git commit workctl.toml -m "Configure workctl"
+workctl init --target develop        # once per clone
+workctl config                       # what is in force, and where each value comes from
+```
+
+**The copy that counts is the one committed at the tip of the target branch.** A task's own checkout is written by the agent whose work is being judged, so workctl ignores any `workctl.toml` it finds there. A review uses the rules at the commit it was pinned to. `workctl.toml` itself is always protected: only a task added with `--hotspot` may change it, and the change takes effect once it is published.
+
+The target branch is the one setting that a file cannot switch on by itself, because workctl needs to know the branch before it can read the file. You choose it with `init --target`, and a file that names a different branch is an error.
+
+### Trusting the checks
+
+`checks` are commands from the repository, so workctl runs none of them until you approve them:
+
+```sh
+workctl trust                        # shows each command and a digest, runs nothing
+workctl trust --accept <DIGEST>
+workctl trust --revoke
+```
+
+Approval is stored in the ledger inside your Git directory. It is never committed, pushed or cloned. If a command, an argument or the order changes, the new list needs approval. The built-in `just` checks come from workctl and need none.
+
+### Changing the file later
+
+- An active claim keeps the lease length and protected files it started with. The next claim gets the new ones.
+- Existing checkouts stay where they are. A new `worktree_path` applies only to tasks without one.
+- An unknown or invalid setting stops new claims, reviews and verification with a message that names it. Agents that already hold a claim can renew, commit and finish.
+- Fix a broken file by committing directly to the target branch. A review cannot publish one that would break it.
+
 ## Limits
 
 - **Cooperative.** Leases coordinate tools that use workctl. They cannot stop another process from writing to a file, and `verify-write` protects commits only if your agent or a Git hook runs it.
@@ -86,7 +133,10 @@ An expired task with a clean checkout needs none of this. Claim it as usual.
 - **A lost identity cannot be reprinted.** Wait for the lease to expire, then recover the task.
 - **Ignored files are not counted** as unfinished work. They stay in place.
 - **One machine.** The SQLite file must not be shared over a network drive.
-- **Rust-flavored defaults.** The target branch is `main`, verification runs `just check` and `just test`, and the protected-file list is built in. Making these configurable is next.
+- **Trust covers the command, not what it runs.** Approving `npm test` approves whatever `package.json` says at the time, including in a candidate you have not read. Checks run with your permissions and no sandbox.
+- **Trust is cooperative too.** Any process that can run workctl as you can also run `workctl trust --accept`.
+- **No shell for checks.** Each check is a program with exact arguments. For pipes or variables, call a script. On Windows, `.cmd` and `.bat` programs such as `npm` still pass through `cmd.exe`.
+- **Simple patterns.** `protected_files` understands `*`, `?` and `**`, relative to the repository root.
 
 ## Documentation
 

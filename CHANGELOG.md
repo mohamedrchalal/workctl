@@ -9,6 +9,12 @@
 - `claim --json` and `recover --json`, both with `schema_version`.
 - `doctor` reports lease files that disagree with the ledger.
 - `cargo run --example recovery_demo`.
+- `workctl.toml` configures the target branch, checkout location, lease length, protected files, checks and spec checks. The copy in force is the one at the tip of the target branch. See the README.
+- A `generic` profile for repositories without Rust. Neither Cargo nor `just` needs to be installed.
+- `workctl init --target <BRANCH>` chooses the branch that work is published to.
+- `workctl config` shows the settings in force and their origin. `--check` validates a file before you commit it, and `--json` has a `schema_version`.
+- `workctl trust` reviews, approves and withdraws the checks that a repository supplies. They never run before that.
+- A `config` blocker in `ready --all`, `explain`, `recover` and the dashboard, a `config` line in `summary` and a `config` section in `doctor` when the configuration is unusable.
 
 ### Changed: action needed
 
@@ -19,6 +25,10 @@
 - Worktrees are created beside the primary checkout, wherever `claim` runs. It used to depend on the directory you were in.
 - A lease that already expired can be renewed only if no newer claim conflicts with it.
 - `summary` prints a fifth section, `recover`.
+- **`workctl.toml` is a protected file in every repository**, with or without one. A task needs `--hotspot` to add or change it.
+- **A repository that already has an unrelated `workctl.toml`** at its root on `main` must rename it. workctl now reads it and refuses to continue if it is invalid.
+- `doctor --json` has a new `config` object, and its findings a new `config` category. Clients that reject unknown fields or blocker kinds must be updated.
+- Integration events record `target_branch`. Verification events also record `checks` and `config_oid`, and have `cargo_target_dir` only under the `rust` profile.
 
 ### Fixed
 
@@ -28,7 +38,8 @@
 
 ### Compatibility
 
-- The ledger gains one nullable column, `tasks.claim_token`, on the first command that writes. Read-only commands never migrate.
+- Without a `workctl.toml`, the target branch, checkout location, lease length, checks and Cargo isolation are unchanged.
+- The ledger gains nullable columns (`tasks.claim_token`, `tasks.claim_rules`, `integration_leases.target_branch`, `integration_leases.lease_secs`) and a `settings` table on the first command that writes. Read-only commands never migrate.
 - Claims made by an older version have no identity. Let them finish with the old binary first, or let them expire and recover them.
-- Do not mix old and new binaries on one ledger. An old binary does not check identities.
+- Do not mix old and new binaries on one ledger. An old binary does not check identities, and it ignores `workctl.toml`, the target branch and trust.
 - `claim_reverted` events are no longer written. Existing ones still display.
