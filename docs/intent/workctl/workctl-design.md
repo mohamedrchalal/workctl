@@ -1,6 +1,6 @@
 # `workctl` Low-Level Design (LLD)
 
-`workctl` enforces multi-agent workstream isolation, fenced worktree leases, Hotspot file protection, authoritative read-only readiness evaluation, read-only ledger/worktree/lease diagnostics, read-only event timeline and throughput queries, `@spec` linkage verification, and cross-worktree Cargo build serialization. Operators inspect the shared queue through `workctl ready`, `workctl explain`, `workctl summary`, `workctl dashboard`, `workctl doctor`, `workctl recover`, and `workctl timeline`.
+`workctl` enforces multi-agent workstream isolation, fenced worktree leases, Hotspot file protection, authoritative read-only readiness evaluation, read-only ledger/worktree/lease diagnostics, read-only event timeline and throughput queries, `@spec` linkage verification, and cross-worktree build serialization. A tracked `workctl.toml` adapts it to repositories that do not use Rust. Operators inspect the shared queue through `workctl ready`, `workctl explain`, `workctl summary`, `workctl dashboard`, `workctl doctor`, `workctl recover`, and `workctl timeline`.
 
 ## Storage & Concurrency
 - Shared SQLite WAL database at `<git-common-dir>/workctl.db` (`tasks` and append-only `events` tables).
@@ -9,7 +9,79 @@
 - Review bounce-backs transition `in_review` (or `blocked`) tasks back to `ready` via `workctl reopen`, clearing `agent` and `lease_expires_at` while preserving `fence_token`, `branch`, and `worktree_path` so the next `claim` reuses the existing worktree with a fresh incremented `fence_token`.
 - Lease transfers (`claim` and `recover --resume`) serialize on `<git-common-dir>/workctl-lease.lock`. The operating system releases the lock if the process dies.
 - Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
-- Build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
+- Under the `rust` profile, build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
+
+## Repository configuration
+
+Choices that differ between repositories live in one tracked file, `workctl.toml`, at the repository root. A repository without the file gets the built-in `rust` profile, which is how workctl behaved before the file existed.
+
+```toml
+schema_version = 1
+profile = "generic"
+target_branch = "develop"
+worktree_path = "../wt-{id}"
+lease_minutes = 45
+protected_files = ["package.json", "package-lock.json"]
+checks = [["npm", "run", "lint"], ["npm", "test"]]
+```
+
+| Setting | Without it: `rust` | Without it: `generic` |
+| --- | --- | --- |
+| `schema_version` | required, `1` | required, `1` |
+| `profile` | required | required |
+| `target_branch` | the branch the file was read from | the same |
+| `worktree_path` | `../wt-{id}` | `../wt-{id}` |
+| `lease_minutes` | `30` | `30` |
+| `protected_files` | the built-in list | none |
+| `checks` | `just check`, `just test` | none, and verification refuses to run |
+| `spec_check` | `true` | `false`, and `true` is refused |
+
+The `rust` profile also keeps the checkout-isolated `CARGO_TARGET_DIR` for verification and `exec-build`. The `generic` profile leaves the environment alone.
+
+Unknown keys, repeated keys, wrong types and values outside their limits are errors that name the file, line and setting. Nothing falls back to a default because it was wrong.
+
+### Which copy counts
+
+**The copy committed at the tip of the target branch, and no other.** `config.rs` parses text. `rules.rs` is the only place that decides where the text comes from, and it reads it out of Git's object store, never from a working tree.
+
+- A task branch, a task checkout and a review candidate are all writable by the agent whose work is being judged. If any of them supplied the rules, the agent could unprotect a file, extend its lease or replace the checks with a command that always passes.
+- The target branch changes only by publication or by the operator. A configuration change is therefore reviewed under the old rules and applies to everyone once it lands.
+- An uncommitted edit in the operator's own checkout has no effect either, so every worktree of the repository sees the same rules at the same moment.
+
+Verification reads the rules from the *base commit pinned by the review*, not from the moving branch. Publication requires the target to still be at that commit, so the checks that ran are the checks in force.
+
+A candidate may change `workctl.toml`. Verification then also requires the candidate's copy to be valid and to name the current target, because landing a broken file would block every new claim. A candidate that deletes the file is refused: landing it would silently return the repository to built-in rules. The operator can still remove it directly.
+
+`workctl.toml` is always a protected file, whatever the file itself says.
+
+**Finding the target branch.** The file names the target branch, but it can only be found by already knowing that branch. The operator breaks the circle once with `workctl init --target develop`, stored in the local ledger. Until then the target is `main`. If the file on the target names another branch, nothing is guessed: commands that need the rules stop and say which command to run.
+
+### Trusting commands
+
+`checks` are commands that arrive with a clone or a merge. workctl does not run them until the operator has seen them.
+
+- `workctl trust` prints the commands at the tip of the target branch and a digest of them. It runs nothing.
+- `workctl trust --accept <DIGEST>` records approval if the commands still have that digest. A change between looking and accepting is refused.
+- The approved commands themselves are stored in the ledger, inside the Git directory. They are not tracked, pushed or cloned. Verification compares the commands it is about to run with the stored ones, argument by argument. Any difference, including order, needs approval again. Only the latest approval counts.
+- `workctl trust --revoke` withdraws it.
+- The built-in `just check` and `just test` come from workctl and need no approval, as before.
+
+Commands are lists of arguments. workctl starts the program directly and adds no shell. A program name containing `/` is resolved inside the candidate checkout. Any other name is looked up on `PATH`, on Windows with the usual `.exe`, `.cmd` and `.bat` endings so that `npm` works everywhere, and never in the current directory.
+
+**What trust does not cover.** It covers the command, not what the command goes on to read. A task branch can edit the script behind `npm test`, just as it can edit a `justfile`. Reviewing that is the reviewer's job. Trust is also cooperative: workctl cannot tell the operator from an agent that runs `workctl trust` on the same account.
+
+### Changing the configuration while work is in progress
+
+- **A claim keeps the rules it started with.** Lease length and protected files are stored with the claim. Renewal and write checks use them, so neither a stricter list nor a broken file on the target can stop an agent from finishing. The price is that a newly protected file is enforced from the next claim on.
+- **A checkout stays where it is.** The path recorded for a task wins over `worktree_path`. The new location applies to tasks that have no checkout yet.
+- **An interrupted first claim is still found.** Before creating a worktree, `claim` writes the chosen path to `<git-common-dir>/workctl-provision/<id>`. If the process dies before the ledger records the path and the setting then changes, the next claim finds the note and continues there. The note only says where to look. The directory must still pass every identity check.
+- **A review keeps its lease length and target.** The target branch is stored with the review.
+- **The target cannot move under a publication.** `init --target` is refused while a review lease is live or a publication has not finished updating its checkout.
+- **An invalid file blocks new ownership only.** `claim`, `recover --resume`, `integrate claim` and `integrate verify` need the rules and stop. Renewal, write checks, finishing, inspection, publication of an already verified candidate and every read-only view keep working. The operator repairs the file on the target branch.
+
+The shared evaluator reports an unusable configuration as a `config` blocker on every task that could otherwise be claimed, so the CLI and the dashboard give the same answer. `doctor` reports it as an error, and untrusted or missing checks as a warning.
+
+`workctl config` shows every effective setting and where it came from. `workctl config --check` validates the copy in the current checkout before it is committed. If a checkout contains a `workctl.toml` while the target has none, commands that would have used it print a note that it is not in effect.
 
 ## Claim identity
 
@@ -36,7 +108,7 @@ An agent can stop at any moment and leave staged edits, further unstaged edits a
 
 ### Which directory is it?
 
-The expected checkout is the recorded path, or `wt-<id>` beside the *primary* checkout for a first claim, no matter which worktree the command runs in. Before trusting an existing path, `checkout.rs` requires all of the following:
+The expected checkout is the recorded path, or `worktree_path` resolved from the *primary* checkout for a first claim (`../wt-<id>` unless configured), no matter which worktree the command runs in. Before trusting an existing path, `checkout.rs` requires all of the following:
 
 - the task ID is a safe single path segment and no other task maps to the same path;
 - the path is a real directory, not a symbolic link or junction, and its `.git` is a regular file;
@@ -55,7 +127,7 @@ SQLite can make its own update atomic. It cannot include Git or the filesystem i
 
 1. Take `workctl-lease.lock`.
 2. Inspect the checkout and evaluate the task. Stop here on any blocker, fence mismatch or state mismatch.
-3. For a first claim, create the worktree.
+3. For a first claim, note the chosen path under `workctl-provision/`, then create the worktree.
 4. Write the next lease to `.worktree-lease.json.tmp`, flush it, and rename it over `.worktree-lease.json`.
 5. In one `BEGIN IMMEDIATE` transaction, evaluate the task again, confirm that the checkout still matches step 2, move ownership to the next fence, store the new identity and append the audit event.
 6. Print the new identity.
@@ -73,20 +145,24 @@ When step 5 fails without a crash, the previous lease file is put back. When two
 
 ## Checkout-isolated Cargo build targets
 
+This section applies to the `rust` profile. Under `generic`, `CARGO_TARGET_DIR` is neither set nor recorded.
+
 `workctl` binds Cargo build outputs to the active checkout's canonical root path whenever it spawns verification (`workctl integrate verify`) or locked build commands (`workctl exec-build`):
 
 - By default, the checkout base target directory is `<canonical-checkout-root>/target` (stripped of Windows `\\?\` verbatim prefixes so Cargo, linkers, and shell runners accept the path cleanly).
 - When `WORKCTL_CARGO_TARGET_ROOT` is set to a non-empty directory, the checkout base target directory is `<canonical-shared-root>/<sanitized-leaf>-<fnv1a64-hex>`, where the 64-bit FNV-1a hash is computed over the canonical checkout root path (case-folded on Windows, case-sensitive on Unix). Two distinct worktrees always map to distinct directories even if they share a leaf name or share `WORKCTL_CARGO_TARGET_ROOT`, while repeated runs in the same checkout deterministically reuse that checkout's incremental cache.
-- `workctl integrate verify` always exports the checkout base target directory as `CARGO_TARGET_DIR` to every spawned `just` verification subprocess, overriding any ambient `CARGO_TARGET_DIR` (as well as global Cargo configuration) and recording `cargo_target_dir` in verification audit event JSON alongside the existing fields.
+- `workctl integrate verify` always exports the checkout base target directory as `CARGO_TARGET_DIR` to every spawned verification subprocess, overriding any ambient `CARGO_TARGET_DIR` (as well as global Cargo configuration) and recording `cargo_target_dir` in verification audit event JSON alongside the existing fields.
 - `workctl exec-build` preserves an ambient `CARGO_TARGET_DIR` only when it resolves to the active checkout's base target directory or a subdirectory within it; otherwise (unset, blank, relative path escaping the target root, another worktree's target directory, or an external shared directory) `exec-build` overrides `CARGO_TARGET_DIR` with the active checkout's base target directory.
 
 ## Local integration
+
+*Main* below stands for the configured target branch.
 
 Integrators sharing a Git common directory can review different tasks at the same time. A separate per-task lease pins the reviewed task revision and fence, candidate commit, current local main commit, owner, expiry and a monotonically increasing integration fence. Claim, renewal, release and verified publication are recorded in the task history. The candidate must contain the submission and the captured base. Concurrent checks use independent clean worktrees and the existing Cargo build lock.
 
 `workctl finish` records the submitted branch tip in the task history. For submissions made with older clients, the queue preserves the earliest recorded review tip, or pins the current tip on first review access if there is no historical revision. Moving a pinned branch requires reopening and resubmitting the task.
 
-`workctl integrate verify` runs the repository's `just check` and `just test` on the pinned candidate with the checkout's isolated `CARGO_TARGET_DIR` exported to every subprocess, verifies its checkout before and after each command, and records `cargo_target_dir` in the verification audit events. The newest verification attempt owns the result. Starting another attempt invalidates the previous receipt.
+`workctl integrate verify` runs the checks in force at the pinned base (`just check` and `just test` unless configured) on the pinned candidate, verifies its checkout before and after each command, and records the checks, the configuration's object ID and, under the `rust` profile, `cargo_target_dir` in the verification audit events. Untrusted or missing checks are refused before an attempt starts, so an earlier receipt survives the refusal. The newest verification attempt owns the result. Starting another attempt invalidates the previous receipt.
 
 Publication admits a verified live lease under a SQLite writer lock. A local Git ref transaction checks the submitted branch and expected main commit while advancing main and recording a pending checkout. When main is checked out, the publisher updates its files and index before recording completion in the queue. A retry resumes from the pending checkout or an already-landed commit. Conflicting local edits remain available for the operator to resolve. A failed Git ref comparison leaves the task in review.
 
@@ -97,19 +173,20 @@ The queue coordinates trusted integrators who share this repository's Git common
 `workctl gc-worktrees [--apply]` reclaims completed sibling task worktrees and their merged local `task/*` branches without risking active, unreviewed, dirty, or unmerged work.
 
 - Default execution (without `--apply`) operates strictly read-only: it opens `workctl.db` in read-only query mode (when present), enumerates worktrees via `git worktree list --porcelain -z`, inspects working-tree status via `git status --porcelain=v1 -z`, checks merge ancestry via `git merge-base --is-ancestor`, and prints every eligible and skipped worktree with its exact skip reason while making zero filesystem, Git, or database mutations.
-- A worktree is eligible for removal only when every safety invariant holds: it is a linked (non-primary) unlocked non-prunable worktree, it is not the active current working tree and not checked out on `main` or `master`, its checked-out `task/<slug>` branch matches a registered task in `workctl.db` with `state = 'done'`, that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`, its working tree has no uncommitted or untracked changes other than `.worktree-lease.json`, and its branch commit is already an ancestor of `refs/heads/main`.
-- Apply mode (`--apply`) removes `.worktree-lease.json` if present, removes the worktree via `git worktree remove <path>` (without `--force`), deletes the merged local branch via `git branch -d <branch>`, appends a `worktree_gc` event to `events` inside `BEGIN IMMEDIATE` recording the removed path and branch, and runs `git worktree prune` once at the end if any worktrees were removed.
+- A worktree is eligible for removal only when every safety invariant holds: it is a linked (non-primary) unlocked non-prunable worktree, it is not the active current working tree and not checked out on the target branch, `main` or `master`, its checked-out `task/<slug>` branch matches a registered task in `workctl.db` with `state = 'done'`, that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`, its working tree has no uncommitted or untracked changes other than `.worktree-lease.json`, and its branch commit is already an ancestor of the target branch.
+- Apply mode (`--apply`) removes `.worktree-lease.json` if present, removes the worktree via `git worktree remove <path>` (without `--force`), deletes the merged local branch via `git branch -d <branch>` (or, when the target branch is not checked out anywhere and `branch -d` would compare with the wrong branch, an atomic ref deletion at the commit that was just found merged), appends a `worktree_gc` event to `events` inside `BEGIN IMMEDIATE` recording the removed path and branch, and runs `git worktree prune` once at the end if any worktrees were removed.
 
 ## Authoritative readiness & blocker explanations
 
 A single shared evaluator in `readiness.rs` determines task claimability and blocker explanations for `workctl claim`, `workctl ready`, `workctl explain`, `workctl summary`, and `workctl dashboard`, so all surfaces agree 1-to-1 at a single observation epoch second `now`.
 
-A task is claimable if and only if all five invariants hold:
+A task is claimable if and only if all six invariants hold:
 - **Task state & own lease**: `state = 'ready'`, or `state = 'claimed'` with an expired lease (`lease_expires_at IS NULL OR lease_expires_at <= now`, tagged `EXPIRED-RECLAIMABLE`). Tasks in `claimed` (with `lease_expires_at > now`), `in_review`, `done`, or `blocked` are not claimable.
 - **Unsatisfied dependencies**: every task ID listed in `depends_on` exists in `tasks` and has `state = 'done'`. Any missing or non-`done` dependency produces a `dependency` blocker naming the upstream task ID, its current state (`missing` when absent), and current holder agent (if any).
 - **Overlapping active scope leases**: no other task with an active unexpired task lease (`state = 'claimed'` and `lease_expires_at > now`) or active open integration lease (`state = 'in_review'`, matching `task_fence`, `phase IN ('claimed', 'checking', 'verified')`, and `expires_at > now`) has `scope_paths` overlapping the target task's `scope_paths`. Each conflict produces a `scope` blocker listing the conflicting task ID, lease kind (`task` or `integration`), holder agent, fence, remaining TTL in seconds, integration phase (when applicable), and every overlapping `(task_scope, conflicting_scope)` glob pair. Expired, closed (`released`/`published`), or stale integration leases never block.
 - **Hotspot lock contention**: when the target task has `allow_hotspot = true`, no other task with `allow_hotspot = true` may hold an active unexpired task lease or active open integration lease. Contention produces a `hotspot` blocker listing the conflicting task ID, lease kind, holder agent, fence, and remaining TTL in seconds.
 - **Checkout state**: the expected checkout is absent or is this task's own clean worktree. Unfinished work or an unsafe checkout produces a `recovery` blocker with a code, change counts and whether the task can be resumed in place. See *Recovering interrupted work*.
+- **Usable configuration**: the rules at the target branch can be read. Otherwise every task that could be claimed gets a `config` blocker.
 
 Read-only CLI commands expose this evaluator without mutating `workctl.db`, creating a missing database, acquiring write locks, expiring leases, or provisioning worktrees (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` inside one consistent read snapshot):
 - `workctl ready`: preserves the compact claimable-only text listing (`READY` / `EXPIRED-RECLAIMABLE`).
@@ -126,6 +203,7 @@ Read-only CLI commands expose this evaluator without mutating `workctl.db`, crea
 - `integrate` lists every open integration lease whose phase is `claimed`, `checking`, or `verified`. Each row shows the task id, agent, integration fence, phase, and remaining TTL in seconds. When `expires_at` is at or before the current epoch second, the TTL is `EXPIRED`. Released and published leases are omitted. A missing `integration_leases` table yields an empty section.
 - `queue` lists the claimable ready queue using the same authoritative evaluator as `workctl ready` and `workctl claim`: the task is `ready` or its claim lease has expired, every dependency is `done`, its scope does not overlap an active task or open integration lease, and (when `allow_hotspot = true`) no other hotspot task holds an active lease. Rows are tagged `READY` or `EXPIRED-RECLAIMABLE` and include the segment and title.
 
+- `config` is printed only when the configuration is unusable, with the reason.
 - `recover` lists tasks whose checkout needs an operator before anyone can claim them, with the previous agent, fence, reason code and change counts.
 
 Rows in `lease`, `integrate`, `queue`, and `recover` are ordered by task id ascending. An empty section prints a single `(none)` row. State counts stay on one line even when every count is zero.
@@ -195,6 +273,9 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
 - `gc.rs`: Read-only eligibility evaluation and safe `--apply` pruning for merged `done` task worktrees.
 - `integration.rs`: Durable review leases, verification receipts, publication and recovery.
 - `integration_git.rs`: Candidate checkout verification and local Git publication.
+- `config.rs`: The `workctl.toml` format, its limits and the profile defaults. Parses text and touches nothing else.
+- `rules.rs`: Which configuration is in force: the recorded target branch, reading the committed copy, trust in commands, and `workctl config`.
+- `checks.rs`: Resolves and runs verification commands.
 - `db.rs`: SQLite WAL schema, task lifecycle, dependency checks, and append-only event log.
 - `checkout.rs`: Read-only identification and inspection of a task's Git worktree.
 - `lease.rs`: Claim identities, the lease file, the lease lock and the ordered claim and transfer sequence.
