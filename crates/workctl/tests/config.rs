@@ -990,6 +990,40 @@ fn programs_come_from_path_or_an_explicit_place_in_the_checkout() -> Result<()> 
     Ok(())
 }
 
+// @spec WCTL-LOCK-001
+#[test]
+fn exec_build_finds_the_same_programs_as_a_check() -> Result<()> {
+    let shop = Shop::with(GENERIC)?;
+    install_tool(&shop.repo, "lint", "planted")?;
+    install_tool(&shop.repo.join("scripts"), "local", "script")?;
+    let log = shop.log();
+    let log = log.to_string_lossy();
+    for (program, label) in [
+        ("lint", "tool"),
+        ("scripts/local", "script"),
+        ("./scripts/local", "script"),
+    ] {
+        shop.at(T0)
+            .ok(&["exec-build", "--", program, &log, program])?;
+        ensure!(
+            shop.logged().contains(&format!("{label} {program} ")),
+            "{program}: {}",
+            shop.logged()
+        );
+    }
+    ensure!(!shop.logged().contains("planted"), "{}", shop.logged());
+    shop.at(T0)
+        .refused(&["exec-build", "--", "no-such-tool"], &["no-such-tool"])?;
+
+    // Programs that already started keep working, and their exit status is passed on.
+    shop.at(T0).ok(&["exec-build", "--", "git", "--version"])?;
+    let refused = shop
+        .at(T0)
+        .run(&["exec-build", "--", "git", "rev-parse", "--verify", "gone"])?;
+    ensure!(refused.status.code() == Some(128), "{refused:?}");
+    Ok(())
+}
+
 /// Submits `files` for review and verifies them, ready to be published.
 fn verified(shop: &Shop, id: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
     shop.add(id, "**", false)?;
@@ -1188,9 +1222,8 @@ fn a_generic_repository_has_no_rust_steps_and_no_silent_ones() -> Result<()> {
     );
 
     // `exec-build` still serializes, and leaves the environment alone.
-    let tool = if cfg!(windows) { "lint.cmd" } else { "lint" };
     let status = command::at(Some(&shop.repo), WORKCTL)
-        .args(["exec-build", "--", tool])
+        .args(["exec-build", "--", "lint"])
         .arg(shop.log())
         .arg("ambient")
         .env("PATH", &shop.path)

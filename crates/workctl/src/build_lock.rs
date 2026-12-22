@@ -6,6 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use crate::build_target::{CARGO_TARGET_DIR_ENV, TargetResolutionPolicy, resolve_for_checkout};
+use crate::checks;
 use crate::config::Profile;
 use crate::git::spawn_inherited_with_env;
 
@@ -51,6 +52,11 @@ pub fn exec_with_build_lock(
         .iter()
         .map(|dir| (CARGO_TARGET_DIR_ENV, dir.as_os_str()))
         .collect();
+    let found = checks::find_command(program);
+    let program = found
+        .as_deref()
+        .and_then(Path::to_str)
+        .unwrap_or(program.as_str());
     let status = spawn_inherited_with_env(None, program, args, &envs)?;
     drop(lock_file);
     Ok(status.code().unwrap_or(1))

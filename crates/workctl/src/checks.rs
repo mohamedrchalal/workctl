@@ -47,6 +47,21 @@ pub fn run(root: &Path, check: &[String], cargo_target_dir: Option<&Path>) -> Re
     Ok(())
 }
 
+/// Finds the program that a check of the same name would run, for a command typed in the current
+/// directory. Windows itself completes a name only with `.exe`, which misses tools such as `npm`.
+/// Returns `None` if the system should look for the name as it is.
+// @spec WCTL-LOCK-001
+pub fn find_command(name: &str) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if name.contains(['/', '\\', ':']) {
+        find_file(&std::env::current_dir().ok()?.join(name))
+    } else {
+        find_on_path(name, std::env::var_os("PATH").as_deref())
+    }
+}
+
 /// Looks through absolute `PATH` entries only. An empty or relative entry means the current
 /// directory, which belongs to the candidate.
 fn find_on_path(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {

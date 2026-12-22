@@ -81,7 +81,7 @@
 - **WCTL-LEASE-005**: When a holder renews a lease that has already expired and has not been taken over, `workctl` shall renew it only if no dependency, scope or hotspot blocker exists at that moment.
 - **WCTL-LEASE-006**: When a task is added, `workctl` shall require an ID that is a safe single path segment and does not collide with another ID when compared without case. When an existing ledger holds an unsafe or colliding ID, claim and recovery shall fail closed.
 - **WCTL-SPEC-001**: When `spec-check` executes, `workctl` shall verify that every `// @spec <ID>` annotation in `crates/**/*.rs` resolves to a spec ID defined in `docs/intent/**/*-specs.md`, unless the configuration turns spec checks off (WCTL-CFG-010).
-- **WCTL-LOCK-001**: When `exec-build` runs a command, `workctl` shall hold an exclusive OS file lock on `<git-common-dir>/workctl-build.lock` for the command's duration.
+- **WCTL-LOCK-001**: When `exec-build` runs a command, `workctl` shall hold an exclusive OS file lock on `<git-common-dir>/workctl-build.lock` for the command's duration. On Windows it shall complete a program name with the same endings as a configured check (WCTL-CHECK-001), so `npm` finds `npm.cmd`.
 
 ## Recovering interrupted work
 
