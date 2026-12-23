@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 
+use crate::output::{complain, say};
+
 pub(super) mod data;
 pub(super) mod server;
 #[cfg(test)]
@@ -25,15 +27,15 @@ pub(super) fn serve(bind: SocketAddr) -> Result<()> {
     };
     let listener = TcpListener::bind(bind)?;
     let local = listener.local_addr()?;
-    println!("workctl dashboard http://{local}");
+    say!("workctl dashboard http://{local}")?;
     for connection in listener.incoming() {
         match connection {
             Ok(stream) => {
                 if let Err(error) = server::serve_connection(stream, local, &context) {
-                    eprintln!("dashboard request failed: {error}");
+                    complain!("dashboard request failed: {error}");
                 }
             }
-            Err(error) => eprintln!("dashboard connection error: {error}"),
+            Err(error) => complain!("dashboard connection error: {error}"),
         }
     }
     Ok(())

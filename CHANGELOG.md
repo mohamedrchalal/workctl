@@ -37,6 +37,11 @@
 - A failed claim no longer clears the previous owner. The ledger now changes last.
 - **Publishing could overwrite an ignored local file** when the candidate added the same name in another case, on disks that ignore case. It is now refused, as it already was for identical names.
 - **Unfinished work in a folder that Git cannot open was reported as clean**, for example past the path limit on Windows. `claim`, `recover --resume`, `integrate verify`, `integrate publish` and `gc-worktrees` now refuse or skip such a checkout and show Git's message. On Windows, `git config core.longpaths true` usually makes it readable.
+- **Every command crashed when its reader stopped early**, as in `workctl summary | head -1`, and returned 101 although its work was done. `init --target` could stop before it set the target. Commands now finish normally. A claim that cannot print its identity fails and says so.
+- `add` with an ID that exists showed a database error. It now says that the task exists.
+- On Windows, `claim` printed checkout paths with both `/` and `\`. New checkouts are recorded with `/`.
+- `integrate heartbeat` and `integrate release` printed nothing. They now confirm what they did.
+- `scripts/workctl` was not executable after a clone on Linux or macOS.
 - `exec-build -- npm` and other `.cmd` or `.bat` tools could not be started on Windows without their ending.
 - One unreadable worktree no longer stops `doctor` and `gc-worktrees` from reporting the others.
 

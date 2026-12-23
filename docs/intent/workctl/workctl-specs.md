@@ -83,6 +83,11 @@
 - **WCTL-SPEC-001**: When `spec-check` executes, `workctl` shall verify that every `// @spec <ID>` annotation in `crates/**/*.rs` resolves to a spec ID defined in `docs/intent/**/*-specs.md`, unless the configuration turns spec checks off (WCTL-CFG-010).
 - **WCTL-LOCK-001**: When `exec-build` runs a command, `workctl` shall hold an exclusive OS file lock on `<git-common-dir>/workctl-build.lock` for the command's duration. On Windows it shall complete a program name with the same endings as a configured check (WCTL-CHECK-001), so `npm` finds `npm.cmd`.
 
+## Command output
+
+- **WCTL-OUT-001**: When the reader of a command's output has gone, `workctl` shall finish the command's work and return the exit code it would have returned otherwise. When output fails for any other reason, such as a full disk, it shall report the failure.
+- **WCTL-OUT-002**: When a claim or transfer has committed but its identity could not be written, `workctl` shall fail, name the task and its new owner, and explain how to regain the task. The message shall not contain the identity.
+
 ## Recovering interrupted work
 
 - **WCTL-REC-001**: When `recover <ID> [--json]` runs without `--resume`, `workctl` shall report the previous owner, fence, expiry, expected and observed checkout and branch, HEAD, staged, unstaged, untracked and unmerged counts, lease file status, blockers, a state digest and a suggested action, without changing the ledger, index, working tree, lease file or refs. JSON output shall carry `schema_version`.

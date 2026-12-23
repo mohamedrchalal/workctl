@@ -15,6 +15,7 @@ mod git;
 mod integration;
 mod integration_git;
 mod lease;
+mod output;
 mod readiness;
 mod recovery;
 mod rules;
@@ -38,6 +39,7 @@ use crate::db::{
 };
 use crate::git::{git_common_dir, repo_root};
 use crate::lease::{ClaimIdentity, ClaimOutcome, claim_task};
+use crate::output::{complain, say};
 use crate::readiness::{ReadinessStatus, TaskReadiness};
 use crate::recovery::{ResumeRequest, SCHEMA_VERSION};
 use crate::rules::Rules;
@@ -339,28 +341,30 @@ fn run_integration(action: IntegrationCommand) -> Result<()> {
         } => {
             note_unlanded_file(&conn)?;
             let fence = integration::claim(&mut conn, &id, &agent, candidate.as_deref())?;
-            println!("Claimed review {id} (agent={agent}, fence={fence})");
+            say!("Claimed review {id} (agent={agent}, fence={fence})")?;
         }
-        IntegrationCommand::Status => println!("{}", integration::status(&conn)?),
+        IntegrationCommand::Status => say!("{}", integration::status(&conn)?)?,
         IntegrationCommand::Heartbeat(o) => {
             integration::heartbeat(&mut conn, &o.id, &o.agent, o.fence)?;
+            say!("Renewed review {} (agent={})", o.id, o.agent)?;
         }
         IntegrationCommand::Release(o) => {
             integration::release(&mut conn, &o.id, &o.agent, o.fence)?;
+            say!("Released review {}", o.id)?;
         }
         IntegrationCommand::Verify(o) => {
             match integration::verify(&mut conn, &o.id, &o.agent, o.fence)? {
-                Some(dir) => println!(
+                Some(dir) => say!(
                     "Verified candidate for {} (cargo_target_dir={})",
                     o.id,
                     dir.display()
-                ),
-                None => println!("Verified candidate for {}", o.id),
+                )?,
+                None => say!("Verified candidate for {}", o.id)?,
             }
         }
         IntegrationCommand::Publish(o) => {
             integration::publish(&mut conn, &o.id, &o.agent, o.fence)?;
-            println!("Published candidate for {}", o.id);
+            say!("Published candidate for {}", o.id)?;
         }
     }
     Ok(())
@@ -370,7 +374,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("workctl error: {err:#}");
+            complain!("workctl error: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -398,12 +402,12 @@ fn run() -> Result<ExitCode> {
         } => {
             let identity = identity.read()?;
             let exp = heartbeat_task(&mut open_initialized_db()?, &id, &agent, &identity)?;
-            println!("Renewed lease for {id} (agent={agent}, expires_epoch={exp})");
+            say!("Renewed lease for {id} (agent={agent}, expires_epoch={exp})")?;
         }
         Command::VerifyWrite { staged, identity } => {
             let conn = open_initialized_db()?;
             let count = verify_write(&conn, staged, identity.claim.as_deref())?;
-            println!("verify-write passed ({count} file(s) validated)");
+            say!("verify-write passed ({count} file(s) validated)")?;
         }
         Command::Finish {
             id,
@@ -419,20 +423,20 @@ fn run() -> Result<ExitCode> {
                 &identity,
                 &summary,
             )?;
-            println!("Marked {id} as in_review");
+            say!("Marked {id} as in_review")?;
         }
         Command::Reopen { id, reason } => {
             let mut conn = open_initialized_db()?;
             reopen_task(&mut conn, &id, &reason)?;
             if reason.trim().is_empty() {
-                println!("Reopened {id} to ready");
+                say!("Reopened {id} to ready")?;
             } else {
-                println!("Reopened {id} to ready (reason={reason})");
+                say!("Reopened {id} to ready (reason={reason})")?;
             }
         }
         Command::MarkDone { id } => {
             integration::mark_done(&mut open_initialized_db()?, &id)?;
-            println!("Marked {id} as done");
+            say!("Marked {id} as done")?;
         }
         Command::Integrate { action } => run_integration(action)?,
         Command::SpecCheck => run_spec_command()?,
@@ -448,7 +452,7 @@ fn run() -> Result<ExitCode> {
         }
         Command::GcWorktrees { apply } => {
             let report = gc::run_gc_worktrees(apply)?;
-            print!("{}", gc::format_gc_report(&report));
+            output::report(&gc::format_gc_report(&report))?;
         }
         Command::Doctor { json, strict } => {
             return run_doctor_command(json, strict);
@@ -462,13 +466,13 @@ fn run() -> Result<ExitCode> {
 fn run_init(target: Option<&str>) -> Result<()> {
     let common_dir = git_common_dir()?;
     let mut conn = open_initialized_db()?;
-    println!(
+    say!(
         "Initialized workctl DB at {}",
         common_dir.join("workctl.db").display()
-    );
+    )?;
     if let Some(branch) = target {
         rules::set_target(&mut conn, &common_dir, &repo_root()?, branch)?;
-        println!("Target branch: {branch}");
+        say!("Target branch: {branch}")?;
     }
     Ok(())
 }
@@ -478,7 +482,7 @@ fn run_init(target: Option<&str>) -> Result<()> {
 fn load_rules(conn: Option<&rusqlite::Connection>, root: &Path) -> Result<Rules> {
     let rules = rules::load(conn, root)?;
     if let Some(note) = rules::unlanded_note(&rules, root) {
-        eprintln!("{note}");
+        complain!("{note}");
     }
     Ok(rules)
 }
@@ -490,7 +494,7 @@ fn note_unlanded_file(conn: &rusqlite::Connection) -> Result<()> {
     if let Ok(rules) = rules::load(Some(conn), &root)
         && let Some(note) = rules::unlanded_note(&rules, &root)
     {
-        eprintln!("{note}");
+        complain!("{note}");
     }
     Ok(())
 }
@@ -502,24 +506,24 @@ fn run_config(check: bool, json: bool) -> Result<()> {
     if check {
         let config = rules::read_working_copy(&root)?
             .with_context(|| format!("this checkout has no `{CONFIG_FILE}`"))?;
-        println!(
+        say!(
             "`{CONFIG_FILE}` in this checkout is valid (profile {})",
             config.profile.as_str()
-        );
+        )?;
         let target = rules::target(conn.as_ref())?.branch;
         if let Some(named) = config.target_branch.filter(|named| *named != target) {
-            println!(
+            say!(
                 "It names `{named}` as the target, but workctl follows `{target}` until you run `workctl init --target`"
-            );
+            )?;
         }
         return Ok(());
     }
     let rules = load_rules(conn.as_ref(), &root)?;
     if json {
         let doc = rules::to_json(conn.as_ref(), &rules)?;
-        println!("{}", serde_json::to_string_pretty(&doc)?);
+        say!("{}", serde_json::to_string_pretty(&doc)?)?;
     } else {
-        print!("{}", rules::to_text(conn.as_ref(), &rules)?);
+        output::report(&rules::to_text(conn.as_ref(), &rules)?)?;
     }
     Ok(())
 }
@@ -529,14 +533,14 @@ fn run_trust(accept: Option<&str>, revoke: bool) -> Result<()> {
     let root = repo_root()?;
     if revoke {
         trust::revoke(&open_initialized_db()?)?;
-        println!("Approval withdrawn. Verification will not run repository commands");
+        say!("Approval withdrawn. Verification will not run repository commands")?;
     } else if let Some(digest) = accept {
         let count = trust::accept(&mut open_initialized_db()?, &root, digest)?;
-        println!("Approved {count} command(s) for this clone. Any change needs approval again");
+        say!("Approved {count} command(s) for this clone. Any change needs approval again")?;
     } else {
         let conn = open_db_readonly(&git_common_dir()?)?;
         let rules = load_rules(conn.as_ref(), &root)?;
-        print!("{}", trust::show(conn.as_ref(), &root, &rules)?);
+        output::report(&trust::show(conn.as_ref(), &root, &rules)?)?;
     }
     Ok(())
 }
@@ -556,7 +560,7 @@ fn run_spec_command() -> Result<()> {
         "spec-check is turned off by `spec_check = false` in `{CONFIG_FILE}`"
     );
     let verified = run_spec_check(&root)?;
-    println!("spec-check passed ({verified} @spec annotation(s) verified)");
+    say!("spec-check passed ({verified} @spec annotation(s) verified)")?;
     Ok(())
 }
 
@@ -570,7 +574,7 @@ fn run_add(args: AddArgs) -> Result<()> {
         allow_hotspot: args.hotspot,
     };
     add_task(&mut open_initialized_db()?, &spec)?;
-    println!("Added task {}", spec.id);
+    say!("Added task {}", spec.id)?;
     Ok(())
 }
 
@@ -604,18 +608,18 @@ fn run_recover(args: &RecoverArgs) -> Result<()> {
     }
     let report = recovery::inspect(&open_readonly_ledger()?, &repo_root()?, &args.id)?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        say!("{}", serde_json::to_string_pretty(&report)?)?;
     } else {
-        print!("{}", recovery::format_text(&report)?);
+        output::report(&recovery::format_text(&report)?)?;
     }
     Ok(())
 }
 
 /// Prints the only copy of the claim identity.
-// @spec WCTL-LEASE-004
+// @spec WCTL-LEASE-004, WCTL-OUT-002
 fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool) -> Result<()> {
     let lease = &outcome.lease;
-    if json {
+    let text = if json {
         let doc = serde_json::json!({
             "schema_version": SCHEMA_VERSION,
             "kind": kind,
@@ -627,21 +631,27 @@ fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool) -> 
             "worktree_path": outcome.worktree_path,
             "lease_expires_at": outcome.lease_expires_at,
         });
-        println!("{}", serde_json::to_string_pretty(&doc)?);
-        return Ok(());
-    }
-    println!(
-        "{verb} {} (agent={}, fence_token={}, branch={}, worktree={}, expires_epoch={})",
-        lease.task_id,
-        lease.agent,
-        lease.fence_token,
-        lease.branch,
-        outcome.worktree_path.display(),
-        outcome.lease_expires_at
-    );
-    println!("Your claim identity, shown once. heartbeat, verify-write and finish need it:");
-    println!("  WORKCTL_CLAIM={}", outcome.identity);
-    Ok(())
+        format!("{}\n", serde_json::to_string_pretty(&doc)?)
+    } else {
+        format!(
+            "{verb} {} (agent={}, fence_token={}, branch={}, worktree={}, expires_epoch={})\n\
+             Your claim identity, shown once. heartbeat, verify-write and finish need it:\n  \
+             WORKCTL_CLAIM={}\n",
+            lease.task_id,
+            lease.agent,
+            lease.fence_token,
+            lease.branch,
+            outcome.worktree_path.display(),
+            outcome.lease_expires_at,
+            outcome.identity
+        )
+    };
+    output::deliver(&text).with_context(|| {
+        format!(
+            "`{}` is claimed by `{}`, but its identity could not be printed and cannot be shown again; wait for the lease to expire, then run `workctl recover {}`",
+            lease.task_id, lease.agent, lease.task_id
+        )
+    })
 }
 
 fn open_initialized_db() -> Result<rusqlite::Connection> {
@@ -669,7 +679,7 @@ fn print_ready(include_all: bool, task_id: Option<&str>, json_output: bool) -> R
     } else {
         readiness::format_ready_text(&evaluations, include_all)?
     };
-    print!("{rendered}");
+    output::report(&rendered)?;
     Ok(())
 }
 
@@ -682,13 +692,13 @@ fn print_explain(id: &str, json_output: bool) -> Result<()> {
     } else {
         readiness::format_explain_text(&eval)?
     };
-    print!("{rendered}");
+    output::report(&rendered)?;
     Ok(())
 }
 
 fn print_summary() -> Result<()> {
     let conn = open_readonly_ledger()?;
-    print!("{}", summary::render(&conn, &repo_root()?)?);
+    output::report(&summary::render(&conn, &repo_root()?)?)?;
     Ok(())
 }
 
@@ -704,7 +714,7 @@ fn run_doctor_command(json_output: bool, strict: bool) -> Result<ExitCode> {
     } else {
         doctor::format_doctor_text(&report)?
     };
-    print!("{rendered}");
+    output::report(&rendered)?;
     if strict && report.error_count > 0 {
         return Ok(ExitCode::FAILURE);
     }
@@ -729,7 +739,7 @@ fn run_timeline_command(args: &TimelineArgs) -> Result<()> {
     } else {
         timeline::format_timeline_text(&report, args.stats)?
     };
-    print!("{rendered}");
+    output::report(&rendered)?;
     Ok(())
 }
 
@@ -746,7 +756,7 @@ fn print_status() -> Result<()> {
     let conn = open_initialized_db()?;
     let (_, tasks) = readiness::evaluate_queue(&conn, &repo_root()?)?;
     if tasks.is_empty() {
-        println!("No tasks registered.");
+        say!("No tasks registered.")?;
         return Ok(());
     }
     for task in tasks {
@@ -756,7 +766,7 @@ fn print_status() -> Result<()> {
             task.depends_on.join(",")
         };
         let hotspot = if task.allow_hotspot { "yes" } else { "no" };
-        println!(
+        say!(
             "{} | {:<9} | {:<9} | agent={:<10} | fence={} | {:<10} | hotspot={:<3} | deps={} | {}",
             task.id,
             task.state,
@@ -767,7 +777,7 @@ fn print_status() -> Result<()> {
             hotspot,
             deps,
             task.title
-        );
+        )?;
     }
     Ok(())
 }
@@ -775,32 +785,32 @@ fn print_status() -> Result<()> {
 fn print_context(id: &str) -> Result<()> {
     let conn = open_initialized_db()?;
     let (task, events) = get_task_context(&conn, id)?;
-    println!("Task: {} — {}", task.id, task.title);
-    println!("  segment:       {}", task.segment);
-    println!("  state:         {}", task.state);
-    println!("  allow_hotspot: {}", task.allow_hotspot);
-    println!("  scope_paths:   {}", task.scope_paths.join(", "));
-    println!(
+    say!("Task: {} — {}", task.id, task.title)?;
+    say!("  segment:       {}", task.segment)?;
+    say!("  state:         {}", task.state)?;
+    say!("  allow_hotspot: {}", task.allow_hotspot)?;
+    say!("  scope_paths:   {}", task.scope_paths.join(", "))?;
+    say!(
         "  depends_on:    {}",
         if task.depends_on.is_empty() {
             "-".to_owned()
         } else {
             task.depends_on.join(", ")
         }
-    );
-    println!("  agent:         {}", task.agent.as_deref().unwrap_or("-"));
-    println!("  fence_token:   {}", task.fence_token);
-    println!("  branch:        {}", task.branch.as_deref().unwrap_or("-"));
-    println!(
+    )?;
+    say!("  agent:         {}", task.agent.as_deref().unwrap_or("-"))?;
+    say!("  fence_token:   {}", task.fence_token)?;
+    say!("  branch:        {}", task.branch.as_deref().unwrap_or("-"))?;
+    say!(
         "  worktree_path: {}",
         task.worktree_path.as_deref().unwrap_or("-")
-    );
+    )?;
     if let Some(summary) = &task.summary {
-        println!("  summary:       {summary}");
+        say!("  summary:       {summary}")?;
     }
-    println!("Events ({}):", events.len());
+    say!("Events ({}):", events.len())?;
     for ev in events {
-        println!(
+        say!(
             "  #{} [{}] {} agent={} fence={} {}",
             ev.id,
             ev.created_at,
@@ -809,7 +819,7 @@ fn print_context(id: &str) -> Result<()> {
             ev.fence_token
                 .map_or_else(|| "-".to_owned(), |f| f.to_string()),
             ev.payload
-        );
+        )?;
     }
     Ok(())
 }
