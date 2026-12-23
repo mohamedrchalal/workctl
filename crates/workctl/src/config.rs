@@ -255,7 +255,18 @@ impl Config {
                 return None;
             }
         }
-        Some(path)
+        Some(with_plain_slashes(path))
+    }
+}
+
+/// Git prints `/` on Windows too, and `Path::push` adds `\`. A path with both is easy to misread
+/// in a shell. Verbatim paths (`\\?\`) are valid only with `\`.
+fn with_plain_slashes(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) if cfg!(windows) && !text.starts_with(r"\\?\") => {
+            PathBuf::from(text.replace('\\', "/"))
+        }
+        _ => path,
     }
 }
 

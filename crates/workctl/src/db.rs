@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -232,12 +232,16 @@ pub fn add_task(conn: &mut Connection, spec: &NewTaskSpec) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let clash: Option<String> = tx
         .query_row(
-            "SELECT id FROM tasks WHERE id <> ?1 AND lower(id) = lower(?1) LIMIT 1",
+            "SELECT id FROM tasks WHERE lower(id) = lower(?1) ORDER BY id <> ?1 LIMIT 1",
             params![spec.id],
             |row| row.get(0),
         )
         .optional()?;
     if let Some(other) = clash {
+        ensure!(
+            other != spec.id,
+            "task `{other}` already exists; choose another ID"
+        );
         bail!(
             "task ID `{}` differs from `{other}` only by case; both would use the same checkout",
             spec.id
