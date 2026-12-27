@@ -82,6 +82,16 @@ mod tests {
         for wrong in [None, Some(""), Some("r1-ac"), Some("r2-ab")] {
             assert!(arg(wrong).check(&conn, "T-1").is_err(), "{wrong:?}");
         }
+        // An older version claimed the review again and left the earlier identity in the row.
+        for fence in [2, 11] {
+            conn.execute("UPDATE integration_leases SET fence = ?1", [fence])?;
+            assert!(!arg(Some("r1-ab")).check(&conn, "T-1")?, "{fence}");
+        }
+        conn.execute(
+            "UPDATE integration_leases SET fence = 1, review_token = 'r11-ab'",
+            [],
+        )?;
+        assert!(!arg(Some("r11-ab")).check(&conn, "T-1")?);
         Ok(())
     }
 }

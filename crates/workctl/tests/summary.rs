@@ -2,12 +2,13 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 
@@ -37,9 +38,7 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
 }
 
 fn temp_repo(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root = std::env::temp_dir().join(format!("workctl-summary-{}-{stamp}", std::process::id()));
-    fs::create_dir(&root)?;
+    let root = folder::create("workctl-summary")?;
     let repo = root.join("repo");
     fs::create_dir(&repo)?;
     ok(&repo, "git", &["init", "-b", "main"])?;

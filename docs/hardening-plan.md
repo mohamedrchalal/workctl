@@ -84,7 +84,7 @@ File names without a folder are in `crates/workctl/src`, and `tests/` and `examp
 
 | Task | New requirements | Changed requirements |
 | --- | --- | --- |
-| HARD-SEAMS | WCTL-VER-001, WCTL-CFG-011 and WCTL-CFG-012 (reading and showing the settings), WCTL-SELF-002 | WCTL-CFG-001 |
+| HARD-SEAMS | WCTL-VER-001, WCTL-CFG-011 and WCTL-CFG-012 (reading and showing the settings), WCTL-SELF-002 | WCTL-CFG-001, WCTL-SCOPE-002 |
 | HARD-REVIEW | WCTL-INT-005 to WCTL-INT-012 | WCTL-INT-001, WCTL-INT-003, WCTL-INT-004 |
 | HARD-LEDGER | WCTL-HAND-001 to WCTL-HAND-004, WCTL-VER-002, WCTL-VER-003 | WCTL-LEASE-003, WCTL-LEASE-005 |
 | HARD-CLAIM | WCTL-LEASE-007, WCTL-READY-004 | WCTL-SUM-001 |
@@ -98,11 +98,11 @@ File names without a folder are in `crates/workctl/src`, and `tests/` and `examp
 
 | Task | Prepared for it |
 | --- | --- |
-| HARD-REVIEW | `scope::violations(task, rules, paths)` returns `Violation::Protected` or `OutOfScope` for each path. `integration_cli.rs` has the options. `integration_identity.rs` reads `--review` and compares it with the column `review_token`, which nothing fills yet. `Config::self_review` and `Config::disposable_files` exist, and `scope::is_in_scope` matches a path with such a list. |
+| HARD-REVIEW | `scope::violations(task, rules, paths)` returns `Violation::Protected` or `OutOfScope` for each path. `integration_cli.rs` has the options. `integration_identity.rs` reads `--review` and compares it with the column `review_token`, which nothing fills yet. `Config::self_review` and `Config::disposable_files` exist, and `scope::is_in_scope` matches a path with such a list. Both functions take a path exactly as Git reports it with `-z`, so do not trim or rewrite it first. |
 | HARD-LEDGER | `handoff.rs` has `finish`, `reopen` and their options. `ReviewArg::check` returns `false` for a review without an identity. `readiness::load_open_integration_leases` finds a live review. `RepoLayout::discover` and `inspect` describe a checkout, with its changes in `Checkout::files`. `open_db` and `open_db_readonly` are the only places that open a ledger, and `LEDGER_FORMAT` is the number. |
 | HARD-CLAIM | `lease.rs` has `claim` with `--adopt-branch`, and `print_outcome`, which `recover` uses too. The closure that `lease::transfer` gives to `commit_grant` observes the checkout again, so an adopted branch can be left out of the observation without a change in `db.rs`. `Transfer::detail` adds fields to `task_claimed`. |
-| HARD-GC | `gc.rs` has the options and writes its own `worktree_gc` event. `LeaseLock::acquire` takes the lock. |
-| HARD-SCOPE | `scope::read_scopes` gets the text of `--scope` as it was typed, and `add_task` calls `check_scopes` with the result. `ClaimRules::protects` is the only place that compares protected files. |
+| HARD-GC | `gc.rs` has the options and writes its own `worktree_gc` event. `LeaseLock::acquire` takes the lock. `scope::is_in_scope` matches a path with `disposable_files`. It wants `/` between folders and none at the end, which `git ls-files --directory` adds. |
+| HARD-SCOPE | `scope::read_scopes` gets the text of `--scope` as it was typed, and `add_task` calls `check_scopes` with the result. `ClaimRules::protects` is the only place that compares protected files. `is_in_scope` and `matches_glob` already take the path literally and normalize only the glob (WCTL-SCOPE-002). HARD-REVIEW relies on that, so it must stay when letter case is added. |
 | HARD-UPDATE | `version --json` prints `version` and `ledger_format`. `main.rs` calls `update::run_automatic` after `init` and `finish`. |
 | HARD-SETUP | `setup.rs` has all of `init`. `hook.rs` has `verify-write` and decides before it calls `db::verify_write`. |
 
@@ -112,5 +112,5 @@ Nobody changes these while the seven tasks run: `main.rs`, `tasks.rs`, `version.
 
 - A function that another module calls keeps its name, its arguments and its meaning. Add a new one instead. This matters for `checkout.rs` (`RepoLayout`, `Checkout`), `gc.rs` (`list_worktrees`, `same_path`, `is_worktree_clean_except_lease`), `readiness.rs`, `lease.rs`, `setup.rs` (`require_commit`, `ignore_lease_files`), `db.rs`, `scope.rs`, `config.rs` and `ReviewArg`.
 - New notes and warnings of commands that succeed go to standard output. `tests/output.rs` requires standard error to stay empty.
-- New integration tests start programs through `tests/support/command.rs`. A suite that works with a claimed review calls `review::lend` from `tests/support/review.rs`, which supplies the review identity from the ledger.
+- New integration tests start programs through `tests/support/command.rs` and get their temporary directory from `tests/support/folder.rs`. A suite that works with a claimed review calls `review::lend` from `tests/support/review.rs`, which supplies the review identity from the ledger.
 - Every fixture commits before `finish`. A test about something else passes the matching override.

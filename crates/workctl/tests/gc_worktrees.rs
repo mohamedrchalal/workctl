@@ -2,6 +2,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/identity.rs"]
 mod identity;
 #[path = "support/unreadable.rs"]
@@ -11,7 +13,6 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
@@ -58,9 +59,7 @@ fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
 }
 
 fn temp_repo(ignore_lease_file: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root = std::env::temp_dir().join(format!("workctl-gc-{}-{stamp}", std::process::id()));
-    fs::create_dir(&root)?;
+    let root = folder::create("workctl-gc")?;
     let repo = root.join("repo");
     fs::create_dir(&repo)?;
     ok(&repo, "git", &["init", "-b", "main"])?;

@@ -3,13 +3,14 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/review.rs"]
 mod review;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
@@ -73,10 +74,7 @@ fn refused(dir: &Path, claim: Option<&str>, args: &[&str], part: &str) -> Result
 
 impl Bench {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("workctl smoke {}-{stamp}", std::process::id()));
-        fs::create_dir(&root)?;
+        let root = folder::create("workctl smoke")?;
         let bench = Self {
             repo: root.join("repo"),
             root,
@@ -231,7 +229,9 @@ fn a_release_build_ignores_the_fixture_clock_and_fault_points() -> Result<()> {
     ensure!(out.status.success(), "{out:?}");
     let doc: Value = serde_json::from_slice(&out.stdout)?;
     let expires = doc["lease_expires_at"].as_u64().context("expiry")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
     ensure!(
         expires > now,
         "the lease expires at {expires}, now is {now}"

@@ -236,7 +236,7 @@ Publication admits a verified live lease under a SQLite writer lock. A local Git
 
 `verify-write` runs in the author's checkout and can be skipped. The review is the last place where the scope can be enforced, so `verify` compares the trees of the pinned base and the pinned candidate, and `publish` compares them again. The base is the current target, so work that has already landed is not counted.
 
-Both use `scope::violations`, the function behind `verify-write`, with the protected files in force at the pinned base. It returns a `Violation` for each path: `Protected`, which nothing overrides, or `OutOfScope`, which the reviewer can accept with a reason. The accepted paths are stored with the review and `publish` accepts no others.
+Both use `scope::violations`, the function behind `verify-write`, with the protected files in force at the pinned base. It compares each path exactly as Git reports it and normalizes only the globs. Trimming a path or turning `\` into `/` would accept a file from a folder that only looks like the right one. It returns a `Violation` for each path: `Protected`, which nothing overrides, or `OutOfScope`, which the reviewer can accept with a reason. The accepted paths are stored with the review and `publish` accepts no others.
 
 `mark-done` is used after somebody merged by hand. It cannot refuse what has already landed, so it reports and records.
 
@@ -369,17 +369,33 @@ The installers put the binary in a directory of its own with an `update.json`. T
 
 - **Source.** One request for `SHA256SUMS` of the latest release gives both the version and the checksum. The binary is then fetched by version, so both come from the same release. `curl` does the transfer. If it fails, the GitHub CLI is tried, because only a login can read a private repository. workctl itself contains no network code and stores no credentials.
 - **Order.** Download to `workctl-new-<pid>`, check the signature of `SHA256SUMS`, compare the SHA-256, start the binary with `--version`, then swap. Every step before the swap leaves the installed binary alone.
-- **Swap.** On Unix the current binary gets a second name and is then replaced in one step. Windows cannot replace a running program but can rename it, so there is a moment without a `workctl.exe`. If the second rename fails, the first is undone. The copy that was `workctl-previous` is not deleted first. It is moved aside as `workctl-older` and deleted last.
+- **Swap.** The copy that was `workctl-previous` is not deleted first. It is moved aside as `workctl-older` and deleted last. In between, the two systems differ:
+
+  | Step | Linux and macOS | Windows |
+  | --- | --- | --- |
+  | 1 | `workctl-previous` is renamed to `workctl-older`, if it exists. | The same. |
+  | 2 | `workctl` gets `workctl-previous` as a second name (a hard link). | `workctl` is renamed to `workctl-previous`. |
+  | 3 | `workctl-new-<pid>` is renamed over `workctl`, in one step. | `workctl-new-<pid>` is renamed to `workctl`. |
+  | 4 | `workctl-older` is deleted. | The same. |
+
+  Windows cannot replace a running program but can rename it, so it has no `workctl.exe` between steps 2 and 3. On Unix there always is one, but after step 2 all three files exist although the new binary is not in place. If step 2 or 3 fails, the steps before it are undone in reverse order.
 - **Series.** Binaries of one series can share a ledger. Automatic updates never leave it, because other agents may still hold claims made by the old version.
-- **Repair.** Every `update` action looks at the files first and finishes or undoes an interrupted swap:
+- **Repair.** Every `update` action, and an automatic update before it swaps, looks at the files first and finishes or undoes an interrupted swap. *Same* and *different* refer to the content of `workctl` and `workctl-previous`:
 
   | Files found | Meaning | Repair |
   | --- | --- | --- |
-  | `workctl`, `workctl-previous` | No swap is open. | none |
-  | `workctl`, `workctl-older` | It stopped after moving the previous copy aside. | `workctl-older` becomes `workctl-previous`. |
-  | `workctl-previous`, `workctl-older` | It stopped between the two renames. | `workctl-previous` becomes `workctl`, `workctl-older` becomes `workctl-previous`. |
+  | `workctl` only | Nothing was replaced yet. | none |
+  | `workctl`, `workctl-previous`, different | No swap is open. | none |
+  | `workctl`, `workctl-previous`, same | Unix, first update: it stopped after step 2. | `workctl-previous` is removed. |
+  | `workctl`, `workctl-older` | It stopped after step 1. | `workctl-older` becomes `workctl-previous`. |
+  | `workctl-previous`, `workctl-older` | Windows: it stopped after step 2. | `workctl-previous` becomes `workctl`, `workctl-older` becomes `workctl-previous`. |
   | `workctl-previous` only | The same, on the first update or with an older version. | `workctl-previous` becomes `workctl`. |
-  | all three | The new copy is in place. | `workctl-older` is deleted. |
+  | all three, different | The new copy is in place. It stopped after step 3. | `workctl-older` is deleted. |
+  | all three, same | Unix: it stopped after step 2, so the new copy is not in place. | `workctl-previous` is removed, then `workctl-older` becomes `workctl-previous`. |
+
+  Without the last row the repair would delete the only copy of the earlier version and leave a `workctl-previous` that is no way back. The content decides, not the file number: the rule is then the same on every system and can be tested on all of them, and a previous copy that equals the current one is never worth keeping. Each repair passes only through states in this table, so it can be interrupted too.
+
+  The repair holds `update.lock`, because an update that is under way looks like an interrupted one. `--check` works without the lock, so it repairs only if it gets it.
 
   On Windows there is no `workctl.exe` in two of these cases, so the person starts `workctl-previous` and that copy does the repair.
 - **Signatures.** The checksum comes from the same place as the binary. It catches damage and mix-ups, not a compromised release. A minisign signature by a key that is kept off GitHub closes that gap. The public key is compiled in from `crates/workctl/release-key.pub`. The file is empty until the owner creates a key. Without a key, updates run when a person asks for them and say what was checked, and automatic ones stay off.

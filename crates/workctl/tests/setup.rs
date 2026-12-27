@@ -2,11 +2,12 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, ensure};
 
@@ -30,14 +31,11 @@ fn text(bytes: &[u8]) -> String {
 
 impl Place {
     fn new(identity: bool) -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("workctl setup {}-{stamp}", std::process::id()));
+        let root = folder::create("workctl setup")?;
         let place = Self {
             dir: root.join("shop"),
             root,
         };
-        fs::create_dir(&place.root)?;
         fs::create_dir(&place.dir)?;
         let user = if identity {
             "[user]\n\tname = Setup test\n\temail = setup@example.invalid\n"

@@ -3,11 +3,12 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -45,11 +46,8 @@ fn hash(bytes: &[u8]) -> String {
 impl Shelf {
     /// Copies the binary under test into an install directory, as the installer would.
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         // The path becomes part of a URL, so it has no spaces.
-        let root =
-            std::env::temp_dir().join(format!("workctl-update-{}-{stamp}", std::process::id()));
-        fs::create_dir(&root)?;
+        let root = folder::create("workctl-update")?;
         let shelf = Self { root };
         fs::create_dir(shelf.root.join("bin"))?;
         fs::copy(WORKCTL, shelf.bin("workctl"))?;

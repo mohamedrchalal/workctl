@@ -1494,6 +1494,13 @@ fn a_write_check_sees_both_sides_of_a_rename_type_changes_and_unusual_names() ->
     ensure!(error.contains("other/notes.txt"), "{error}");
     git(&tree, &["reset", "-q", "--hard"])?;
 
+    // A space in front makes it another folder.
+    write(&tree.join(" demo/notes.txt"), b"elsewhere")?;
+    git(&tree, &["add", " demo"])?;
+    let error = check.refused(&["verify-write"])?;
+    ensure!(error.contains("` demo/notes.txt`"), "{error}");
+    git(&tree, &["reset", "-q", "--hard"])?;
+
     write(&tree.join("demo/caf\u{e9} menu.txt"), b"ok")?;
     git(&tree, &["add", "demo"])?;
     check.ok(&["verify-write"])?;

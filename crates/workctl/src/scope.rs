@@ -61,12 +61,12 @@ pub fn parse_scope_csv(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Returns `true` if `path` matches at least one glob in `scopes`.
+/// Returns `true` if `path` matches at least one glob in `scopes`. The path is taken literally, as
+/// Git reports it (see [`matches_glob`]).
 // @spec WCTL-SCOPE-002
 #[must_use]
 pub fn is_in_scope(path: &str, scopes: &[String]) -> bool {
-    let norm = normalize_path(path);
-    scopes.iter().any(|scope| matches_glob(scope, &norm))
+    scopes.iter().any(|scope| matches_glob(scope, path))
 }
 
 /// Reads the scopes given to `add`. The text is checked as it was typed, because normalizing it
@@ -148,16 +148,18 @@ pub fn find_all_scope_overlaps(left: &[String], right: &[String]) -> Vec<(String
 }
 
 /// Returns `true` if `path` matches `pattern` (`**`, `*`, `?`, literal segments).
+///
+/// Only the pattern is normalized, because a person typed it. ` docs/a` is not in `docs`, and outside
+/// Windows `docs\a` is one file name, so changing the path would accept files from elsewhere.
 // @spec WCTL-SCOPE-002
 #[must_use]
 pub fn matches_glob(pattern: &str, path: &str) -> bool {
     let norm_pat = normalize_path(pattern);
-    let norm_path = normalize_path(path);
     let pat_tokens = tokenize(&norm_pat);
-    let path_segs: Vec<&str> = if norm_path.is_empty() {
+    let path_segs: Vec<&str> = if path.is_empty() {
         Vec::new()
     } else {
-        norm_path.split('/').collect()
+        path.split('/').collect()
     };
     let mut memo = vec![vec![None; path_segs.len() + 1]; pat_tokens.len() + 1];
     match_tokens(&pat_tokens, &path_segs, 0, 0, &mut memo)
@@ -305,6 +307,8 @@ fn chars_overlap(
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
 
     // @spec WCTL-SCOPE-001
@@ -338,8 +342,8 @@ mod tests {
     fn normalizes_windows_separators_for_overlap() {
         assert!(globs_overlap(r"crates\canon\**", "crates/canon/src/lib.rs"));
         assert!(matches_glob(
-            "crates/canon/**",
-            r".\crates\canon\src\lib.rs"
+            r".\crates\canon\**",
+            "crates/canon/src/lib.rs"
         ));
     }
 
@@ -351,6 +355,52 @@ mod tests {
         assert!(is_in_scope("docs/intent/judge/judge-specs.md", &scopes));
         assert!(!is_in_scope("crates/writer/src/lib.rs", &scopes));
         assert!(!is_in_scope("Cargo.toml", &scopes));
+    }
+
+    // @spec WCTL-SCOPE-002, WCTL-INT-005
+    #[test]
+    fn changed_paths_are_compared_as_git_reports_them() -> Result<()> {
+        let conn = rusqlite::Connection::open_in_memory()?;
+        crate::db::init_schema(&conn)?;
+        let scopes = serde_json::to_string(&parse_scope_csv(r" .\docs\**, notes.txt"))?;
+        conn.execute(
+            "INSERT INTO tasks
+             (id, segment, title, state, scope_paths, depends_on, created_at, updated_at)
+             VALUES ('T-1', 's', 't', 'claimed', ?1, '[]', 1, 1)",
+            [scopes],
+        )?;
+        let task = crate::db::fetch_task(&conn, "T-1")?.context("the task was just added")?;
+        let rules = ClaimRules::builtin();
+        let of = |path: &str| violations(&task, &rules, &[path.to_owned()]);
+        for inside in [
+            "docs/a",
+            "docs/ a b ",
+            "docs/a\nb",
+            r"docs/a\b",
+            "notes.txt",
+        ] {
+            assert_eq!(of(inside), Vec::new(), "{inside:?}");
+        }
+        // Each is another file than the one it resembles, and none of them is protected.
+        for outside in [
+            " docs/a",
+            "docs /a",
+            r"docs\a",
+            "./docs/a",
+            " notes.txt",
+            "notes.txt ",
+            "notes.txt\n",
+            " Cargo.toml",
+        ] {
+            let expected = vec![Violation::OutOfScope(outside.to_owned())];
+            assert_eq!(of(outside), expected, "{outside:?}");
+        }
+        let both = vec![
+            Violation::Protected("Cargo.toml".to_owned()),
+            Violation::OutOfScope("Cargo.toml".to_owned()),
+        ];
+        assert_eq!(of("Cargo.toml"), both);
+        Ok(())
     }
 
     // @spec WCTL-HOTSPOT-001
