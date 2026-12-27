@@ -4,7 +4,7 @@ const $ = (id) => document.getElementById(id);
 const state = { data: null, view: "board", query: "", segment: "", status: "", eventType: "", showDone: false,
   openTask: null, detailSignature: "", fetchedAt: 0, clockOffset: 0, fetching: false, lastFocus: null, lastFocusKey: null };
 const labels = { ready: "Queued", claimed: "In progress", in_review: "In review", done: "Done", blocked: "Blocked" };
-const viewLabels = { board: ["Task board", "All tasks"],
+const viewLabels = { flow: ["Agent flow", "Assignments"], board: ["Task board", "All tasks"],
   agents: ["Agents & locks", "Assignments"], activity: ["Activity", "Recent activity"] };
 
 function node(tag, className, text) {
@@ -65,7 +65,7 @@ function integrationWarning(row) {
   return "";
 }
 function attention(task) {
-  return !!task.expired || task.state === "blocked" || (task.blockers || []).length > 0 ||
+  return !!question(task) || !!task.expired || task.state === "blocked" || (task.blockers || []).length > 0 ||
     integrationsFor(task).some((row) => integrationWarning(row));
 }
 function avatar(agent) {
@@ -256,21 +256,33 @@ function renderMetrics() {
   $("hint-attention").textContent = recover ? recover + (recover === 1 ? " task needs" : " tasks need") + " recovery · inspect before claiming" : expired ? expired + (expired === 1 ? " expired task lease" : " expired task leases") + " · inspect blockers" : needs.length ? "Dependencies, scope or review leases" : "No blockers or expired assignments";
 }
 function render() {
+  const flow = state.view === "flow";
+  $("flow-view").hidden = !flow || !state.data;
+  $("flow-tools").hidden = $("flow-stats").hidden = !flow || !state.data;
+  $("metrics").hidden = flow || !state.data;
+  document.querySelector(".work-panel").hidden = flow && !!state.data;
+  document.querySelector(".panel-toolbar").hidden = !state.data;
   if (!state.data) return;
   renderMetrics();
   const focused = document.activeElement?.dataset.focus;
   const taskList = state.data.tasks || [], tasks = taskList.filter(matching);
   const heading = viewLabels[state.view];
+  document.title = heading[0] + (demo ? " · Demo" : "") + " · workctl";
   $("page-title").textContent = heading[0]; $("section-title").textContent = heading[1];
   $("result-count").textContent = tasks.length;
   document.querySelectorAll("[data-view]").forEach((link) => { const active = link.dataset.view === state.view; link.classList.toggle("active", active); if (active) link.setAttribute("aria-current", "page"); else link.removeAttribute("aria-current"); });
+  if (flow) {
+    renderFlow(taskList);
+    if (focused && !document.querySelector("dialog[open]")) [...$("flow-view").querySelectorAll("[data-focus]")].find(el=>el.dataset.focus===focused)?.focus({preventScroll:true});
+    return;
+  }
   $("status-filter").hidden = state.view === "activity"; $("event-filter").hidden = state.view !== "activity";
   options($("segment"), [...new Set(taskList.map((t) => t.segment))].sort(), state.segment, "All segments");
   options($("event-type"), [...new Set((state.data.events || []).map((e) => e.event_type))].sort(), state.eventType, "All event types");
   $("clear-filters").hidden = !(state.query || state.segment || state.status || state.eventType);
   const content = $("content"); content.className = ""; content.setAttribute("aria-live", "off");
   content.replaceChildren(state.view === "board" ? renderBoard(tasks) : state.view === "agents" ? assignments(tasks) : activity(tasks));
-  if (focused) [...content.querySelectorAll("[data-focus]")].find((item) => item.dataset.focus === focused)?.focus({ preventScroll: true });
+  if (focused && !document.querySelector("dialog[open]")) [...content.querySelectorAll("[data-focus]")].find((item) => item.dataset.focus === focused)?.focus({ preventScroll: true });
 }
 function field(list, title, value, mono) {
   list.append(node("dt", "", title));
@@ -289,6 +301,10 @@ function renderDetail(detail) {
   body.append(badges);
   const title = node("h2", "detail-title", task.title); title.id = "detail-title"; body.append(title);
   $("detail-kicker").textContent = task.id + " / TASK DETAILS";
+  if (question(task)) {
+    const prompt = section(body,"Needs input");
+    prompt.append(node("p","detail-summary",question(task)),button(demo?"Reply":"Draft reply","primary",()=>replyTo(task)));
+  }
   const list = node("dl", "detail-grid");
   field(list, "Author", task.agent || "Unassigned");
   field(list, "Task fence", task.fence_token);
@@ -335,6 +351,7 @@ function renderDetail(detail) {
   if (focused) [...body.querySelectorAll("[data-focus]")].find((item) => item.dataset.focus === focused)?.focus({ preventScroll: true });
 }
 async function jsonRequest(url) {
+  if (demo) return scenario.request(url);
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 8000);
   try {
     const response = await fetch(url, { signal: controller.signal, cache: "no-store", headers: { Accept: "application/json" } });
@@ -371,7 +388,8 @@ function openTask(id) {
 }
 function showNotice(text, error) { $("notice").textContent = text; $("notice").classList.toggle("error", !!error); $("notice").hidden = !text; }
 function connection(live) {
-  $("connection-text").textContent = live ? "Live" : state.data ? "Stale" : "Offline";
+  document.body.classList.toggle("stale",!live);
+  $("connection-text").textContent = live ? (demo ? "Demo" : "Live") : state.data ? "Stale" : "Offline";
   document.querySelectorAll(".connection-dot").forEach((dot) => { dot.classList.toggle("live", live); dot.classList.toggle("stale", !live && !!state.data); });
 }
 async function refresh() {
@@ -382,10 +400,11 @@ async function refresh() {
     state.data = data; state.clockOffset = Number(data.now_epoch) - Date.now() / 1000; state.fetchedAt = Date.now();
     const repository = data.repository || {};
     $("repo-name").textContent = repository.name || "Repository";
-    $("workspace-name").textContent = repository.name || "Repository";
+
     $("repository-path").textContent = repository.path || "";
-    $("main-ref").textContent = (repository.target_branch || "main") + " · " + (repository.main_oid ? repository.main_oid.slice(0, 7) : "unavailable");
+    $("main-ref").textContent = repository.target_branch || "";
     $("updated").textContent = "Updated just now";
+    $("main-ref").title = repository.main_oid || "";
     connection(true); showNotice(""); render(); await refreshDetail(false);
   } catch (error) {
     connection(false);
@@ -395,7 +414,8 @@ async function refresh() {
 }
 function switchView() {
   const view = location.hash.slice(1);
-  state.view = viewLabels[view] ? view : "board";
+  state.view = Object.hasOwn(viewLabels,view) ? view : "flow";
+  if(state.view!=="flow") expandMap(false);
   window.scrollTo({ top: 0 });
   render();
 }
@@ -403,7 +423,7 @@ function clearFilters() {
   state.query = ""; state.segment = ""; state.status = ""; state.eventType = "";
   $("search").value = ""; $("segment").value = ""; $("status").value = ""; $("event-type").value = ""; render();
 }
-$("refresh").addEventListener("click", refresh);
+$("refresh").addEventListener("click", () => demo ? location.reload() : refresh());
 $("search").addEventListener("input", (event) => { state.query = event.target.value; render(); });
 $("segment").addEventListener("change", (event) => { state.segment = event.target.value; render(); });
 $("status").addEventListener("change", (event) => { state.status = event.target.value; render(); });
@@ -429,6 +449,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) refr
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 setInterval(() => {
   if (document.hidden) return;
+  document.querySelectorAll("[data-time]").forEach(el => el.textContent=relative(el.dataset.time));
   document.querySelectorAll("[data-expiry]").forEach(updateLease);
   if (state.fetchedAt) {
     const age = Math.floor((Date.now() - state.fetchedAt) / 1000);
@@ -436,5 +457,6 @@ setInterval(() => {
     if (age > 15) { connection(false); if ($("notice").hidden) showNotice("Snapshot is stale. Waiting for a successful refresh."); }
   }
 }, 1000);
+initFlow();
 switchView();
 refresh();

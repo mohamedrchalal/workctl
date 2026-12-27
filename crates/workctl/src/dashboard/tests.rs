@@ -351,6 +351,28 @@ fn historical_queue_and_encoded_task_details_preserve_all_ledger_rows() -> Resul
 
 // @spec WCTL-DASH-002
 #[test]
+fn dashboard_demo_and_map_assets_work_without_a_ledger() -> Result<()> {
+    let (_fixture, ctx) = context()?;
+    for target in [
+        "/",
+        "/?demo",
+        "/flow.js",
+        "/demo.js",
+        "/tokens.css",
+        "/flow.css",
+        "/favicon.svg",
+        "/fonts/instrument-sans-latin-400-normal.woff2",
+    ] {
+        let response = request(&ctx, "GET", target, "127.0.0.1:43199", None)?;
+        assert_eq!(response.status, 200, "{target}");
+        assert!(!response.body.is_empty());
+    }
+    assert!(!ctx.common_dir.join("workctl.db").exists());
+    Ok(())
+}
+
+// @spec WCTL-DASH-002
+#[test]
 fn dashboard_missing_queue_is_empty_and_requests_cannot_mutate_it() -> Result<()> {
     let (_fixture, ctx) = context()?;
     let state = request(&ctx, "GET", "/api/state", "127.0.0.1:43199", None)?;

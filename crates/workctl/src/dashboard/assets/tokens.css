@@ -1,0 +1,123 @@
+/* Chiaroscuro Telemetry: generated from tokens.json by build-tokens.mjs. Do not edit. */
+:root, [data-theme="dark"] {
+  --surface-abyss: #07060b;
+  --surface-canvas: #111018;
+  --surface-card: #1a1824;
+  --surface-elevated: #262335;
+  --surface-pressed: #37334c;
+  --surface-scrim: rgba(7, 6, 11, 0.76);
+  --surface-light-band: #ffffff;
+  --primary: #3cffd0;
+  --on-primary: var(--surface-abyss);
+  --secondary: #966cf7;
+  --on-secondary: var(--surface-abyss);
+  --focus-ring: var(--secondary);
+  --text-ink: #ffffff;
+  --text-body: #a39eb8;
+  --text-muted: #8e88a7;
+  --text-disabled: #6e6885;
+  --band-ink: var(--surface-abyss);
+  --band-text-muted: #5e5873;
+  --border-hairline-dark: rgba(255, 255, 255, 0.10);
+  --border-hairline-light: #e5e5e5;
+  --border-card: var(--surface-card);
+  --border-input: var(--text-muted);
+  --signal-alert: #ff7a59;
+  --band-signal-alert: #b8360a;
+  --band-focus-ring: var(--secondary);
+  --text-label: #c3c3c4;
+  --kind-mint: var(--primary);
+  --kind-violet: var(--secondary);
+  --kind-blue: #6cb6ff;
+  --kind-amber: #ffd166;
+  --kind-pink: #ff8ad0;
+  --kind-grey: #c9c5d9;
+  --voice-1: #182435;
+  --voice-2: #12281d;
+  --voice-3: #2e1b3c;
+  --voice-4: #2e2115;
+  --voice-5: #1e2511;
+  --voice-6: #3a1a22;
+  --die-lit: #57516f;
+  --die-face: #3d3854;
+  --die-shade: #2a263d;
+  --die-deep: #1d1a2c;
+}
+[data-theme="contrast"] {
+  --secondary: #b9a2fb;
+  --text-body: #c9c5d9;
+  --text-muted: #bdb8d0;
+  --band-text-muted: #433e57;
+  --border-hairline-dark: #8a849f;
+  --border-hairline-light: #8a849f;
+  --border-card: #8a849f;
+  --signal-alert: #ff9e80;
+  --band-signal-alert: #9a3412;
+  --band-focus-ring: #5b21b6;
+  --text-label: #dedde6;
+}
+:root {
+  --space-2: 8px;
+  --space-4: 16px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-24: 96px;
+  --space-32: 128px;
+  --space-1: 4px;
+  --space-3: 12px;
+  --space-6: 24px;
+  --radius-none: 0;
+  --radius-pill: 9999px;
+  --size-cta: 54px;
+  --size-cta-pad: 36px;
+  --size-measure: 65ch;
+  --size-hairline: 1px;
+  --size-badge: 24px;
+  --size-input: 54px;
+  --size-nav: 72px;
+  --size-underline: 2px;
+  --size-icon: 16px;
+  --size-icon-sm: 14px;
+  --size-control: 32px;
+  --size-tap: 44px;
+  --size-row: 44px;
+  --size-die: 44px;
+  --size-die-sm: 30px;
+  --size-nav-compact: 56px;
+  --size-menu: 264px;
+  --size-dialog: 480px;
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --duration-slow: 400ms;
+  --duration-hint: 400ms;
+  --duration-hint-out: 150ms;
+  --duration-toast: 8000ms;
+  --easing-standard: cubic-bezier(0.2, 0, 0, 1);
+  --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --font-body: "Instrument Sans", system-ui, sans-serif;
+  --font-mono: "Azeret Mono", ui-monospace, monospace;
+}
+.display-mega { font-family: var(--font-display); font-size: 84px; line-height: 0.94; font-weight: 800; letter-spacing: 0.015em; }
+.display-xl { font-family: var(--font-display); font-size: 54px; line-height: 1.02; font-weight: 700; letter-spacing: 0.015em; }
+.display-md { font-family: var(--font-display); font-size: 28px; line-height: 1.15; font-weight: 700; letter-spacing: 0.015em; }
+.display-mega-phone { font-family: var(--font-display); font-size: 48px; line-height: 0.96; font-weight: 800; letter-spacing: 0.015em; }
+.display-xl-phone { font-family: var(--font-display); font-size: 36px; line-height: 1.05; font-weight: 700; letter-spacing: 0.015em; }
+.body-lg { font-family: var(--font-body); font-size: 18px; line-height: 1.75; font-weight: 400; }
+.body-md { font-family: var(--font-body); font-size: 16px; line-height: 1.7; font-weight: 400; }
+.number-display { font-family: var(--font-mono); font-size: 80px; line-height: 1; font-weight: 700; }
+.eyebrow-index { font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: 0.2em; }
+.cta-button { font-family: var(--font-mono); font-size: 13px; line-height: 1; font-weight: 700; letter-spacing: 1.8px; }
+.nav-link { font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: 0.2em; }
+.stamp { font-family: var(--font-mono); font-size: 12px; line-height: 16px; font-weight: 600; }
+.figure { font-family: var(--font-mono); font-size: 22px; line-height: 26px; font-weight: 700; }
+.title-sm { font-family: var(--font-body); font-size: 20px; line-height: 1.2; font-weight: 600; }
+.body-sm { font-family: var(--font-body); font-size: 14px; line-height: 21px; font-weight: 400; }
+.label { font-family: var(--font-body); font-size: 13px; line-height: 18px; font-weight: 500; }
+.chip { font-family: var(--font-body); font-size: 12px; line-height: 1; font-weight: 600; }
+@font-face { font-family: "Barlow Condensed"; src: url("fonts/barlow-condensed-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }
+@font-face { font-family: "Barlow Condensed"; src: url("fonts/barlow-condensed-latin-800-normal.woff2") format("woff2"); font-weight: 800; font-style: normal; font-display: swap; }
+@font-face { font-family: "Instrument Sans"; src: url("fonts/instrument-sans-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: swap; }
+@font-face { font-family: "Instrument Sans"; src: url("fonts/instrument-sans-latin-600-normal.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+@font-face { font-family: "Azeret Mono"; src: url("fonts/azeret-mono-latin-600-normal.woff2") format("woff2"); font-weight: 600; font-style: normal; font-display: swap; }
+@font-face { font-family: "Azeret Mono"; src: url("fonts/azeret-mono-latin-700-normal.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: swap; }

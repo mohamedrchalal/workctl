@@ -54,6 +54,14 @@ A reviewer then runs `workctl integrate claim`, `verify` and `publish`. See `wor
 
 Watch everything with `workctl summary`, or open the read-only dashboard with `workctl dashboard`.
 
+## Agent flow
+
+Open the local URL printed by `workctl dashboard`. Select **Demo** for an in-memory simulation, or open `crates/workctl/src/dashboard/assets/index.html` directly for the same demo offline. Refresh restarts the simulation. Replies in the demo affect only that browser tab.
+
+The live map refreshes every five seconds while visible. Select the queue to see claimable tasks or an agent to inspect its assignment. Mint routes show work, violet routes show submissions, and amber routes mark questions and other interventions. Motion represents assignment state. It does not measure progress. **Pause motion** leaves live updates on. The map also respects reduced motion.
+
+For a question at handoff, start the submission summary with `Question: ` followed by the question. Only use `finish` when work is ready for review. The dashboard surfaces these questions under **Needs input** and can copy a reply to paste into the agent chat. It cannot message agents, resolve requests, or change leases. A question remains visible while the task is in review or blocked.
+
 ## When an agent stops
 
 ```sh
