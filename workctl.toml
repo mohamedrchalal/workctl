@@ -1,0 +1,18 @@
+# workctl coordinates work on itself. See AGENTS.md.
+schema_version = 1
+profile = "rust"
+
+lease_minutes = 120
+protected_files = [
+    ".github/workflows/**",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "Cargo.lock",
+    "Cargo.toml",
+    "clippy.toml",
+]
+checks = [
+    ["cargo", "fmt", "--check"],
+    ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"],
+    ["cargo", "test", "--locked", "--no-fail-fast"],
+]
