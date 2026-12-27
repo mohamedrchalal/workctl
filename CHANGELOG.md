@@ -4,6 +4,10 @@
 
 ### Added
 
+- `init` offers to create a Git repository where there is none. `--create-repo` is the answer for callers without a terminal.
+- `init` makes an empty first commit in a repository without any, and points out a missing `main`.
+- `workctl update` installs released binaries after checking their SHA-256, with `--check`, `--to`, `--rollback`, `--unpin` and `--auto on|off`. It works only for copies made by the new installers, `scripts/install.sh` and `scripts/install.ps1`. **There is no release yet.**
+- GitHub Actions workflows that test every change to `main` on Linux, macOS and Windows, and draft a release for a version tag.
 - `workctl recover <ID>` inspects interrupted work without changing it. `--resume` hands it to a new owner in place.
 - `recovery_required` status in `ready --all`, `explain`, `status`, `summary`, `doctor` and the dashboard, all from one decision function.
 - `claim --json` and `recover --json`, both with `schema_version`.
@@ -32,6 +36,8 @@
 
 ### Fixed
 
+- **`git add .` in a task checkout staged the lease file** unless `.gitignore` listed it. `init`, `claim` and `recover --resume` now ignore it through `.git/info/exclude`.
+- Outside a repository, or in one without commits, commands failed with a raw Git message. They now name `workctl init`.
 - `verify-write` ignored the old path of a rename, so a move could remove a file outside the task's scope. It also ignored files whose type changed, and rejected valid names that Git prints quoted.
 - `doctor` and `gc-worktrees` could refresh a worktree's Git index while claiming to be read-only.
 - A failed claim no longer clears the previous owner. The ledger now changes last.

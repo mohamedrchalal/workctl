@@ -20,6 +20,7 @@ use crate::db::{
 use crate::fixture::{FaultPoint, fault};
 use crate::git::{git_common_dir, provision_worktree, repo_root};
 use crate::readiness::format_claim_rejection;
+use crate::setup;
 
 /// How long a claim waits for another claim or transfer before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
@@ -243,6 +244,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
         branch: plan.branch.to_owned(),
     };
     let rules = plan.layout.rules()?.config.claim_rules();
+    setup::ignore_lease_files(plan.layout.common_dir());
     let install = LeaseInstall::write(plan.root, &lease)?;
     let grant = Grant {
         rules: &rules,
@@ -288,6 +290,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
 pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimOutcome> {
     ensure!(!agent.trim().is_empty(), "--agent cannot be empty");
     let root = repo_root()?;
+    setup::require_commit(&root)?;
     let _lock = LeaseLock::acquire(&git_common_dir()?)?;
     let layout = RepoLayout::discover(&root, conn)?;
     let tasks = list_tasks(conn)?;

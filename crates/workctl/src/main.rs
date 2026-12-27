@@ -20,10 +20,12 @@ mod readiness;
 mod recovery;
 mod rules;
 mod scope;
+mod setup;
 mod spec_check;
 mod summary;
 mod timeline;
 mod trust;
+mod update;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -32,7 +34,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 
 use crate::build_lock::exec_with_build_lock;
-use crate::config::{CONFIG_FILE, Profile};
+use crate::config::{CONFIG_FILE, DEFAULT_TARGET, Profile};
 use crate::db::{
     NewTaskSpec, add_task, finish_task, get_task_context, heartbeat_task, init_schema, open_db,
     open_db_readonly, reopen_task, verify_write,
@@ -59,12 +61,17 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Initialize `<git-common-dir>/workctl.db` in WAL mode.
+    /// Set up this clone: the task ledger, the ignore rule for lease files, and an empty first
+    /// commit if there is none. Safe to repeat.
     Init {
         /// Local branch that work is published to and whose `workctl.toml` is in force.
         /// Stays `main` until set.
         #[arg(long, value_name = "BRANCH")]
         target: Option<String>,
+        /// Create a Git repository here if there is none. Without this, `init` asks, or stops when
+        /// nobody can answer.
+        #[arg(long, default_value_t = false)]
+        create_repo: bool,
     },
     /// Show the configuration in force and where each setting comes from (read-only).
     Config {
@@ -208,6 +215,9 @@ enum Command {
     },
     /// Query read-only event timeline history and per-agent throughput statistics.
     Timeline(TimelineArgs),
+    /// Update this copy of workctl, pin it to a version, or go back to the previous one.
+    /// Only for copies made by the installer.
+    Update(update::UpdateArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -383,7 +393,13 @@ fn main() -> ExitCode {
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init { target } => run_init(target.as_deref())?,
+        Command::Init {
+            target,
+            create_repo,
+        } => {
+            run_init(target.as_deref(), create_repo)?;
+            update::run_automatic();
+        }
         Command::Config { check, json } => run_config(check, json)?,
         Command::Trust { accept, revoke } => run_trust(accept.as_deref(), revoke)?,
         Command::Add(args) => run_add(args)?,
@@ -424,6 +440,7 @@ fn run() -> Result<ExitCode> {
                 &summary,
             )?;
             say!("Marked {id} as in_review")?;
+            update::run_automatic();
         }
         Command::Reopen { id, reason } => {
             let mut conn = open_initialized_db()?;
@@ -458,21 +475,32 @@ fn run() -> Result<ExitCode> {
             return run_doctor_command(json, strict);
         }
         Command::Timeline(args) => run_timeline_command(&args)?,
+        Command::Update(args) => update::run(&args)?,
     }
     Ok(ExitCode::SUCCESS)
 }
 
-// @spec WCTL-CFG-004
-fn run_init(target: Option<&str>) -> Result<()> {
+// @spec WCTL-CFG-004, WCTL-SETUP-001, WCTL-SETUP-002, WCTL-SETUP-003, WCTL-SETUP-004
+fn run_init(target: Option<&str>, create_repo: bool) -> Result<()> {
+    setup::require_repository(target, create_repo)?;
     let common_dir = git_common_dir()?;
+    let root = repo_root()?;
+    let created = setup::first_commit(&common_dir, &root, target)?;
+    setup::ignore_lease_files(&common_dir);
     let mut conn = open_initialized_db()?;
     say!(
         "Initialized workctl DB at {}",
         common_dir.join("workctl.db").display()
     )?;
-    if let Some(branch) = target {
-        rules::set_target(&mut conn, &common_dir, &repo_root()?, branch)?;
+    // A branch that was just created under another name is the only one there is to publish to.
+    let only = created
+        .as_deref()
+        .filter(|branch| *branch != DEFAULT_TARGET);
+    if let Some(branch) = target.or(only) {
+        rules::set_target(&mut conn, &common_dir, &root, branch)?;
         say!("Target branch: {branch}")?;
+    } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none() {
+        setup::note_missing_target(&root)?;
     }
     Ok(())
 }

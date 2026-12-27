@@ -11,6 +11,14 @@
 - Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
 - Under the `rust` profile, build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
 
+## First-time setup
+
+`setup.rs` does what used to be manual. It never stages, commits or edits a file that belongs to the user.
+
+- **Repository.** `init` asks before it runs `git init`. Agents usually have no terminal, so they get an error that tells them to ask the user and names `--create-repo`. Only Git's own "not a git repository (or any of the parent directories)" counts as missing. A broken `.git` file or a repository with an untrusted owner stays an error, because a new repository would hide the real one.
+- **First commit.** Worktrees need a commit to start from. It is built with `commit-tree` from the empty tree instead of `git commit`, so staged files are not swept in and hooks do not run. Committing the user's files is their decision: they may include secrets.
+- **Lease files.** The ignore rule is in `<git-common-dir>/info/exclude`, which all worktrees of a clone share and nobody has to commit. `claim` and `recover --resume` add it too, for clones that an older version set up.
+
 ## Repository configuration
 
 Choices that differ between repositories live in one tracked file, `workctl.toml`, at the repository root. A repository without the file gets the built-in `rust` profile, which is how workctl behaved before the file existed.
@@ -265,9 +273,21 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
 - **Per-agent throughput & handoff stats (`AgentThroughputStats`)**: Aggregates over all matching events prior to `--limit` truncation (so display limiting never distorts throughput totals) and cross-references `tasks` where `state = 'done'` to compute per-agent `agent`, `total_events`, `event_counts` (`BTreeMap<String, usize>`), `tasks_touched` (`BTreeSet<String>`), and `tasks_done_owned` (count of `done` tasks owned by that agent in `tasks.agent`, constrained by `--task` when set). Unattributed system events (`agent IS NULL`) remain in `events` and are excluded from per-agent `agent_stats`. When `--event` is unset, any agent owning a matching `done` task is also represented in `agent_stats`; when `--event` is set, `agent_stats` lists only agents with at least one matching event. Entries are ordered deterministically by `agent ASC`.
 - **Output modes**: Default text output prints the chronological matching events and appends the `Agent Throughput Stats` table when `--stats` is passed. `--json` emits a deterministic pretty-printed `TimelineReport` JSON document containing `filters`, `total_matching_events`, `truncated`, `events`, and `agent_stats`.
 
+## Updates
+
+The installers put the binary in a directory of its own with an `update.json`. That file is what allows `update.rs` to replace the binary beside it.
+
+- **Source.** One request for `SHA256SUMS` of the latest release gives both the version and the checksum. The binary is then fetched by version, so both come from the same release. `curl` does the transfer. If it fails, the GitHub CLI is tried, because only a login can read a private repository. workctl itself contains no network code and stores no credentials.
+- **Order.** Download to `workctl-new`, compare the SHA-256, start it with `--version`, then swap. Every step before the swap leaves the installed binary alone.
+- **Swap.** On Unix the current binary gets a second name and is then replaced in one step. Windows cannot replace a running program but can rename it, so there is a moment without a `workctl.exe`. If the second rename fails, the first is undone. A process killed exactly between the two leaves `workctl-previous`, which can be renamed by hand.
+- **Series.** Binaries of one series can share a ledger. Automatic updates never leave it, because other agents may still hold claims made by the old version.
+- **Limits.** The checksum comes from the same place as the binary. It catches damage and mix-ups, not a compromised release.
+
 ## Modules
 
 - `dashboard.rs` and `dashboard/`: Embedded supervisor application, consistent ledger projections, HTTP server and tests.
+- `setup.rs`: What `init` adds to a new project: the repository, its first commit and the ignore rule for lease files.
+- `update.rs`: Verified updates, pins and rollbacks for copies that the installer made.
 - `doctor.rs`: Read-only DAG integrity, worktree hygiene, and lease/review health diagnostics (`workctl doctor`).
 - `timeline.rs`: Read-only append-only event timeline query and deterministic per-agent throughput statistics (`workctl timeline`).
 - `gc.rs`: Read-only eligibility evaluation and safe `--apply` pruning for merged `done` task worktrees.

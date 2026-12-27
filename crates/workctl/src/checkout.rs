@@ -381,6 +381,11 @@ impl RepoLayout {
         self.rules.as_ref().map_err(|why| anyhow::anyhow!("{why}"))
     }
 
+    /// Git directory shared by every checkout of this repository.
+    pub fn common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
     #[cfg(test)]
     pub fn primary_root_for_test(&self) -> &Path {
         &self.primary_root

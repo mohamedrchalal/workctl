@@ -85,24 +85,49 @@ pub fn run_git_input(root: &Path, args: &[&str], input: &[u8]) -> Result<()> {
 
 /// Returns the object ID that Git gives to `bytes`, without storing them.
 pub fn hash_bytes(root: &Path, bytes: &[u8]) -> Result<String> {
-    let args = ["hash-object", "--stdin"];
+    run_git_with_input(root, &["hash-object", "--stdin"], bytes)
+}
+
+/// Runs `git` with `input` on its stdin and returns trimmed stdout.
+pub fn run_git_with_input(root: &Path, args: &[&str], input: &[u8]) -> Result<String> {
     let mut child = command::at(Some(root), "git")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to execute git hash-object")?;
+        .with_context(|| format!("failed to execute git {}", args.join(" ")))?;
     child
         .stdin
         .take()
         .context("missing Git stdin")?
-        .write_all(bytes)?;
-    checked_git_output(&child.wait_with_output()?, &args)
+        .write_all(input)?;
+    checked_git_output(&child.wait_with_output()?, args)
+}
+
+/// Returns `false` only when Git says that no repository contains the current directory. A broken or
+/// untrusted repository is an error, so nobody is offered a new one in its place.
+// @spec WCTL-SETUP-001
+pub fn in_repository() -> Result<bool> {
+    let args = ["rev-parse", "--git-common-dir"];
+    let output = command::at(None, "git")
+        .args(args)
+        // The message is compared, so it must not be translated.
+        .env("LC_ALL", "C")
+        .env_remove("LANGUAGE")
+        .output()
+        .context("failed to execute git; is it installed and on your PATH?")?;
+    if String::from_utf8_lossy(&output.stderr).contains("not a git repository (or any") {
+        return Ok(false);
+    }
+    checked_git_output(&output, &args).map(|_| true)
 }
 
 /// Returns the absolute `<git-common-dir>` shared across all worktrees.
 pub fn git_common_dir() -> Result<PathBuf> {
+    if !in_repository()? {
+        bail!("this directory is not in a Git repository; `workctl init` can set one up");
+    }
     let raw = run_git(
         None,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],

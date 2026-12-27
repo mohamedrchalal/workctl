@@ -1,42 +1,58 @@
 # workctl
 
-Run Claude, Codex and other coding agents against one Git repository without them overwriting each other. workctl gives each task its own worktree and a lease, keeps overlapping work apart, hands over unfinished work when an agent stops, and merges only what was verified against the current target branch. It works for any language.
+Let separate coding agents work on one project together. A Claude Code session in one terminal, Codex in another and an agent that some other tool started need no common orchestrator, and need not know about each other. Any agent that can run a command on your machine can join.
 
-Everything is local: one binary, one SQLite file inside your repository's Git directory, no accounts and no network access.
+They coordinate through one shared list of tasks in your Git repository. Each agent sees what is ready, takes a task, works in a checkout of its own and hands the result over for review. If one stops halfway, another can pick up its work. Only work that passed your checks against the current target branch is published. It works for any language.
+
+workctl does not start agents, assign work or talk to a model. You, your agents or an orchestrator do that, and all of them use the same few commands.
+
+Everything stays on your machine: one binary, one SQLite file inside your repository's Git directory, no accounts. Only `workctl update`, and automatic updates if you turn them on, use the network.
 
 > **Status:** private development snapshot. The name, license and release are undecided. Nothing has been published.
 
 ## What it does
 
-| Situation | What happens |
+| When | What happens |
 | --- | --- |
-| Two agents want the same files | The second claim is refused, naming the task, agent, paths and time left. |
+| Agents from different tools join a project | They see the same tasks, owners and history. `ready`, `claim` and `recover` also print JSON for scripts and orchestrators. |
+| A task builds on another one | It cannot be claimed until the task it depends on is done. |
+| An agent takes a task | It gets its own Git worktree and branch, and a lease that others can see. |
 | An agent stops halfway | Its staged, unstaged and untracked work stays put. The task shows as *needs recovery* until someone reviews and resumes it. |
-| The stopped agent wakes up later | Its old claim can no longer renew, finish or pass a write check, even under the same agent name. |
-| The target branch moves after a review | The verified candidate is refused until it is verified again. |
+| An agent finishes | The task waits for review. A reviewer pins the exact commit, runs your checks on it and publishes it. |
 
-## Build
+These safeguards keep them out of each other's way:
 
-You need Git, a recent stable Rust toolchain and a C compiler for the bundled SQLite. The integration tests also use [`just`](https://github.com/casey/just). Once built, the binary needs only Git and whatever your own checks use.
+- **Overlapping files.** Every task names the files it may change. While one is claimed, a claim on a task that overlaps it is refused, naming the task, agent, paths and time left.
+- **Late returns.** When an agent that lost its task wakes up, its old claim can no longer renew, finish or pass a write check, even under the same agent name.
+- **A moving target.** If the target branch moves after a review, the verified candidate is refused until it is verified again.
+
+## Install
+
+You need Git 2.31 or later. **There is no release to download yet**, so for now build workctl once from this repository. That takes a recent stable Rust toolchain and a C compiler for the bundled SQLite:
 
 ```sh
-cargo build --locked
-cargo test --locked
-cargo run --locked --example recovery_demo   # the recovery story, in a temporary repository
+cargo install --locked --path crates/workctl   # puts workctl in ~/.cargo/bin, which Rust adds to your PATH
 ```
 
-The binary is `target/debug/workctl`, or `target\debug\workctl.exe` on Windows. The examples below assume it is on your `PATH`.
+An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is ready for the first release. [Installing and updating](docs/installing.md) describes it.
 
 ## Quickstart
 
-Run this in a repository with at least one commit on `main`. Task worktrees are created beside it, as `../wt-<task>`. For another branch, or a project that does not use Cargo and `just`, see [Configuration](#configuration).
+Run this in your project:
 
 ```sh
-echo .worktree-lease.json >> .gitignore      # then commit it
 workctl init
 workctl add CART-1 --segment cart --title "Round totals" --scope "src/cart/**"
 workctl claim CART-1 --agent claude-1
 ```
+
+`init` does the setup that is still missing, and is safe to repeat:
+
+- **No Git repository?** It asks whether to create one. An agent without a terminal is told to ask you, and then runs `workctl init --create-repo`.
+- **No commits?** It makes an empty first commit. Your files stay uncommitted, and agents see only committed work, so commit what they need.
+- **Lease files** are ignored through `.git/info/exclude`. Your `.gitignore` is not changed.
+
+`claim` creates the task's worktree and branch, `../wt-cart-1` on `task/cart-1`, from the tip of `main`. For another branch, or a project that does not use Cargo and `just`, see [Configuration](#configuration).
 
 `claim` prints a **claim identity** once. It proves that you are the one holding this claim, so keep it in the environment of the process doing the work:
 
@@ -147,8 +163,20 @@ Approval is stored in the ledger inside your Git directory. It is never committe
 - **No shell for checks.** Each check is a program with exact arguments. For pipes or variables, call a script. On Windows, `.cmd` and `.bat` programs such as `npm` still pass through `cmd.exe`.
 - **Simple patterns.** `protected_files` understands `*`, `?` and `**`, relative to the repository root.
 
+## Development
+
+```sh
+cargo build --locked                         # target/debug/workctl
+cargo test --locked                          # also needs just (https://github.com/casey/just) and curl
+cargo run --locked --example recovery_demo   # the recovery story, in a temporary repository
+```
+
+Once built, the binary needs only Git and whatever your own checks use. Updates also need `curl`, or the GitHub CLI.
+
 ## Documentation
 
+- [Installing and updating](docs/installing.md)
+- [Releasing](docs/releasing.md), for maintainers
 - [Design](docs/intent/workctl/workctl-design.md), including the transfer sequence and what each interruption leaves behind
 - [Specification](docs/intent/workctl/workctl-specs.md), whose IDs are referenced by the code and checked by `workctl spec-check`
 - [Changelog](CHANGELOG.md)

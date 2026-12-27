@@ -253,3 +253,17 @@
 | Unattributed system events (`agent IS NULL`, such as `task_added`, `worktree_gc`, or manual `task_done`) exist in `events` | Preserved in `events` (when `--agent` is unset) and excluded from `agent_stats`. |
 | Event `payload` contains valid JSON vs. legacy non-JSON text | Valid JSON decodes into a deterministically key-sorted JSON value; non-JSON text degrades safely to a JSON string without error. |
 | Repeated `timeline --json` invocations against a populated DB | Byte-for-byte identical JSON output; `workctl.db` mtime, size, row contents, and event count remain unchanged. |
+
+## First-time setup
+
+- **WCTL-SETUP-001**: When `init` runs where Git finds no repository, `workctl` shall create one in the current directory only after the user agrees, either at a prompt or with `--create-repo`. Without a terminal and without that flag it shall change nothing, fail, and tell the caller to ask the user. When Git reports any other problem with the repository, `workctl` shall fail and shall not create one. Other commands outside a repository shall fail and name `init`.
+- **WCTL-SETUP-002**: When `init` runs in a repository in which no ref has a commit, `workctl` shall create one empty commit on the branch given by `--target`, or else on the current branch, and shall leave the index, untracked files and hooks alone. It shall say that existing files are not committed. If Git knows no author, the commit shall be made by `workctl <workctl@localhost>` and the user told how to set one. If that branch is not `main`, it shall become the target. A repository with any commit shall get none, and a claim in one without commits shall fail and name `init`.
+- **WCTL-SETUP-003**: When `init`, `claim` or `recover --resume` runs, `workctl` shall make sure that `<git-common-dir>/info/exclude` ignores `.worktree-lease.json` and its temporary file, keeping what the file already contains. It shall not change a tracked file. A failure shall be reported without failing the command.
+- **WCTL-SETUP-004**: When `init` runs without `--target`, none was recorded, and there is no local branch `main`, `workctl` shall say so and show the command that chooses another branch.
+
+## Updates
+
+- **WCTL-UPD-001**: When `update` runs, `workctl` shall replace only a copy that has `update.json` beside it. It shall install a downloaded binary only if its SHA-256 equals the one in the release's `SHA256SUMS`, it starts, and it names the expected version. Any failure shall leave the installed version in place.
+- **WCTL-UPD-002**: When an update replaces the binary, `workctl` shall keep the replaced one as `workctl-previous`. `update --rollback` shall swap the two, and shall also work when it is run from `workctl-previous`.
+- **WCTL-UPD-003**: When `update --to <VERSION>` or `update --rollback` succeeds, `workctl` shall stay on that version until `update --unpin`.
+- **WCTL-UPD-004**: While automatic updates are on and no version is pinned, `workctl` shall look for a new version after a successful `init` or `finish`, at most once in 24 hours, and install it only if it is in the same series: the same minor version before 1.0, the same major version after. It shall announce a version of another series without installing it. Automatic updates shall be off until the user turns them on, and shall never change the result of the command they follow. No other command except `update` shall use the network.
