@@ -11,6 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
+#[path = "../tests/support/command.rs"]
+mod command;
+
 const START: i64 = 1_800_000_000;
 const EXPIRED: i64 = START + 1_801;
 
@@ -237,11 +240,8 @@ impl Demo {
     }
 
     fn command(&self, now: i64, claim: Option<&str>, fault: Option<&str>) -> Command {
-        let mut command = Command::new(&self.workctl);
-        command
-            .current_dir(&self.repo)
-            .env("WORKCTL_FIXTURE_NOW", now.to_string())
-            .env_remove("WORKCTL_CLAIM");
+        let mut command = command::at(Some(&self.repo), &self.workctl.to_string_lossy());
+        command.env("WORKCTL_FIXTURE_NOW", now.to_string());
         if let Some(claim) = claim {
             command.env("WORKCTL_CLAIM", claim);
         }
@@ -347,7 +347,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").current_dir(dir).args(args).output()?;
+    let out = command::at(Some(dir), "git").args(args).output()?;
     ensure!(out.status.success(), "git {args:?}: {}", stderr(&out));
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }

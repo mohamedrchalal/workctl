@@ -1,9 +1,11 @@
 //! End-to-end publication tests. Each test owns its repository, queue and worktrees.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,7 +19,9 @@ use anyhow::{Context, Result, ensure};
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
+    let mut command = command::at(Some(dir), bin);
+    review::lend(&mut command, dir, args)?;
+    command
         .args(args)
         .output()
         .with_context(|| format!("launch {bin} {args:?}"))
@@ -198,18 +202,21 @@ fn wrapper_common_dir_does_not_override_a_verification_recipes_nested_repository
         )?;
         let head = ok(&nested, "git", &["rev-parse", "HEAD"])?;
         ALICE.claim(&tree, None)?;
-        // workctl.cmd computes this from the outer repository and exports it to the child.
-        let out = command::at(Some(&tree), WORKCTL)
+        let verify = [
+            "integrate",
+            "verify",
+            ALICE.id,
+            "--agent",
+            ALICE.agent,
+            "--fence",
+            ALICE.fence,
+        ];
+        let mut wrapped = command::at(Some(&tree), WORKCTL);
+        review::lend(&mut wrapped, &tree, &verify)?;
+        let out = wrapped
+            // workctl.cmd computes this from the outer repository and exports it to the child.
             .env("GIT_COMMON_DIR", repo.join(".git"))
-            .args([
-                "integrate",
-                "verify",
-                ALICE.id,
-                "--agent",
-                ALICE.agent,
-                "--fence",
-                ALICE.fence,
-            ])
+            .args(verify)
             .output()?;
         ensure!(
             out.status.success(),

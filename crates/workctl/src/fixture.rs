@@ -1,9 +1,10 @@
-//! Deterministic clock and fault points for tests. Release builds compile both to nothing.
+//! Deterministic clock and fault points for tests. Release builds compile both to nothing,
+//! and so do unit tests, which cannot clear a variable that their own process was given.
 
 use anyhow::Result;
 
 /// Exit status used by an injected fault, distinct from ordinary failures.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(test)))]
 const FAULT_EXIT: i32 = 86;
 
 /// Places where a claim or transfer can be interrupted.
@@ -17,7 +18,7 @@ pub enum FaultPoint {
 }
 
 /// Returns the fixture clock from `WORKCTL_FIXTURE_NOW`, if a debug build was given one.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(test)))]
 pub fn now_override() -> Result<Option<i64>> {
     use anyhow::Context;
     match std::env::var("WORKCTL_FIXTURE_NOW") {
@@ -29,7 +30,7 @@ pub fn now_override() -> Result<Option<i64>> {
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "keeps one signature for debug and release builds"
@@ -39,7 +40,7 @@ pub const fn now_override() -> Result<Option<i64>> {
 }
 
 /// Ends the process at once when `WORKCTL_FIXTURE_FAULT` names `point`, as a crash would.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(test)))]
 pub fn fault(point: FaultPoint) {
     let name = match point {
         FaultPoint::WorktreeProvisioned => "worktree-provisioned",
@@ -53,5 +54,5 @@ pub fn fault(point: FaultPoint) {
     }
 }
 
-#[cfg(not(debug_assertions))]
+#[cfg(any(not(debug_assertions), test))]
 pub const fn fault(_point: FaultPoint) {}

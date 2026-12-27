@@ -1,24 +1,62 @@
 # `workctl` EARS Specifications
 
 ## Scope & Hotspot Enforcement
-- **WCTL-SCOPE-001**: When evaluating two scope glob sets, `workctl` shall detect any overlapping concrete or wildcard path patterns across normalized POSIX path separators.
+- **WCTL-SCOPE-001**: When evaluating two scope glob sets, `workctl` shall detect any overlapping concrete or wildcard path patterns across normalized POSIX path separators, ignoring letter case (WCTL-SCOPE-005) and resolving `..` (WCTL-SCOPE-006).
 - **WCTL-SCOPE-002**: When validating staged files against a task's `scope_paths`, `workctl` shall reject any file path that does not match at least one declared scope glob.
-- **WCTL-HOTSPOT-001**: When a staged file is `workctl.toml` or matches a protected Hotspot pattern of the claim (WCTL-CFG-006) and the active task does not have `allow_hotspot = true`, `workctl` shall reject the write.
+- **WCTL-HOTSPOT-001**: When a staged file is `workctl.toml` or matches a protected Hotspot pattern of the claim (WCTL-CFG-006), ignoring letter case, and the active task does not have `allow_hotspot = true`, `workctl` shall reject the write.
 - **WCTL-SCOPE-003**: When collecting staged files, `workctl` shall report every changed path literally, including both the old and the new path of a rename and entries whose type changed, so that a rename cannot hide a removal outside the task's scope.
+- **WCTL-SCOPE-004**: When `add` runs, `workctl` shall require at least one scope and refuse, without registering the task, a scope that starts with `/` or `\`, starts with a drive such as `C:`, has a `..` segment, or has a `.git` segment in any letter case. The message shall quote the scope as it was given and say what a scope may look like.
+- **WCTL-SCOPE-005**: When comparing the scopes of two tasks, or a path with the protected files, `workctl` shall ignore letter case. When deciding whether a path is inside a task's scope, it shall require the exact spelling.
+- **WCTL-SCOPE-006**: When a task that an older version registered has a scope with `..`, `workctl` shall resolve it before comparing it with the scopes of other tasks. A scope that then leaves the repository shall count as overlapping every other scope, because nobody can say what it means.
+
+### Scope edge audit
+
+| Case | Expected outcome |
+| --- | --- |
+| `add --scope "src/**,../other/**"` | Refused, naming `../other/**`. No task is registered. |
+| `add --scope "/src/**"` | Refused as absolute. It is not shortened to `src/**`. |
+| `add --scope ".GIT/hooks/**"` | Refused. |
+| `add --scope "./src/**"` or `src\**` | Accepted as `src/**`. |
+| One task owns `Docs/**`, another `docs/a.md` | They overlap, also on a disk that tells the two apart. |
+| A task with scope `docs/**` stages `Docs/a.md` | `verify-write` refuses it as out of scope. |
+| A task without `--hotspot` stages `cargo.toml` | Refused, because `Cargo.toml` is protected. |
+| An older task owns `src/a/../b/**` | Compared as `src/b/**`. |
+| An older task owns `../x/**` | Overlaps every task. |
 
 ## Concurrent integrators
 
 *Main* in this section means the target branch (WCTL-CFG-004).
 
-- **WCTL-INT-001**: When an author finishes a task, the queue shall record its submitted commit. For a legacy submission, it shall retain the earliest review observation for that task fence. When an integrator claims a review, the queue shall grant one live owner per task, pin the submission, base and candidate commits, and issue a new numbered fence. Other tasks remain independently claimable. Renewal, release and verification shall reject a stale owner or fence.
+- **WCTL-INT-001**: When an author finishes a task, the queue shall record its submitted commit. For a legacy submission, it shall retain the earliest review observation for that task fence. When an integrator claims a review, the queue shall grant one live owner per task, pin the submission, base and candidate commits, and issue a new numbered fence. Other tasks remain independently claimable. Renewal, release, verification and publication shall reject a caller that does not hold the review (WCTL-INT-008).
 - **WCTL-INT-002**: When verification runs, it shall require the clean candidate checkout, export the checkout-isolated `CARGO_TARGET_DIR` under the `rust` profile, execute every check in force at the pinned base there, recheck the checkout and task lease, and record success (including the checks, and `cargo_target_dir` under the `rust` profile, in the audit event payload) only for the pinned candidate and base.
-- **WCTL-INT-003**: When an integrator publishes, the queue shall require a verified current submission and lease, fast-forward local main only from the recorded base, protect checked-out work, including untracked and ignored files that the disk would treat as the same file under another spelling, and record the actor and published revision. A competing stale candidate cannot replace a winning publication. Retry after a Git update and before the queue commit shall reconcile an already-landed verified candidate.
+- **WCTL-INT-003**: When an integrator publishes, the queue shall require a verified current submission and lease, compare the candidate with the task's scope again (WCTL-INT-005), fast-forward local main only from the recorded base, protect checked-out work, including untracked and ignored files that the disk would treat as the same file under another spelling, and record the actor and published revision. A competing stale candidate cannot replace a winning publication. Retry after a Git update and before the queue commit shall reconcile an already-landed verified candidate.
 - **WCTL-INT-004**: When the legacy mark-done command is used after a manual integration, it shall require an in-review submission with its current task commit already reachable from local main, or an already completed task.
+- **WCTL-INT-005**: When `integrate verify` runs, `workctl` shall compare the pinned base with the pinned candidate before it starts an attempt or a check. Paths shall be literal, separated by NUL and without rename detection. A path that is `workctl.toml` or protected at the pinned base shall be refused unless the task was added with `--hotspot`, and no option shall override that. A path outside the task's scope shall be refused unless WCTL-INT-006 applies. The message shall list every path with its reason. A refusal shall leave the review and any earlier receipt unchanged. `integrate publish` shall make the same comparison again before it moves a ref.
+- **WCTL-INT-006**: When `integrate verify --allow-out-of-scope "<REASON>"` runs with a non-empty reason, `workctl` shall accept the paths outside the task's scope, store the reason and exactly those paths with the review (`allowed_reason`, `allowed_paths`), and record both in the payload of `integration_verify_started` and `integration_verified` as `out_of_scope: {"reason", "paths"}`. `publish` shall accept those paths and no others. Another review claim or verification shall start without them.
+- **WCTL-INT-007**: When `mark-done` completes a task, `workctl` shall compare the submission with the target as it was before the submission landed: the base of the recorded review for this submission, or else the first parent of the oldest merge on the target that brought it in. It shall print every violation, record them in `task_done` as `violations: {"protected": [...], "out_of_scope": [...]}`, and succeed. If neither base exists, it shall say that the changes could not be compared and record `scope_check: "unknown"`. Otherwise it shall record `scope_check: "compared"`.
+- **WCTL-INT-008**: When `integrate claim` succeeds, `workctl` shall issue a review identity `r<fence>-<32 hexadecimal digits>` with 128 random bits, store it in `integration_leases.review_token` and print it once, as `WORKCTL_REVIEW=<identity>`. No other command, event or view shall show it. `heartbeat`, `release`, `verify` and `publish` shall require it through `--review` or `WORKCTL_REVIEW` and reject a missing, malformed or different one. `--agent` shall still be required. `--fence` shall be optional and shall match if it is given. If the identity cannot be printed, the command shall fail and say how to go on: wait for the lease to expire and claim the review again.
+- **WCTL-INT-009**: When a review that an older version claimed has no identity, or one with another fence than the review, `release` shall accept `--agent` with `--fence`. `heartbeat`, `verify` and `publish` shall refuse and name both ways out: release it with `--fence`, or let it expire.
+- **WCTL-INT-010**: When the agent of a review has the same name as an agent in a `task_claimed` or `task_recovered` event of the task, `workctl` shall record `self_review: true` with the review and in every event about it, and `integrate status` shall show `self_review=yes`. Other reviews shall record `false`. While `self_review = false` is in force (WCTL-CFG-011), `integrate claim` shall refuse such a review and name the setting.
+- **WCTL-INT-011**: When verification runs, `workctl` shall count the ignored files in the candidate checkout before the first check, without lease files and those that match `disposable_files`, record the number as `ignored_files` in `integration_verified` and, if it is not zero, print a note that the checks could see them. It shall not refuse them.
+- **WCTL-INT-012**: While `integrate publish` holds the ledger's write lock, it shall do only the work that must be one step with the ledger: the ref transaction, the refresh of a checked-out target and the final checks of ownership and revisions. The comparison with the scope shall be complete before that. A renewal by another agent during a publication shall wait and succeed.
 
 ### Edge audit
 
 | Case | Expected outcome |
 | --- | --- |
+| A candidate changes a file outside the task's scope, committed without a hook | `verify` lists the path and runs nothing. |
+| The candidate renames a file from another task's scope into its own | Both paths count, so the old one is refused. |
+| The candidate changes a protected file and `verify` got `--allow-out-of-scope` | Refused. The task must be added with `--hotspot`. |
+| The candidate changes `workctl.toml` and protects nothing | Refused without `--hotspot`, whatever the candidate's own copy says. |
+| `--allow-out-of-scope ""` | Refused. A reason is required. |
+| `--allow-out-of-scope` is given and every path is in scope | Accepted. Nothing is recorded. |
+| The candidate merges the current target with the task branch | Only the difference from the pinned base counts, so work that already landed does not. |
+| A path contains a space, a line break or a letter outside ASCII | Compared and listed as it is. |
+| Another agent copies the reviewer's name and the fence from `integrate status` | Refused. Neither is an identity. |
+| `WORKCTL_REVIEW` holds an old identity and `--fence` names the current fence | Refused. |
+| `publish` is repeated after it completed | Succeeds with the same identity and changes nothing. |
+| An older binary claims a review again and leaves the previous identity in the row | The fences differ, so the review counts as one without an identity. |
+| The author reviews under another name | Not detected. Names are statements, and the design says so. |
 | Two candidates pass checks against the same base | Only one divergent candidate can advance main. The other integrator prepares and verifies an updated candidate. |
 | Lease expires, task reopens, or task branch moves | A stale claim cannot verify or publish the changed submission. |
 | Checks fail or alter the candidate checkout | Publication lacks a valid receipt. |
@@ -32,7 +70,7 @@
 
 ## Repository configuration
 
-- **WCTL-CFG-001**: When the target branch has no `workctl.toml`, `workctl` shall apply the built-in `rust` profile: target `main`, checkouts at `../wt-<id>`, 30-minute leases, the built-in protected files, `just check` then `just test`, spec checks and Cargo target isolation. When the file exists, a setting it omits shall take the documented default of the profile it names.
+- **WCTL-CFG-001**: When the target branch has no `workctl.toml`, `workctl` shall apply the built-in `rust` profile: target `main`, checkouts at `../wt-<id>`, 30-minute leases, the built-in protected files, `just check` then `just test`, spec checks, Cargo target isolation, self-review allowed and `target/**` as disposable files. When the file exists, a setting it omits shall take the documented default of the profile it names.
 - **WCTL-CFG-002**: When `workctl.toml` cannot be read or parsed, has an unsupported `schema_version`, has an unknown or repeated key, a wrong type or a value outside its limits, `workctl` shall fail with a message naming the file, the branch and the offending setting or line, and shall not substitute a default. New claims, transfers, review claims and verification shall stop. Renewal, write checks, finishing, publication of a verified candidate and read-only views shall keep working.
 - **WCTL-CFG-003**: `workctl` shall read the configuration only from the commit at the tip of the target branch, and during verification only from the base commit pinned by the review. A copy in a working tree, task branch or candidate shall never supply a rule. When a candidate contains a `workctl.toml`, verification shall require it to be valid and to name the current target. When a candidate removes the file, verification shall refuse it.
 - **WCTL-CFG-004**: When `init --target <BRANCH>` runs, `workctl` shall require an existing local branch that is not a task branch and whose configuration, if any, is valid and does not name another branch, and record it in the local ledger. It shall refuse to change the target while a review lease is live or a publication is unfinished. The recorded target, or `main` if none was recorded, shall be the base of new task branches, the base of reviews, the branch advanced by publication, the ancestor required by `mark-done` and `gc-worktrees`, and the branch shown by the dashboard. The target branch, `main` and `master` shall be protected from `verify-write`, `gc-worktrees` and `doctor` pruning advice.
@@ -42,6 +80,8 @@
 - **WCTL-CFG-008**: When `config [--json]` runs, `workctl` shall show every effective setting with its source, the target branch, the commit it was read from and whether the checks are trusted, without changing anything. When `config --check` runs, it shall validate the current checkout's copy. When the target has no `workctl.toml` but the current checkout does, commands that apply the rules shall say on standard error that the copy is not in effect.
 - **WCTL-CFG-009**: When the configuration is unusable, the shared evaluator shall add a `config` blocker to every task that is `ready` or expired, so that `claim`, `ready`, `explain`, `summary`, `recover`, `doctor` and the dashboard agree. `doctor` shall also report an invalid configuration as an error and untrusted or missing checks as warnings. `spec-check` and `exec-build` shall fail with the same reason and run nothing.
 - **WCTL-CFG-010**: When the profile is `generic`, `workctl` shall run without Cargo or `just` installed, shall neither set nor record `CARGO_TARGET_DIR`, and shall refuse `spec-check` with an explanation. When `spec_check = false`, `spec-check` shall be refused likewise.
+- **WCTL-CFG-011**: The setting `self_review` shall be `true` or `false`, and `true` in both profiles if it is absent. `integrate claim` shall use the value at the tip of the target branch (WCTL-INT-010).
+- **WCTL-CFG-012**: The setting `disposable_files` shall be a list of globs with the limits of `protected_files`. If it is absent, it shall be `["target/**"]` in the `rust` profile and empty in `generic`. A list in the file shall replace that default. It shall apply only to files that Git ignores, in cleanup (WCTL-GC-005) and in the note about ignored files (WCTL-INT-011).
 
 ## Verification commands and trust
 
@@ -71,22 +111,63 @@
 | A program with a planted copy in the candidate's root | The copy on `PATH` runs. |
 | Target is switched while a review lease is live or a checkout is pending | Refused with the reason. |
 | Two worktrees use different copies of the file | Both follow the target branch. |
+| `disposable_files = ["dist/"]` | Refused, with `dist/**` as the suggestion. |
+| `disposable_files` names a file that Git tracks | No effect. Tracked and untracked files are never disposable. |
 | A ledger or claim from before this feature | Reads as built-in rules. Columns are added on the first command that writes. |
 
 ## Task leases and spec checks
 - **WCTL-LEASE-001**: When `verify-write` executes on the target branch, `main` or `master`, `workctl` shall fail and block direct commits.
 - **WCTL-LEASE-002**: When `claim` runs for a claimable task, `workctl` shall, while holding `workctl-lease.lock`, provision or verify the task's worktree at its recorded or configured location, install `.worktree-lease.json`, and then in one `BEGIN IMMEDIATE` transaction re-evaluate the task, increment `fence_token`, issue a lease of the configured length (30 minutes by default) and append `task_claimed`. When any step fails, ownership in the ledger shall be unchanged.
-- **WCTL-LEASE-003**: When `reopen <ID> [--reason "..."]` executes on an `in_review` or `blocked` task, `workctl` shall atomically (inside `BEGIN IMMEDIATE`) set `state = 'ready'`, clear `agent` and `lease_expires_at` while preserving monotonic `fence_token`, `branch`, and `worktree_path`, append a `task_reopened` event with the reason, and reject tasks in `done`, `claimed`, or `ready` states.
+- **WCTL-LEASE-003**: When `reopen <ID> [--reason "..."]` executes on an `in_review` or `blocked` task, `workctl` shall atomically (inside `BEGIN IMMEDIATE`) set `state = 'ready'`, clear `agent` and `lease_expires_at` while preserving monotonic `fence_token`, `branch`, and `worktree_path`, append a `task_reopened` event with the reason, and reject tasks in `done`, `claimed`, or `ready` states. A live review also needs WCTL-HAND-004.
 - **WCTL-LEASE-004**: When a claim or transfer succeeds, `workctl` shall issue a claim identity containing the fence and 128 random bits, return it only to that caller, and store it in the ledger without exposing it through any other command, event, lease file or dashboard view. When `heartbeat`, `finish` or `verify-write` runs, `workctl` shall require the caller's identity (`--claim` or `WORKCTL_CLAIM`) and reject a missing, malformed, superseded or unknown identity, even when the agent name matches.
-- **WCTL-LEASE-005**: When a holder renews a lease that has already expired and has not been taken over, `workctl` shall renew it only if no dependency, scope or hotspot blocker exists at that moment.
+- **WCTL-LEASE-005**: When a holder renews a lease that has already expired and has not been taken over, `workctl` shall renew it only if no dependency, scope or hotspot blocker exists at that moment. `finish` follows the same rule (WCTL-HAND-003).
 - **WCTL-LEASE-006**: When a task is added, `workctl` shall require an ID that is a safe single path segment and does not collide with another ID when compared without case. When an existing ledger holds an unsafe or colliding ID, claim and recovery shall fail closed.
+- **WCTL-LEASE-007**: When the ledger has never recorded a branch for a task and `task/<id>` exists with commits that the target branch lacks, the shared evaluator shall report a `recovery` blocker with the code `unrecorded_branch` that is not resumable, and `claim` shall refuse and list the newest ten of those commits with their number. `claim --adopt-branch` shall accept that blocker and no other, and record every such commit in `task_claimed` as `adopted_commits`. A branch without such commits, as an interrupted first claim leaves it, shall not block.
 - **WCTL-SPEC-001**: When `spec-check` executes, `workctl` shall verify that every `// @spec <ID>` annotation in `crates/**/*.rs` resolves to a spec ID defined in `docs/intent/**/*-specs.md`, unless the configuration turns spec checks off (WCTL-CFG-010).
 - **WCTL-LOCK-001**: When `exec-build` runs a command, `workctl` shall hold an exclusive OS file lock on `<git-common-dir>/workctl-build.lock` for the command's duration. On Windows it shall complete a program name with the same endings as a configured check (WCTL-CHECK-001), so `npm` finds `npm.cmd`.
+
+## Handoff
+
+- **WCTL-HAND-001**: When `finish` runs and the task's checkout has staged, unstaged, untracked or unmerged changes, or a merge, rebase, cherry-pick, revert or bisect in progress, `workctl` shall refuse, list every change and name `--allow-dirty`. With `--allow-dirty` it shall finish and record `uncommitted: [{"path", "changes"}]` in `task_finished`. The lease files shall never count. A checkout that no longer exists has nothing uncommitted. One that cannot be read completely, or is not the task's checkout, shall be refused with no override.
+- **WCTL-HAND-002**: When `finish` runs and the task branch's commit is already in the target branch, `workctl` shall refuse and name `--allow-empty`. With `--allow-empty` it shall finish and record `empty: true` in `task_finished`. If there is no target branch yet, nothing is compared.
+- **WCTL-HAND-003**: When the holder finishes a task whose lease has expired, `workctl` shall accept it only if no dependency, scope or hotspot blocker exists at that moment. Otherwise the message shall say what blocks it and name `workctl recover <ID>`. The task shall stay `claimed`.
+- **WCTL-HAND-004**: When `reopen` runs on a task whose review is live, `workctl` shall require that review's identity (`--review` or `WORKCTL_REVIEW`), or `--force` with a non-empty `--reason`. It shall otherwise refuse and name the reviewer and the time left. `task_reopened` shall then also record `review_fence`, `reviewer` and `forced`. A live review without an identity shall need `--force`. Without a live review, `reopen` shall need neither.
+
+### Handoff edge audit
+
+| Case | Expected outcome |
+| --- | --- |
+| Only `.worktree-lease.json` or its temporary file is untracked | Finishes. |
+| Ignored files, such as build output | Not listed. They were never going to be submitted. |
+| One file is staged and edited again | Listed once, as staged and unstaged. |
+| The checkout was removed after the last commit | Finishes. The commit is on the branch. |
+| A folder in the checkout cannot be opened | Refused, also with `--allow-dirty`. |
+| The author forgot to commit, so the branch is still at its start | Refused as uncommitted work, or as empty if the checkout is clean. |
+| The branch was merged into the target before `finish` | Refused as empty. `--allow-empty` accepts it. |
+| Both overrides apply | Both are needed, and both are recorded. |
+| The lease expired and nobody took over | Finishes. |
+| The lease expired and an overlapping task was claimed since | Refused. The identity is still the current one, so it finishes once nothing blocks it. |
+| `reopen --force` without `--reason` | Refused. |
+| The review has expired or was released | Reopens without identity or `--force`. |
 
 ## Command output
 
 - **WCTL-OUT-001**: When the reader of a command's output has gone, `workctl` shall finish the command's work and return the exit code it would have returned otherwise. When output fails for any other reason, such as a full disk, it shall report the failure.
 - **WCTL-OUT-002**: When a claim or transfer has committed but its identity could not be written, `workctl` shall fail, name the task and its new owner, and explain how to regain the task. The message shall not contain the identity.
+
+## Ledger format
+
+- **WCTL-VER-001**: When `version --json` runs, `workctl` shall print `version` and `ledger_format`, the number of the ledger format it writes, without needing a repository. `version` and `--version` shall print the one line `workctl <version>`.
+- **WCTL-VER-002**: When a command opens a ledger whose `PRAGMA user_version` is higher than its own format, `workctl` shall refuse before it reads or writes a table, name both numbers and `workctl update`, and leave the ledger unchanged. This applies to commands that only read, the dashboard and `gc-worktrees` as well.
+- **WCTL-VER-003**: When a command that may write opens a ledger with a lower number, `workctl` shall add what is missing and set the number in one transaction. The first format is 1. The number 0 shall mean a ledger from before the number existed. A command that only reads shall accept a lower number and change nothing.
+
+| Case | Expected outcome |
+| --- | --- |
+| A new ledger is created | It has format 1. |
+| A ledger with number 0 is opened by `ready` | Read as before. The number stays 0. |
+| The same ledger is opened by `claim` | Missing columns are added and the number becomes 1. |
+| Two processes upgrade it at the same moment | Both succeed. |
+| The ledger has format 2 and this copy writes 1 | Every command that opens the ledger is refused. `version` and `update` still work. |
 
 ## Recovering interrupted work
 
@@ -139,13 +220,26 @@
 ## Worktree garbage collection
 
 - **WCTL-GC-001**: When `gc-worktrees` executes without `--apply`, `workctl` shall run in strictly read-only dry-run mode, reporting every eligible worktree and every skipped worktree with its exact skip reason while making zero filesystem, Git, or database mutations.
-- **WCTL-GC-002**: When evaluating a worktree for garbage collection, `workctl` shall classify it as eligible only when all of the following hold: (1) it is not the primary worktree, not the caller's current worktree, and not checked out on the target branch, `main` or `master`; (2) it is an unlocked, existing linked worktree whose `task/<slug>` branch matches a registered task in `workctl.db` in state `done`; (3) that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`; (4) `git status --porcelain` excluding `.worktree-lease.json` is empty and Git could open every folder; and (5) its branch commit is an ancestor of the target branch.
-- **WCTL-GC-003**: When `gc-worktrees --apply` executes, for each eligible worktree `workctl` shall remove `.worktree-lease.json` if present, remove the worktree with `git worktree remove <path>`, delete the local merged branch with `git branch -d <branch>` or, when the target branch is not checked out, atomically at the commit found merged, append an auditable `worktree_gc` event recording the removed path and branch inside `BEGIN IMMEDIATE`, and run `git worktree prune` if at least one worktree was removed.
+- **WCTL-GC-002**: When evaluating a worktree for garbage collection, `workctl` shall classify it as eligible only when all of the following hold: (1) it is not the primary worktree, not the caller's current worktree, and not checked out on the target branch, `main` or `master`; (2) it is an unlocked, existing linked worktree whose `task/<slug>` branch matches a registered task in `workctl.db` in state `done`, at the path the ledger recorded for that task (WCTL-GC-004); (3) that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`; (4) `git status --porcelain` excluding `.worktree-lease.json` is empty and Git could open every folder; (5) its branch commit is an ancestor of the target branch; and (6) its contents allow removal (WCTL-GC-005, WCTL-GC-006).
+- **WCTL-GC-003**: When `gc-worktrees --apply` executes, for each eligible worktree `workctl` shall inspect it again (WCTL-GC-007), remove `.worktree-lease.json` if present, remove the worktree with `git worktree remove <path>`, delete the local merged branch with `git branch -d <branch>` or, when the target branch is not checked out, atomically at the commit found merged, append an auditable `worktree_gc` event recording the removed path and branch inside `BEGIN IMMEDIATE`, and run `git worktree prune` if at least one worktree was removed.
+- **WCTL-GC-004**: When a worktree is on a done task's branch but at another path than the one recorded for the task, `workctl` shall skip it with the reason `not the checkout recorded for task <ID>`. It shall also skip one whose task has no recorded path.
+- **WCTL-GC-005**: When a worktree contains ignored files that are neither lease files nor match `disposable_files` in the configuration in force, `workctl` shall skip it with the reason `contains <N> ignored file(s)` and list each on its own line as `  ignored | <path>`. With `--include-ignored` it shall be eligible if nothing else stands in the way, the dry run shall list the same files, and `worktree_gc` shall record them as `ignored_files`. If the configuration cannot be read, nothing shall count as disposable.
+- **WCTL-GC-006**: When a worktree contains another worktree or Git repository, contains a junction or a link to a directory on Windows, or cannot be read completely, `workctl` shall skip it and name the path that stands in the way. No option shall override that. The search shall look inside ignored folders too and shall never follow a link or junction.
+- **WCTL-GC-007**: When `gc-worktrees --apply` removes a worktree, `workctl` shall hold `workctl-lease.lock`, and repeat every check of WCTL-GC-002 with fresh data immediately before the removal of that worktree. If a check fails now, it shall skip that worktree with the reason and go on with the others.
 
 ### Worktree GC edge audit
 
 | Case | Expected outcome |
 | --- | --- |
+| A done task's checkout contains `.env`, ignored by Git | Skipped, and `.env` is listed. `--include-ignored` removes it and records its name. |
+| It contains `target/` in the `rust` profile | Eligible. |
+| It contains `node_modules/` in the `generic` profile | Skipped until the repository lists `node_modules/**` in `disposable_files`. |
+| Someone added a worktree by hand for a task branch at another path | Skipped. workctl did not make it. |
+| A worktree of another branch lies inside the checkout, in an ignored folder | Skipped, also with `--include-ignored`. |
+| A junction in the checkout points to a folder elsewhere | Skipped on Windows. The folder behind it is not opened. |
+| A symbolic link on Linux or macOS | Removed as a link. Its target is untouched. |
+| A file appears between the evaluation and the removal | The second inspection finds it. The checkout is kept. |
+| A task is claimed while cleanup runs | The claim waits for the lock. |
 | Primary worktree or any worktree on `main` / `master` | Always skipped; never removed or branch-deleted. |
 | Caller invokes `gc-worktrees` from inside a `done` worktree | Skipped as the active current worktree so the caller's checkout is preserved. |
 | Task is `ready`, `claimed`, `in_review`, or `blocked` | Skipped with the task's current state; never removed. |
@@ -160,7 +254,7 @@
 
 ## Compact multi-agent summary
 
-- **WCTL-SUM-001**: When `summary` executes, `workctl` shall print a read-only compact dashboard and shall not modify task rows, integration leases, or the event log. The dashboard shall contain one `states` line with counts for `ready`, `claimed`, `in_review`, `done`, and `blocked` plus their total. It shall list every active task lease, defined as `state = claimed` with `lease_expires_at` strictly greater than the current epoch second, ordered by task id, showing agent, fence token, remaining TTL in seconds, branch, and worktree path, using `-` when agent, branch, or worktree path is absent. It shall list every open integration lease whose phase is `claimed`, `checking`, or `verified`, ordered by task id, showing agent, integration fence, phase, and remaining TTL in seconds, or `EXPIRED` when `expires_at` is less than or equal to the current epoch second. Released and published integration leases shall be omitted, and a missing `integration_leases` table shall produce an empty integration section. It shall list the ready queue using the same claimability rules as `ready` (task state `ready` or an expired claim, every dependency `done`, and scope disjoint from every active claim), ordered by task id, tagging each row `READY` or `EXPIRED-RECLAIMABLE` and showing segment and title. It shall list every task with a `recovery` blocker under `recover`, ordered by task id, showing the reason code, previous agent, fence and change counts. When a section has no rows, that section shall print `(none)`. When the configuration is unusable, it shall also print one `config` line with the reason.
+- **WCTL-SUM-001**: When `summary` executes, `workctl` shall print a read-only compact dashboard and shall not modify task rows, integration leases, or the event log. The dashboard shall contain one `states` line with counts for `ready`, `claimed`, `in_review`, `done`, and `blocked` plus their total. It shall list every active task lease, defined as `state = claimed` with `lease_expires_at` strictly greater than the current epoch second, ordered by task id, showing agent, fence token, remaining TTL in seconds, branch, and worktree path, using `-` when agent, branch, or worktree path is absent. It shall list every open integration lease whose phase is `claimed`, `checking`, or `verified`, ordered by task id, showing agent, integration fence, phase, and remaining TTL in seconds, or `EXPIRED` when `expires_at` is less than or equal to the current epoch second. Released and published integration leases shall be omitted, and a missing `integration_leases` table shall produce an empty integration section. It shall list the ready queue using the same claimability rules as `ready` (task state `ready` or an expired claim, every dependency `done`, and scope disjoint from every active claim), ordered by task id, tagging each row `READY` or `EXPIRED-RECLAIMABLE` and showing segment and title. It shall list every task with a `recovery` blocker under `recover`, ordered by task id, showing the reason code, previous agent, fence and change counts. When a section has no rows, that section shall print `(none)`. When the configuration is unusable, it shall also print one `config` line with the reason. When a task has a warning (WCTL-READY-004), it shall also print one `warn` line for each.
 
 ### Summary edge audit
 
@@ -191,6 +285,7 @@
 - **WCTL-READY-001**: When evaluating task claimability for `claim`, `ready`, `explain`, `summary`, or `dashboard`, `workctl` shall use one shared authoritative readiness evaluator over a single observation timestamp so every surface agrees 1-to-1 on `claimable`, `expired`, and active blockers. A task shall be claimable if and only if: (1) its state is `ready`, or `claimed` with an expired lease (`lease_expires_at` absent or `<= now`); (2) every dependency in `depends_on` exists in `tasks` and is in state `done`; (3) its `scope_paths` do not overlap any other task holding an active unexpired task lease (`state = 'claimed'` and `lease_expires_at > now`) or active open integration lease (`state = 'in_review'`, matching `task_fence`, `phase IN ('claimed', 'checking', 'verified')`, and `expires_at > now`); (4) when `allow_hotspot = true`, no other task with `allow_hotspot = true` holds an active unexpired task lease or active open integration lease; (5) its expected checkout is absent or is its own verified, clean worktree (WCTL-REC-002, WCTL-REC-004); and (6) the repository's configuration is usable (WCTL-CFG-009).
 - **WCTL-READY-002**: When `ready [--all] [--task <ID>] [--json]` or `explain <ID> [--json]` executes, `workctl` shall open `workctl.db` strictly read-only (`SQLITE_OPEN_READ_ONLY` with `PRAGMA query_only = ON`) inside one read snapshot without mutating the database, creating missing database files, migrating schemas, acquiring write locks, expiring leases, or creating worktrees. Without flags, `ready` shall preserve the compact claimable-only text format; `--all`, `--task <ID>`, and `explain <ID>` shall expose state, dependency (ID and current state), overlapping active scope lease (conflicting task ID, lease kind, agent, fence, remaining TTL, and overlapping scope patterns), and hotspot lock contention blockers; `--json` shall produce deterministic JSON ordered by task ID, blocker identity, and overlapping scope patterns.
 - **WCTL-READY-003**: When another task holds an expired task lease (`lease_expires_at <= now`), an expired integration lease (`expires_at <= now`), a closed integration lease (`released` or `published`), or a stale integration lease (`task_fence` mismatch or task not `in_review`), the authoritative readiness evaluator and `claim` shall not treat it as an active scope or hotspot blocker, and `claim` allow/deny outcomes shall match the evaluator's `claimable` verdict 1-to-1.
+- **WCTL-READY-004**: When a task in state `ready` or `claimed` overlaps the scope of a task that is `in_review` and has no live review, the shared evaluator shall add a warning, unless the first task depends on the second. A warning shall not change `claimable`, `status` or `blockers`. `claim`, `ready`, `explain`, `summary` and `doctor` shall show it with the ID of the task in review and the overlapping scopes. The JSON of a task in `ready` and `explain`, and the document of `claim --json` and `recover --resume --json`, shall have a list `warnings`, empty if there is none, of objects with `kind: "in_review_overlap"`, `task_id`, `agent`, `overlaps` (as in a `scope` blocker) and `detail`. `doctor` shall report the finding `in_review_overlap` as a warning.
 
 ### Readiness & blocker edge audit
 
@@ -201,6 +296,10 @@
 | Task depends on an incomplete (`ready`, `claimed`, `in_review`, `blocked`) or missing task | `claimable = false`; `dependency` blocker reports exact upstream task ID and current state (`missing` if unregistered); `claim` rejects. |
 | Task's `scope_paths` overlap another task with an active unexpired claim lease | `claimable = false`; `scope` blocker reports conflicting task ID, `lease_kind = "task"`, holder agent, fence, positive TTL, and all overlapping scope pairs; `claim` rejects. |
 | Task's `scope_paths` overlap another `in_review` task with a live open integration lease | `claimable = false`; `scope` blocker reports conflicting task ID, `lease_kind = "integration"`, integrator agent, integration fence, phase, positive TTL, and overlapping scope pairs; `claim` rejects. |
+| Task's `scope_paths` overlap an `in_review` task that nobody is reviewing | `claimable = true` with one `in_review_overlap` warning. `claim` succeeds and prints it on standard output. |
+| The task depends on that task in review | No warning. The `dependency` blocker already orders them. |
+| Someone then claims the review | The warning becomes a `scope` blocker. |
+| An existing `task/<id>` branch has commits that nobody claimed | `claimable = false` with the `recovery` blocker `unrecorded_branch` (WCTL-LEASE-007). |
 | Task has `allow_hotspot = true` and another `allow_hotspot = true` task holds an active task or integration lease (even with disjoint scopes) | `claimable = false`; `hotspot` blocker reports conflicting task ID, lease kind, holder agent, fence, and positive TTL; `claim` rejects. |
 | Conflicting task's claim lease or integration lease is expired (`<= now`), closed (`released`/`published`), or stale (`task_fence` mismatch / reopened) | Not treated as an active conflict; `claimable = true` when no other blocker exists; `claim` succeeds. |
 | Task itself is `claimed` (active), `in_review`, `done`, or `blocked` | `claimable = false`; `state` blocker reports current state (and holder/TTL when active); `blocked` tasks also surface any dependency, scope, or hotspot blockers. |
@@ -256,14 +355,59 @@
 
 ## First-time setup
 
-- **WCTL-SETUP-001**: When `init` runs where Git finds no repository, `workctl` shall create one in the current directory only after the user agrees, either at a prompt or with `--create-repo`. Without a terminal and without that flag it shall change nothing, fail, and tell the caller to ask the user. When Git reports any other problem with the repository, `workctl` shall fail and shall not create one. Other commands outside a repository shall fail and name `init`.
+- **WCTL-SETUP-001**: When `init` runs where Git finds no repository, `workctl` shall create one in the current directory only after the user agrees, either at a prompt or with `--create-repo`. Without a terminal and without that flag it shall change nothing, fail, and tell the caller to ask the user. When Git reports any other problem with the repository, `workctl` shall fail and shall not create one. Other commands outside a repository shall fail and name `init`. `--create-repo` below the top of an existing repository is WCTL-SETUP-008.
 - **WCTL-SETUP-002**: When `init` runs in a repository in which no ref has a commit, `workctl` shall create one empty commit on the branch given by `--target`, or else on the current branch, and shall leave the index, untracked files and hooks alone. It shall say that existing files are not committed. If Git knows no author, the commit shall be made by `workctl <workctl@localhost>` and the user told how to set one. If that branch is not `main`, it shall become the target. A repository with any commit shall get none, and a claim in one without commits shall fail and name `init`.
 - **WCTL-SETUP-003**: When `init`, `claim` or `recover --resume` runs, `workctl` shall make sure that `<git-common-dir>/info/exclude` ignores `.worktree-lease.json` and its temporary file, keeping what the file already contains. It shall not change a tracked file. A failure shall be reported without failing the command.
 - **WCTL-SETUP-004**: When `init` runs without `--target`, none was recorded, and there is no local branch `main`, `workctl` shall say so and show the command that chooses another branch.
+- **WCTL-SETUP-005**: When an installer finishes, it shall name every other `workctl` that it finds on `PATH` and say which one a new terminal will run.
+- **WCTL-SETUP-006**: When the Windows installer adds its directory to the user's `PATH`, it shall put it first. If it is there already but further back, it shall move it to the front and keep the order of the rest.
+- **WCTL-SETUP-007**: When the installer for macOS and Linux adds its directory to a shell profile, it shall use a file that the shell already reads. It shall not create `~/.bash_profile` while `~/.profile` or `~/.bash_login` exists, because Bash would stop reading that file.
+- **WCTL-SETUP-008**: When `init --create-repo` runs in a folder that is inside a repository but not its top, `workctl` shall change nothing, fail, name the top of that repository and say that `init` without the option uses it.
+
+## Commit hook
+
+- **WCTL-HOOK-001**: When `init --hook` runs, `workctl` shall install a `pre-commit` hook that runs `verify-write --hook`, in the folder that Git uses for hooks. The hook shall start the copy of workctl that installed it, or `workctl` from `PATH` if that copy is gone, and shall fail with a message if there is neither. A hook that workctl wrote shall be brought up to date. Any other existing `pre-commit` hook shall stay unchanged, and `init` shall print the line to add to it. When `core.hooksPath` names a folder outside this clone's Git directory, that folder can belong to other repositories or be tracked, so `init` shall write nothing there and print the line as well. In both cases `init` shall succeed.
+- **WCTL-HOOK-002**: When `verify-write --hook` runs in a checkout that belongs to no task, it shall succeed and print nothing. A checkout belongs to a task if it is at a path recorded for one, is on a branch recorded for one, or has a lease file. In such a checkout `--hook` shall change nothing about `verify-write`, whatever state the task is in.
+- **WCTL-HOOK-003**: When `init` runs without `--hook` and no hook of workctl is installed, it shall say on standard output that commits are not checked and name `workctl init --hook`.
+
+| Case | Expected outcome |
+| --- | --- |
+| A person commits on `main` in the primary checkout | Passes. The hook is not about their work. |
+| An agent commits outside its scope with plain `git commit` | Refused by the hook. |
+| An agent that lost its task commits in the old checkout | Refused. Its identity belongs to an earlier fence. |
+| An agent commits after `finish` | Refused. The task is `in_review`. |
+| `WORKCTL_CLAIM` is not set in a task's checkout | Refused, and the message names it. |
+| The clone has no ledger | Passes. Nothing is created. |
+| The hook runs with `GIT_DIR` and `GIT_INDEX_FILE` set by Git | They select the commit that is being made. |
+| `git commit --no-verify` | Not checked here. The review compares the commit with the scope (WCTL-INT-005). |
+| `init --hook` runs twice | One hook, and the second run says that it is there. |
 
 ## Updates
 
-- **WCTL-UPD-001**: When `update` runs, `workctl` shall replace only a copy that has `update.json` beside it. It shall install a downloaded binary only if its SHA-256 equals the one in the release's `SHA256SUMS`, it starts, and it names the expected version. Any failure shall leave the installed version in place.
+- **WCTL-UPD-001**: When `update` runs, `workctl` shall replace only a copy that has `update.json` beside it. It shall install a downloaded binary only if its SHA-256 equals the one in the release's `SHA256SUMS`, it starts, and it names the expected version. A copy with a signing key shall also require WCTL-UPD-011. Any failure shall leave the installed version in place.
 - **WCTL-UPD-002**: When an update replaces the binary, `workctl` shall keep the replaced one as `workctl-previous`. `update --rollback` shall swap the two, and shall also work when it is run from `workctl-previous`.
 - **WCTL-UPD-003**: When `update --to <VERSION>` or `update --rollback` succeeds, `workctl` shall stay on that version until `update --unpin`.
 - **WCTL-UPD-004**: While automatic updates are on and no version is pinned, `workctl` shall look for a new version after a successful `init` or `finish`, at most once in 24 hours, and install it only if it is in the same series: the same minor version before 1.0, the same major version after. It shall announce a version of another series without installing it. Automatic updates shall be off until the user turns them on, and shall never change the result of the command they follow. No other command except `update` shall use the network.
+- **WCTL-UPD-005**: When an update replaces the binary, `workctl` shall move `workctl-previous` aside as `workctl-older` instead of deleting it. It shall delete `workctl-older` only after the new binary is in place, and shall put both back if any step fails.
+- **WCTL-UPD-006**: When any `update` action starts, `workctl` shall first finish or undo a swap that was interrupted, so that `workctl` exists and `workctl-previous` is the copy that ran before it. This shall also work from `workctl-previous` and `workctl-older`, and shall say what was repaired.
+- **WCTL-UPD-007**: When `update --to` or `update --rollback` is about to install a binary, `workctl` shall ask it for `version --json`. If its `ledger_format` differs from the one of the running copy, or it reports none, the command shall say so and what it means for ledgers that this copy has already written. It shall not refuse.
+- **WCTL-UPD-008**: When an automatic update runs after a command, all of it, including the programs it starts, shall end within 30 seconds. At the limit `workctl` shall stop those programs, leave the installed version in place and try again at the next interval.
+- **WCTL-UPD-009**: When `update` writes a temporary file, its name shall contain the process ID, so that two actions at once cannot use each other's files. Files that a dead process left behind shall be deleted by a later update.
+- **WCTL-UPD-010**: When `update.json` cannot be read or parsed, every `update` action shall fail and name the exact file, the problem and the way out: correct it, or run the installer again. The commands before an automatic update shall not be affected.
+- **WCTL-UPD-011**: When the running copy was built with a public key in `crates/workctl/release-key.pub`, `workctl` shall install only from a release whose `SHA256SUMS` has a valid minisign signature by that key in `SHA256SUMS.minisig`. A missing or wrong signature shall be refused and shall leave everything unchanged. Only debug builds shall accept another key, through `WORKCTL_FIXTURE_RELEASE_KEY`.
+- **WCTL-UPD-012**: When the running copy was built without a key, `update` shall work as in WCTL-UPD-001 and say that the download was checked for damage only, and `update --auto on` shall be refused with the reason. If automatic updates were already on, nothing shall be installed automatically.
+
+| Case | Expected outcome |
+| --- | --- |
+| The process dies at any step of the swap | The next `update` action, from whichever copy is left, restores a working `workctl` and the right `workctl-previous`. |
+| The new binary cannot be renamed into place | The installed and the previous copy are where they were. |
+| `update --check` runs while another update downloads | Both finish. |
+| `finish` runs without a connection, or with one that hangs | `finish` has already succeeded and returns within 30 seconds. |
+| The release server serves a changed binary with matching checksums | Refused by a copy with a key. |
+| `--to` installs a version from before `version --json` | It says that this version reports no ledger format. |
+
+## Working on workctl with workctl
+
+- **WCTL-SELF-001**: When `scripts/self-install` runs in any checkout of this repository, it shall build the commit at the tip of the target branch, not the current checkout, and install the result in `<git common dir>/bin`, also while the old copy runs. If the build fails, the old copy shall stay.
+- **WCTL-SELF-002**: The integration tests and examples shall start every child process without the `WORKCTL_*` and `GIT_*` variables of their own environment, except those that the test sets. They shall pass when started from a claimed task, a Git hook or `integrate verify`.
+- **WCTL-SELF-003**: Continuous integration shall run `config --check` on this repository's `workctl.toml`.

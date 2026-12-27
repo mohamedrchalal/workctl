@@ -1,10 +1,12 @@
 //! End-to-end CLI integration tests for authoritative read-only readiness explanations
 //! (`workctl ready`, `workctl explain`) and 1-to-1 parity with `workctl claim` and `workctl summary`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -19,7 +21,9 @@ use serde_json::Value;
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
+    let mut command = command::at(Some(dir), bin);
+    review::lend(&mut command, dir, args)?;
+    command
         .args(args)
         .output()
         .with_context(|| format!("launch {bin} {args:?}"))

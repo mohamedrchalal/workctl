@@ -1,6 +1,6 @@
 //! CLI coverage for the read-only `workctl summary` dashboard.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 
 use std::fs::{self, File};

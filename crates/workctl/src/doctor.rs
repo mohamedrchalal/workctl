@@ -3,23 +3,36 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{ChangeCounts, LeaseFile, Observations, observe, peek_lease_file};
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
 use crate::gc::{
     WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
     same_path,
 };
+use crate::git::repo_root;
+use crate::output;
 use crate::readiness::{
     OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
     is_active_task_claim, live_integration_for_task, load_open_integration_leases,
 };
 use crate::rules::{self, Target};
 use crate::trust::{self, TrustStatus};
+
+#[derive(Debug, clap::Args)]
+pub struct DoctorArgs {
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Exit non-zero when one or more error-severity findings are detected.
+    #[arg(long, default_value_t = false)]
+    strict: bool,
+}
 
 /// Diagnostic finding severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -1065,6 +1078,26 @@ pub fn format_doctor_json(report: &DoctorReport) -> Result<String> {
     let mut rendered = serde_json::to_string_pretty(report)?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+/// Runs `workctl doctor`.
+// @spec WCTL-DOC-001
+// @spec WCTL-DOC-002
+// @spec WCTL-DOC-003
+pub fn run(args: &DoctorArgs) -> Result<ExitCode> {
+    let conn = read_ledger()?;
+    let root = repo_root()?;
+    let report = run_doctor(&conn, &root)?;
+    let rendered = if args.json {
+        format_doctor_json(&report)?
+    } else {
+        format_doctor_text(&report)?
+    };
+    output::report(&rendered)?;
+    if args.strict && report.error_count > 0 {
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

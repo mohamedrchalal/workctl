@@ -1,7 +1,7 @@
 //! Updates, pins and rollbacks in a disposable install directory. The release is a local folder,
 //! so nothing here uses the network.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 
 use std::fs;

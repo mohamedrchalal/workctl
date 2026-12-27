@@ -10,10 +10,22 @@ use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::config::{CONFIG_FILE, Checks, show_command};
-use crate::git::hash_bytes;
+use crate::db::{open_db_readonly, open_ledger};
+use crate::git::{git_common_dir, hash_bytes, repo_root};
+use crate::output::{self, say};
 use crate::rules::{self, Rules, setting, store_setting};
 
 const TRUST_KEY: &str = "trusted_checks";
+
+#[derive(Debug, clap::Args)]
+pub struct TrustArgs {
+    /// Approve the commands shown with this digest.
+    #[arg(long, value_name = "DIGEST")]
+    accept: Option<String>,
+    /// Withdraw approval.
+    #[arg(long, default_value_t = false, conflicts_with = "accept")]
+    revoke: bool,
+}
 
 /// Whether verification may run the configured checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,4 +160,22 @@ pub fn accept(conn: &mut Connection, root: &Path, expected: &str) -> Result<usiz
 // @spec WCTL-TRUST-002
 pub fn revoke(conn: &Connection) -> Result<()> {
     store_setting(conn, TRUST_KEY, None)
+}
+
+/// Runs `workctl trust`.
+// @spec WCTL-TRUST-002
+pub fn run(args: &TrustArgs) -> Result<()> {
+    let root = repo_root()?;
+    if args.revoke {
+        revoke(&open_ledger()?)?;
+        say!("Approval withdrawn. Verification will not run repository commands")?;
+    } else if let Some(digest) = args.accept.as_deref() {
+        let count = accept(&mut open_ledger()?, &root, digest)?;
+        say!("Approved {count} command(s) for this clone. Any change needs approval again")?;
+    } else {
+        let conn = open_db_readonly(&git_common_dir()?)?;
+        let rules = rules::load_with_note(conn.as_ref(), &root)?;
+        output::report(&show(conn.as_ref(), &root, &rules)?)?;
+    }
+    Ok(())
 }

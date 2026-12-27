@@ -11,14 +11,25 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, Config, DEFAULT_TARGET, check_branch_name, show_command};
-use crate::db::{now_epoch_secs, table_exists};
-use crate::git::{checked_git_output, git_output, run_git};
+use crate::db::{now_epoch_secs, open_db_readonly, table_exists};
+use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
 use crate::integration_git::pending_publication;
 use crate::lease::LeaseLock;
+use crate::output::{self, complain, say};
 use crate::readiness::load_open_integration_leases;
 use crate::trust;
 
 const TARGET_KEY: &str = "target_branch";
+
+#[derive(Debug, clap::Args)]
+pub struct ConfigArgs {
+    /// Validate the `workctl.toml` in this checkout before you commit it.
+    #[arg(long, default_value_t = false)]
+    check: bool,
+    /// Emit versioned machine-readable JSON output.
+    #[arg(long, default_value_t = false, conflicts_with = "check")]
+    json: bool,
+}
 
 /// Branch that work is published to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,6 +324,8 @@ pub fn to_json(conn: Option<&Connection>, rules: &Rules) -> Result<Value> {
         ("protected_files", json!(all_protected(config))),
         ("checks", json!(config.checks.commands())),
         ("spec_check", json!(config.spec_check)),
+        ("self_review", json!(config.self_review)),
+        ("disposable_files", json!(config.disposable_files)),
     ] {
         settings.insert(
             name.to_owned(),
@@ -377,6 +390,16 @@ pub fn to_text(conn: Option<&Connection>, rules: &Rules) -> Result<String> {
     row("lease_minutes", &config.lease_minutes.to_string())?;
     row("protected_files", &show_command(&all_protected(config)))?;
     row("spec_check", &config.spec_check.to_string())?;
+    row("self_review", &config.self_review.to_string())?;
+    let disposable = show_command(&config.disposable_files);
+    row(
+        "disposable_files",
+        if disposable.is_empty() {
+            "none"
+        } else {
+            &disposable
+        },
+    )?;
     let commands = config.checks.commands();
     let status = trust::status(conn, &config.checks)?;
     row("checks", status.describe())?;
@@ -384,4 +407,56 @@ pub fn to_text(conn: Option<&Connection>, rules: &Rules) -> Result<String> {
         writeln!(out, "  {}", show_command(&command))?;
     }
     Ok(out)
+}
+
+/// Loads the rules in force and points out a file in this checkout that is not.
+// @spec WCTL-CFG-008
+pub fn load_with_note(conn: Option<&Connection>, root: &Path) -> Result<Rules> {
+    let rules = load(conn, root)?;
+    if let Some(note) = unlanded_note(&rules, root) {
+        complain!("{note}");
+    }
+    Ok(rules)
+}
+
+/// Prints the same note for commands that load the rules themselves and report their own errors.
+// @spec WCTL-CFG-008
+pub fn note_unlanded_file(conn: &Connection) -> Result<()> {
+    let root = repo_root()?;
+    if let Ok(rules) = load(Some(conn), &root)
+        && let Some(note) = unlanded_note(&rules, &root)
+    {
+        complain!("{note}");
+    }
+    Ok(())
+}
+
+/// Runs `workctl config`.
+// @spec WCTL-CFG-008
+pub fn run(args: &ConfigArgs) -> Result<()> {
+    let root = repo_root()?;
+    let conn = open_db_readonly(&git_common_dir()?)?;
+    if args.check {
+        let config = read_working_copy(&root)?
+            .with_context(|| format!("this checkout has no `{CONFIG_FILE}`"))?;
+        say!(
+            "`{CONFIG_FILE}` in this checkout is valid (profile {})",
+            config.profile.as_str()
+        )?;
+        let target = target(conn.as_ref())?.branch;
+        if let Some(named) = config.target_branch.filter(|named| *named != target) {
+            say!(
+                "It names `{named}` as the target, but workctl follows `{target}` until you run `workctl init --target`"
+            )?;
+        }
+        return Ok(());
+    }
+    let rules = load_with_note(conn.as_ref(), &root)?;
+    if args.json {
+        let doc = to_json(conn.as_ref(), &rules)?;
+        say!("{}", serde_json::to_string_pretty(&doc)?)?;
+    } else {
+        output::report(&to_text(conn.as_ref(), &rules)?)?;
+    }
+    Ok(())
 }

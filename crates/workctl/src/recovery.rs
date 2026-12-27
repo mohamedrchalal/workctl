@@ -12,20 +12,45 @@ use crate::checkout::{
 };
 use crate::db::{
     TaskRecord, describe_stale_fence, evaluate_in_ledger, last_holder, list_tasks, now_epoch_secs,
+    open_ledger, read_ledger,
 };
 use crate::doctor::lease_file_standing;
 use crate::git::{git_common_dir, repo_root};
-use crate::lease::{ClaimOutcome, LeaseLock, Transfer, transfer};
+use crate::lease::{ClaimOutcome, LeaseLock, SCHEMA_VERSION, Transfer, print_outcome, transfer};
+use crate::output::{self, say};
 use crate::readiness::{
     ReadinessBlocker, ReadinessStatus, TaskReadiness, evaluate_task, format_blocker_line,
     format_claim_rejection, in_read_snapshot, load_open_integration_leases,
 };
+use crate::rules::note_unlanded_file;
 
-/// Version of the JSON documents printed by `claim --json` and `recover --json`.
-pub const SCHEMA_VERSION: u32 = 1;
 /// Changed files listed in JSON before the list is cut short. Counts are always complete.
 const MAX_JSON_FILES: usize = 200;
 const MAX_TEXT_FILES: usize = 12;
+
+#[derive(Debug, clap::Args)]
+pub struct RecoverArgs {
+    /// Task ID to inspect or resume.
+    id: String,
+    /// Take over the inspected checkout in place. Nothing in it is reset, cleaned or committed.
+    #[arg(long, default_value_t = false, requires_all = ["agent", "fence", "state", "reason"])]
+    resume: bool,
+    /// New owner of the task.
+    #[arg(long, requires = "resume")]
+    agent: Option<String>,
+    /// Fence shown by the inspection.
+    #[arg(long, requires = "resume")]
+    fence: Option<i64>,
+    /// State digest shown by the inspection.
+    #[arg(long, requires = "resume")]
+    state: Option<String>,
+    /// Why the task is changing hands. Recorded in the task history.
+    #[arg(long, requires = "resume")]
+    reason: Option<String>,
+    /// Emit versioned machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
 
 /// Who held the task before, and until when.
 #[derive(Debug, Clone, Serialize)]
@@ -410,6 +435,37 @@ fn write_files(out: &mut String, files: &[ChangedFile], truncated: bool) -> Resu
     }
     if files.len() > MAX_TEXT_FILES || truncated {
         writeln!(out, "              and more; use --json for the list")?;
+    }
+    Ok(())
+}
+
+/// Runs `workctl recover`.
+// @spec WCTL-REC-001, WCTL-REC-003
+pub fn run(args: &RecoverArgs) -> Result<()> {
+    if let (true, Some(agent), Some(fence), Some(state), Some(reason)) = (
+        args.resume,
+        &args.agent,
+        args.fence,
+        &args.state,
+        &args.reason,
+    ) {
+        let request = ResumeRequest {
+            id: &args.id,
+            agent,
+            fence,
+            state,
+            reason,
+        };
+        let mut conn = open_ledger()?;
+        note_unlanded_file(&conn)?;
+        let outcome = resume(&mut conn, request)?;
+        return print_outcome("recovery", "Recovered", &outcome, args.json);
+    }
+    let report = inspect(&read_ledger()?, &repo_root()?, &args.id)?;
+    if args.json {
+        say!("{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        output::report(&format_text(&report)?)?;
     }
     Ok(())
 }

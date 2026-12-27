@@ -6,16 +6,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
 use crate::db::{
-    TaskRecord, init_schema, list_tasks, open_db, open_db_readonly, record_worktree_gc_event,
+    TaskRecord, append_event, list_tasks, now_epoch_secs, open_db_readonly, open_ledger,
     table_exists,
 };
 use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
 use crate::integration;
+use crate::output;
 use crate::rules::{self, Target};
+
+#[derive(Debug, clap::Args)]
+pub struct GcArgs {
+    /// Remove eligible worktrees, delete merged local branches, and append `worktree_gc` events.
+    #[arg(long, default_value_t = false)]
+    apply: bool,
+    /// Also collect checkouts that contain ignored files, which are deleted with them.
+    #[expect(dead_code, reason = "HARD-GC implements WCTL-GC-005 with it")]
+    #[arg(long, default_value_t = false, hide = true)]
+    include_ignored: bool,
+}
+
+/// Runs `workctl gc-worktrees`.
+pub fn run(args: &GcArgs) -> Result<()> {
+    output::report(&format_gc_report(&run_gc_worktrees(args.apply)?))
+}
 
 /// Whether a worktree is the primary checkout or a linked worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,19 +110,12 @@ struct EvalContext {
 
 /// Evaluates worktrees in dry-run mode or removes eligible merged `done` worktrees with `--apply`.
 // @spec WCTL-GC-001, WCTL-GC-002, WCTL-GC-003
-pub fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
+fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
     let common_dir = git_common_dir()?;
     let current_root = repo_root()?;
     let worktrees = list_worktrees(&current_root)?;
 
-    let mut rw_conn = if apply {
-        let conn = open_db(&common_dir)?;
-        init_schema(&conn)?;
-        integration::init_schema(&conn)?;
-        Some(conn)
-    } else {
-        None
-    };
+    let mut rw_conn = if apply { Some(open_ledger()?) } else { None };
 
     let preview = if apply {
         None
@@ -156,7 +166,7 @@ pub fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
 /// Formats a [`GcReport`] for human- and script-readable CLI output.
 // @spec WCTL-GC-001, WCTL-GC-003
 #[must_use]
-pub fn format_gc_report(report: &GcReport) -> String {
+fn format_gc_report(report: &GcReport) -> String {
     let mut out = String::new();
     if report.applied {
         for item in &report.removed {
@@ -426,6 +436,34 @@ fn remove_single_worktree(
         &item.path,
         &item.branch,
     )?;
+    Ok(())
+}
+
+/// Appends an auditable `worktree_gc` event inside a `BEGIN IMMEDIATE` transaction.
+// @spec WCTL-GC-003
+fn record_worktree_gc_event(
+    conn: &mut Connection,
+    task_id: &str,
+    fence_token: i64,
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<()> {
+    let now = now_epoch_secs()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    append_event(
+        &tx,
+        task_id,
+        "worktree_gc",
+        None,
+        Some(fence_token),
+        &serde_json::json!({
+            "worktree_path": worktree_path.to_string_lossy(),
+            "branch": branch,
+        })
+        .to_string(),
+        now,
+    )?;
+    tx.commit()?;
     Ok(())
 }
 

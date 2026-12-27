@@ -7,9 +7,42 @@
 - All state mutations execute inside `BEGIN IMMEDIATE` transactions with a busy timeout.
 - Monotonic `fence_token` prevents zombie worktrees from committing after lease expiration and reclaim.
 - Review bounce-backs transition `in_review` (or `blocked`) tasks back to `ready` via `workctl reopen`, clearing `agent` and `lease_expires_at` while preserving `fence_token`, `branch`, and `worktree_path` so the next `claim` reuses the existing worktree with a fresh incremented `fence_token`.
-- Lease transfers (`claim` and `recover --resume`) serialize on `<git-common-dir>/workctl-lease.lock`. The operating system releases the lock if the process dies.
+- `PRAGMA user_version` holds the ledger format. See *Ledger format*.
+- Lease transfers (`claim` and `recover --resume`) and cleanup serialize on `<git-common-dir>/workctl-lease.lock`. The operating system releases the lock if the process dies.
 - Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
 - Under the `rust` profile, build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
+
+## Refusing and overriding
+
+A command that finds something it cannot vouch for refuses and says what it found. A person can override most refusals with an option. The option is recorded in the event history, and everything it let through is listed there by name. The refusals without an override are those where a mistake could not be undone, or where an option would remove the point of the check.
+
+| Refusal | Override | Recorded in |
+| --- | --- | --- |
+| `integrate verify`, `integrate publish`: a path outside the task's scope | `verify --allow-out-of-scope "<REASON>"` | `integration_verify_started`, `integration_verified`: `out_of_scope` |
+| `integrate verify`, `integrate publish`: a protected file without `--hotspot` | none | |
+| `finish`: uncommitted changes | `--allow-dirty` | `task_finished`: `uncommitted` |
+| `finish`: the commit is already in the target | `--allow-empty` | `task_finished`: `empty` |
+| `finish`: the checkout cannot be read | none | |
+| `reopen`: someone else's live review | `--force --reason "<TEXT>"` | `task_reopened`: `forced`, `reviewer`, `review_fence` |
+| `claim`: commits on a branch that the ledger never recorded | `--adopt-branch` | `task_claimed`: `adopted_commits` |
+| `gc-worktrees`: ignored files | `--include-ignored` | `worktree_gc`: `ignored_files` |
+| `gc-worktrees`: another worktree or repository inside, a junction, an unreadable folder | none | |
+
+Two things only warn. Overlap with a task that waits for a review does not mean that anything is wrong, and ignored files in a candidate checkout are normal. A refused command exits with status 1 and leaves the ledger as it was. A command that only warns exits with status 0 and prints the warning on standard output.
+
+## Ledger format
+
+A binary that does not know a column cannot keep the rule behind it. An older copy, reached by a rollback or by another `PATH`, would write a claim without the fields that a newer copy relies on. The ledger therefore carries a number in `PRAGMA user_version`, `LEDGER_FORMAT` in `db.rs` is the number that a binary writes, and every command refuses a higher one. The number rises when an older version would misread or damage the ledger, not with every new column.
+
+The number cannot protect a ledger from copies that are older than the number itself. They ignore it. That is why `update --to` and `--rollback` ask the other binary for `version --json` and say so when it reports no format.
+
+Format 1 is the format of this work. Its columns:
+
+| Column | Contents |
+| --- | --- |
+| `integration_leases.review_token` | The review identity. It counts only if its fence is the fence of the review. |
+| `integration_leases.self_review` | 1 if the reviewer has held the task, 0 if not, empty for reviews of older versions. |
+| `integration_leases.allowed_reason`, `allowed_paths` | The reason and the JSON list of paths that the last verification accepted outside the scope. Cleared by a new claim or attempt. |
 
 ## First-time setup
 
@@ -18,6 +51,8 @@
 - **Repository.** `init` asks before it runs `git init`. Agents usually have no terminal, so they get an error that tells them to ask the user and names `--create-repo`. Only Git's own "not a git repository (or any of the parent directories)" counts as missing. A broken `.git` file or a repository with an untrusted owner stays an error, because a new repository would hide the real one.
 - **First commit.** Worktrees need a commit to start from. It is built with `commit-tree` from the empty tree instead of `git commit`, so staged files are not swept in and hooks do not run. Committing the user's files is their decision: they may include secrets.
 - **Lease files.** The ignore rule is in `<git-common-dir>/info/exclude`, which all worktrees of a clone share and nobody has to commit. `claim` and `recover --resume` add it too, for clones that an older version set up.
+- **Commit hook.** `verify-write` protects nothing if nobody runs it. `init --hook` installs a `pre-commit` hook that does. It is a choice, because hooks also affect the person who works in the clone. In hook mode a checkout that belongs to no task passes, so their commits go on as before. A hook that somebody else wrote is never changed, and neither is a hook folder outside this clone's Git directory: a global `core.hooksPath` would put the check into every repository of that person. In those cases `init` prints the line to add. A hook can be skipped with `--no-verify`, so the review repeats the comparison. The hook starts the copy that installed it, because `PATH` can lead to another one.
+- **Which copy runs.** The installers name every other `workctl` on `PATH`. On Windows the installer's directory goes to the front of the user's `PATH`. The system's `PATH` still comes first, which only a message can help with.
 
 ## Repository configuration
 
@@ -31,6 +66,8 @@ worktree_path = "../wt-{id}"
 lease_minutes = 45
 protected_files = ["package.json", "package-lock.json"]
 checks = [["npm", "run", "lint"], ["npm", "test"]]
+self_review = false
+disposable_files = ["node_modules/**", "dist/**"]
 ```
 
 | Setting | Without it: `rust` | Without it: `generic` |
@@ -43,6 +80,8 @@ checks = [["npm", "run", "lint"], ["npm", "test"]]
 | `protected_files` | the built-in list | none |
 | `checks` | `just check`, `just test` | none, and verification refuses to run |
 | `spec_check` | `true` | `false`, and `true` is refused |
+| `self_review` | `true` | `true` |
+| `disposable_files` | `target/**` | none |
 
 The `rust` profile also keeps the checkout-isolated `CARGO_TARGET_DIR` for verification and `exec-build`. The `generic` profile leaves the environment alone.
 
@@ -100,9 +139,26 @@ A fence number says which claim is current. It does not say who is asking: fence
 - `heartbeat`, `finish` and `verify-write` require it through `--claim` or the `WORKCTL_CLAIM` environment variable. A Git hook inherits the variable from the process that ran `git commit`, so the original client keeps its own identity even when the checkout has a new owner.
 - The embedded fence lets a rejection say precisely what happened: "you hold fence 1, fence 2 now belongs to agent-b". The rejection never contains the current identity.
 
+A review has an identity of the same kind, `r1-9c04...`, for the same reason: `integrate status` prints the reviewer's name and the fence. `integrate claim` shows it once, and `heartbeat`, `release`, `verify` and `publish` need it through `--review` or `WORKCTL_REVIEW`. It stays valid after publication, so that an interrupted `publish` can be repeated. A review from before review identities can only be released with its fence, or expire. `ReviewArg` in `integration_identity.rs` reads and compares it, also for `reopen`.
+
 This is identity between cooperating clients, not authentication. Anyone who can open the SQLite file can read the column. A client that loses its identity waits for the lease to expire and recovers the task like anyone else.
 
-A holder whose lease expired without being taken over can still renew it, but renewal rechecks dependencies, scope and hotspot conflicts first, because another task may have been claimed in the meantime.
+A holder whose lease expired without being taken over can still renew it, but renewal rechecks dependencies, scope and hotspot conflicts first, because another task may have been claimed in the meantime. `finish` follows the same rule. Otherwise two overlapping tasks could reach the review, and the second would find out only when its candidate no longer merges.
+
+## Handoff
+
+`finish` says that the commit on the task branch is the work. Two mistakes make that wrong, and both looked like success: the agent forgot to commit, or committed somewhere else. So `finish` inspects the checkout with the same code as `recover` and compares the branch with the target.
+
+| Checkout | `finish` |
+| --- | --- |
+| Clean, or only lease files and ignored files | goes on |
+| Changes, or a merge or rebase in progress | refuses and lists them; `--allow-dirty` |
+| Gone | goes on, because nothing is uncommitted |
+| Unreadable, or not this task's checkout | refuses, because nobody can say what would be left behind |
+
+The inspection happens before the transaction, and the branch is read inside it. A file that is written in between is not noticed. The same is true for a file written a moment after `finish`.
+
+`reopen` takes a task away from its reviewer. Without a live review it needs nothing. With one it needs the reviewer's identity, or `--force` and a reason that the reviewer can read in the history.
 
 ## Recovering interrupted work
 
@@ -147,6 +203,8 @@ SQLite can make its own update atomic. It cannot include Git or the filesystem i
 | 5, before commit | As above. SQLite rolls back. | Run the same command again. |
 | 5, after commit | The transfer is complete, but the identity was never printed. | Wait for the lease to expire, then recover it with the new fence. |
 
+A first claim can also meet a `task/<id>` branch that workctl never recorded. If it has no commits that the target lacks, it is what an interrupted claim leaves behind, and the claim goes on. If it has, somebody made them, and they would become part of the submission. The evaluator then reports `unrecorded_branch`, and `--adopt-branch` accepts it.
+
 When step 5 fails without a crash, the previous lease file is put back. When two operators present the same fence, the lock orders them. The second finds a newer fence and gets a stale-state error.
 
 **What this cannot do.** A process that ignores workctl can still write into the checkout. The checks in step 5 narrow that window. They do not close it.
@@ -170,9 +228,23 @@ Integrators sharing a Git common directory can review different tasks at the sam
 
 `workctl finish` records the submitted branch tip in the task history. For submissions made with older clients, the queue preserves the earliest recorded review tip, or pins the current tip on first review access if there is no historical revision. Moving a pinned branch requires reopening and resubmitting the task.
 
-`workctl integrate verify` runs the checks in force at the pinned base (`just check` and `just test` unless configured) on the pinned candidate, verifies its checkout before and after each command, and records the checks, the configuration's object ID and, under the `rust` profile, `cargo_target_dir` in the verification audit events. Untrusted or missing checks are refused before an attempt starts, so an earlier receipt survives the refusal. The newest verification attempt owns the result. Starting another attempt invalidates the previous receipt.
+`workctl integrate verify` runs the checks in force at the pinned base (`just check` and `just test` unless configured) on the pinned candidate, verifies its checkout before and after each command, and records the checks, the configuration's object ID and, under the `rust` profile, `cargo_target_dir` in the verification audit events. Untrusted or missing checks, and paths that the task may not change, are refused before an attempt starts, so an earlier receipt survives the refusal. The newest verification attempt owns the result. Starting another attempt invalidates the previous receipt.
 
 Publication admits a verified live lease under a SQLite writer lock. A local Git ref transaction checks the submitted branch and expected main commit while advancing main and recording a pending checkout. When main is checked out, the publisher updates its files and index before recording completion in the queue. A retry resumes from the pending checkout or an already-landed commit. Conflicting local edits remain available for the operator to resolve. A failed Git ref comparison leaves the task in review.
+
+### What a candidate may change
+
+`verify-write` runs in the author's checkout and can be skipped. The review is the last place where the scope can be enforced, so `verify` compares the trees of the pinned base and the pinned candidate, and `publish` compares them again. The base is the current target, so work that has already landed is not counted.
+
+Both use `scope::violations`, the function behind `verify-write`, with the protected files in force at the pinned base. It returns a `Violation` for each path: `Protected`, which nothing overrides, or `OutOfScope`, which the reviewer can accept with a reason. The accepted paths are stored with the review and `publish` accepts no others.
+
+`mark-done` is used after somebody merged by hand. It cannot refuse what has already landed, so it reports and records.
+
+Ignored files are not part of a candidate, but its checks can read them. A test can pass because of a file that nobody else has. Requiring a checkout without ignored files would throw away every build cache, so `verify` counts them, apart from disposable ones, and says so.
+
+Names are statements. `self_review` records that the reviewer used a name that has held the task. An agent that reviews its own work under another name is not detected.
+
+**The write lock.** SQLite lets one process write at a time, and others wait five seconds. Publication must hold that lock while it moves the branch, so that nobody else can take over the review in between. Everything that can be done earlier, such as the comparison with the scope, is done earlier.
 
 The queue coordinates trusted integrators who share this repository's Git common directory and SQLite database. Independent clones have independent queues. The `--agent` name identifies a participant in the audit history. Assignment of publication authority remains an operator decision.
 
@@ -183,6 +255,20 @@ The queue coordinates trusted integrators who share this repository's Git common
 - Default execution (without `--apply`) operates strictly read-only: it opens `workctl.db` in read-only query mode (when present), enumerates worktrees via `git worktree list --porcelain -z`, inspects working-tree status via `git status --porcelain=v1 -z`, checks merge ancestry via `git merge-base --is-ancestor`, and prints every eligible and skipped worktree with its exact skip reason while making zero filesystem, Git, or database mutations.
 - A worktree is eligible for removal only when every safety invariant holds: it is a linked (non-primary) unlocked non-prunable worktree, it is not the active current working tree and not checked out on the target branch, `main` or `master`, its checked-out `task/<slug>` branch matches a registered task in `workctl.db` with `state = 'done'`, that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`, its working tree has no uncommitted or untracked changes other than `.worktree-lease.json`, and its branch commit is already an ancestor of the target branch.
 - Apply mode (`--apply`) removes `.worktree-lease.json` if present, removes the worktree via `git worktree remove <path>` (without `--force`), deletes the merged local branch via `git branch -d <branch>` (or, when the target branch is not checked out anywhere and `branch -d` would compare with the wrong branch, an atomic ref deletion at the commit that was just found merged), appends a `worktree_gc` event to `events` inside `BEGIN IMMEDIATE` recording the removed path and branch, and runs `git worktree prune` once at the end if any worktrees were removed.
+
+Cleanup deletes files, so it needs more than a clean `git status`:
+
+- **The recorded path.** A branch name does not say who made a checkout. Only the checkout at the path that the ledger recorded for the task is workctl's to remove.
+- **Ignored files.** `git status` is silent about them and `git worktree remove` deletes them. An `.env` or a local database exists nowhere else. Files that match `disposable_files` can be produced again. Anything else keeps the checkout until someone says `--include-ignored`.
+- **What else is inside.** `git worktree remove` deletes a worktree or repository that lies in an ignored folder, and on Windows it can follow a junction and delete what is behind it. The search looks at every entry without following links and stops at the first problem. There is no override, because the person can remove the obstacle.
+- **The moment.** The evaluation of many checkouts takes time. The same inspection runs again for each checkout immediately before its removal. Both happen under `workctl-lease.lock`, so no claim can start using the checkout in between.
+
+| Interrupted after | What is left | What to do |
+| --- | --- | --- |
+| the second inspection | Nothing changed. | Run it again. |
+| the lease file was deleted | The checkout and the branch. The task is `done`, so nobody needs the lease file. | Run it again. |
+| the worktree was removed | The merged branch without a checkout, and no event. | Delete the branch with `git branch -d`. |
+| the branch was deleted | No `worktree_gc` event. | Nothing. |
 
 ## Authoritative readiness & blocker explanations
 
@@ -195,6 +281,8 @@ A task is claimable if and only if all six invariants hold:
 - **Hotspot lock contention**: when the target task has `allow_hotspot = true`, no other task with `allow_hotspot = true` may hold an active unexpired task lease or active open integration lease. Contention produces a `hotspot` blocker listing the conflicting task ID, lease kind, holder agent, fence, and remaining TTL in seconds.
 - **Checkout state**: the expected checkout is absent or is this task's own clean worktree. Unfinished work or an unsafe checkout produces a `recovery` blocker with a code, change counts and whether the task can be resumed in place. See *Recovering interrupted work*.
 - **Usable configuration**: the rules at the target branch can be read. Otherwise every task that could be claimed gets a `config` blocker.
+
+A **warning** is not a blocker. Between `finish` and the claim of its review, a task holds nothing, and overlapping work can start. Blocking it would stop everyone whenever no reviewer is around. The evaluator therefore adds an `in_review_overlap` warning that names the task in review and the overlapping scopes, so that the next agent can choose. Every surface shows it next to the blockers.
 
 Read-only CLI commands expose this evaluator without mutating `workctl.db`, creating a missing database, acquiring write locks, expiring leases, or provisioning worktrees (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` inside one consistent read snapshot):
 - `workctl ready`: preserves the compact claimable-only text listing (`READY` / `EXPIRED-RECLAIMABLE`).
@@ -212,6 +300,7 @@ Read-only CLI commands expose this evaluator without mutating `workctl.db`, crea
 - `queue` lists the claimable ready queue using the same authoritative evaluator as `workctl ready` and `workctl claim`: the task is `ready` or its claim lease has expired, every dependency is `done`, its scope does not overlap an active task or open integration lease, and (when `allow_hotspot = true`) no other hotspot task holds an active lease. Rows are tagged `READY` or `EXPIRED-RECLAIMABLE` and include the segment and title.
 
 - `config` is printed only when the configuration is unusable, with the reason.
+- `warn` is printed only for tasks with a warning, one line each: `warn | T-061 | in_review_overlap | task=T-059 | crates/a/** ~ crates/a/src/**`.
 - `recover` lists tasks whose checkout needs an operator before anyone can claim them, with the previous agent, fence, reason code and change counts.
 
 Rows in `lease`, `integrate`, `queue`, and `recover` are ordered by task id ascending. An empty section prints a single `(none)` row. State counts stay on one line even when every count is zero.
@@ -257,6 +346,7 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
   - `unintegrated_in_review_tasks`: `in_review` tasks without an active unexpired open integration lease matching their current `fence_token`.
   - `recovery_required`: tasks whose expired or released checkout needs inspection, with the `recovery` blocker's code and counts.
   - `lease_file_mismatches`: `claimed` tasks whose lease file is missing, unreadable or names a different claim than the ledger.
+  - `in_review_overlap`: tasks whose scope overlaps one that waits for a review.
   - `expired_integration_leases`: open integration leases (`phase IN ('claimed', 'checking', 'verified')`) whose `expires_at <= now`.
 - **Deterministic reporting & strict exit contract**:
   - Every section and finding list is deterministically sorted using `BTreeMap`/`BTreeSet`.
@@ -278,13 +368,32 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
 The installers put the binary in a directory of its own with an `update.json`. That file is what allows `update.rs` to replace the binary beside it.
 
 - **Source.** One request for `SHA256SUMS` of the latest release gives both the version and the checksum. The binary is then fetched by version, so both come from the same release. `curl` does the transfer. If it fails, the GitHub CLI is tried, because only a login can read a private repository. workctl itself contains no network code and stores no credentials.
-- **Order.** Download to `workctl-new`, compare the SHA-256, start it with `--version`, then swap. Every step before the swap leaves the installed binary alone.
-- **Swap.** On Unix the current binary gets a second name and is then replaced in one step. Windows cannot replace a running program but can rename it, so there is a moment without a `workctl.exe`. If the second rename fails, the first is undone. A process killed exactly between the two leaves `workctl-previous`, which can be renamed by hand.
+- **Order.** Download to `workctl-new-<pid>`, check the signature of `SHA256SUMS`, compare the SHA-256, start the binary with `--version`, then swap. Every step before the swap leaves the installed binary alone.
+- **Swap.** On Unix the current binary gets a second name and is then replaced in one step. Windows cannot replace a running program but can rename it, so there is a moment without a `workctl.exe`. If the second rename fails, the first is undone. The copy that was `workctl-previous` is not deleted first. It is moved aside as `workctl-older` and deleted last.
 - **Series.** Binaries of one series can share a ledger. Automatic updates never leave it, because other agents may still hold claims made by the old version.
-- **Limits.** The checksum comes from the same place as the binary. It catches damage and mix-ups, not a compromised release.
+- **Repair.** Every `update` action looks at the files first and finishes or undoes an interrupted swap:
+
+  | Files found | Meaning | Repair |
+  | --- | --- | --- |
+  | `workctl`, `workctl-previous` | No swap is open. | none |
+  | `workctl`, `workctl-older` | It stopped after moving the previous copy aside. | `workctl-older` becomes `workctl-previous`. |
+  | `workctl-previous`, `workctl-older` | It stopped between the two renames. | `workctl-previous` becomes `workctl`, `workctl-older` becomes `workctl-previous`. |
+  | `workctl-previous` only | The same, on the first update or with an older version. | `workctl-previous` becomes `workctl`. |
+  | all three | The new copy is in place. | `workctl-older` is deleted. |
+
+  On Windows there is no `workctl.exe` in two of these cases, so the person starts `workctl-previous` and that copy does the repair.
+- **Signatures.** The checksum comes from the same place as the binary. It catches damage and mix-ups, not a compromised release. A minisign signature by a key that is kept off GitHub closes that gap. The public key is compiled in from `crates/workctl/release-key.pub`. The file is empty until the owner creates a key. Without a key, updates run when a person asks for them and say what was checked, and automatic ones stay off.
+- **Time.** An automatic update follows a command that has already succeeded. It gets 30 seconds in total, including `curl`, `gh` and the first start of the new binary.
 
 ## Modules
 
+- `main.rs`: The list of commands. Each command has its arguments and its `run` function in the module that implements it.
+- `tasks.rs`: `add`, `status` and `context`.
+- `handoff.rs`: `finish`, `reopen` and the commit that a submission is pinned to.
+- `hook.rs`: `verify-write`, by hand or as a Git hook.
+- `version.rs`: `version`, with the ledger format for other programs.
+- `integration_cli.rs`: Arguments and output of `integrate` and `mark-done`.
+- `integration_identity.rs`: The caller's proof that it holds a review.
 - `dashboard.rs` and `dashboard/`: Embedded supervisor application, consistent ledger projections, HTTP server and tests.
 - `setup.rs`: What `init` adds to a new project: the repository, its first commit and the ignore rule for lease files.
 - `update.rs`: Verified updates, pins and rollbacks for copies that the installer made.
@@ -302,7 +411,7 @@ The installers put the binary in a directory of its own with an `update.json`. T
 - `recovery.rs`: The `recover` report and in-place transfer.
 - `fixture.rs`: Debug-build test clock and fault points. Not compiled into release binaries.
 - `readiness.rs`: Single authoritative read-only readiness and blocker evaluator shared by `claim`, `ready`, `explain`, `summary`, and `dashboard`.
-- `scope.rs`: Path normalization, exact glob matching, glob-glob intersection DP, full overlap enumeration, and Hotspot classification.
+- `scope.rs`: Path normalization, exact glob matching, glob-glob intersection DP, full overlap enumeration, Hotspot classification, the scopes that `add` accepts, and `violations`, the comparison of changed paths with a task.
 - `git.rs`: Minimal Git and filesystem helpers scoped to `workctl`.
 - `spec_check.rs`: Static verification that every `// @spec <ID>` in `crates/**/*.rs` resolves to `docs/intent/**/*-specs.md`.
 - `build_lock.rs`: Exclusive file-locked subprocess execution for heavy Cargo commands with checkout-isolated `CARGO_TARGET_DIR`.

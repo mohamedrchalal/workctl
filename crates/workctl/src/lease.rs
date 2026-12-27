@@ -14,18 +14,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::checkout::{Checkout, CheckoutStatus, LEASE_FILE, LEASE_TEMP_FILE, RepoLayout};
 use crate::db::{
-    Grant, TaskRecord, commit_grant, evaluate_in_ledger, list_tasks, new_claim_secret,
-    now_epoch_secs,
+    Grant, TaskRecord, commit_grant, evaluate_in_ledger, heartbeat_task, list_tasks,
+    new_claim_secret, now_epoch_secs, open_ledger,
 };
 use crate::fixture::{FaultPoint, fault};
 use crate::git::{git_common_dir, provision_worktree, repo_root};
+use crate::output::{self, say};
 use crate::readiness::format_claim_rejection;
+use crate::rules::note_unlanded_file;
 use crate::setup;
 
 /// How long a claim waits for another claim or transfer before giving up.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
 const LOCK_POLL: Duration = Duration::from_millis(25);
 const SECRET_LEN: usize = 32;
+/// Version of the JSON documents printed by `claim --json` and `recover --json`.
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, clap::Args)]
+pub struct ClaimArgs {
+    /// Task ID to claim.
+    id: String,
+    /// Agent identifier claiming the lease.
+    #[arg(long)]
+    agent: String,
+    /// Use the task's existing branch although workctl did not make it and it has commits that the
+    /// target branch lacks. They become part of the submission.
+    #[expect(dead_code, reason = "HARD-CLAIM implements WCTL-LEASE-007 with it")]
+    #[arg(long, default_value_t = false, hide = true)]
+    adopt_branch: bool,
+    /// Emit versioned machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct HeartbeatArgs {
+    /// Task ID to renew.
+    id: String,
+    /// Agent identifier holding the lease.
+    #[arg(long)]
+    agent: String,
+    #[command(flatten)]
+    identity: IdentityArg,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct IdentityArg {
+    /// Claim identity printed when you claimed or recovered the task.
+    #[arg(
+        long,
+        value_name = "IDENTITY",
+        env = "WORKCTL_CLAIM",
+        hide_env_values = true
+    )]
+    pub claim: Option<String>,
+}
+
+impl IdentityArg {
+    pub fn read(&self) -> Result<ClaimIdentity> {
+        ClaimIdentity::from_caller(self.claim.as_deref())
+    }
+}
 
 /// Lease file written into each claimed worktree root as `.worktree-lease.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +387,61 @@ pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimO
             detail: serde_json::json!({}),
         },
     )
+}
+
+/// Runs `workctl claim`.
+pub fn run_claim(args: &ClaimArgs) -> Result<()> {
+    let mut conn = open_ledger()?;
+    note_unlanded_file(&conn)?;
+    let outcome = claim_task(&mut conn, &args.id, &args.agent)?;
+    print_outcome("claim", "Claimed", &outcome, args.json)
+}
+
+/// Runs `workctl heartbeat`.
+pub fn run_heartbeat(args: &HeartbeatArgs) -> Result<()> {
+    let (id, agent) = (&args.id, &args.agent);
+    let identity = args.identity.read()?;
+    let exp = heartbeat_task(&mut open_ledger()?, id, agent, &identity)?;
+    say!("Renewed lease for {id} (agent={agent}, expires_epoch={exp})")
+}
+
+/// Prints the only copy of the claim identity.
+// @spec WCTL-LEASE-004, WCTL-OUT-002
+pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool) -> Result<()> {
+    let lease = &outcome.lease;
+    let text = if json {
+        let doc = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "kind": kind,
+            "task_id": lease.task_id,
+            "agent": lease.agent,
+            "fence_token": lease.fence_token,
+            "claim": outcome.identity.to_string(),
+            "branch": lease.branch,
+            "worktree_path": outcome.worktree_path,
+            "lease_expires_at": outcome.lease_expires_at,
+        });
+        format!("{}\n", serde_json::to_string_pretty(&doc)?)
+    } else {
+        format!(
+            "{verb} {} (agent={}, fence_token={}, branch={}, worktree={}, expires_epoch={})\n\
+             Your claim identity, shown once. heartbeat, verify-write and finish need it:\n  \
+             WORKCTL_CLAIM={}\n",
+            lease.task_id,
+            lease.agent,
+            lease.fence_token,
+            lease.branch,
+            outcome.worktree_path.display(),
+            outcome.lease_expires_at,
+            outcome.identity
+        )
+    };
+    output::deliver(&text).with_context(|| {
+        format!(
+            "`{}` is claimed by `{}`, but its identity could not be printed and cannot be shown again; wait for the lease to expire, then run `workctl recover {}`",
+            lease.task_id, lease.agent, lease.task_id
+        )
+    })
 }
 
 #[cfg(test)]

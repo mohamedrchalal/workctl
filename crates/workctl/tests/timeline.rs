@@ -1,6 +1,6 @@
 //! End-to-end CLI integration tests for read-only `workctl timeline`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 #[path = "support/identity.rs"]
 mod identity;

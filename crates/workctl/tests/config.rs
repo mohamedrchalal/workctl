@@ -3,8 +3,10 @@
 //! only Git and the project's own tool. Neither `cargo` nor `just` can be found.
 #![cfg(debug_assertions)] // The fixture clock and fault points exist only in debug builds.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/review.rs"]
+mod review;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -135,10 +137,8 @@ impl<'a> Call<'a> {
         cmd.args(args)
             .env("PATH", &self.shop.path)
             .env("WORKCTL_FIXTURE_NOW", self.now.to_string())
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("WORKCTL_CARGO_TARGET_ROOT")
-            .env_remove("WORKCTL_CLAIM")
-            .env_remove("WORKCTL_FIXTURE_FAULT");
+            .env_remove("CARGO_TARGET_DIR");
+        review::lend(&mut cmd, self.dir, args)?;
         if let Some(claim) = self.claim {
             cmd.env("WORKCTL_CLAIM", claim);
         }

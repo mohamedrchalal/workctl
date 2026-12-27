@@ -2,6 +2,11 @@
 
 use std::collections::BTreeSet;
 
+use anyhow::{Result, ensure};
+
+use crate::config::ClaimRules;
+use crate::db::TaskRecord;
+
 /// Protected files of the built-in `rust` profile, which require `allow_hotspot = true`.
 pub const HOTSPOT_PATTERNS: &[&str] = &[
     "docs/high-level-design.md",
@@ -62,6 +67,68 @@ pub fn parse_scope_csv(raw: &str) -> Vec<String> {
 pub fn is_in_scope(path: &str, scopes: &[String]) -> bool {
     let norm = normalize_path(path);
     scopes.iter().any(|scope| matches_glob(scope, &norm))
+}
+
+/// Reads the scopes given to `add`. The text is checked as it was typed, because normalizing it
+/// hides a leading slash.
+// @spec WCTL-SCOPE-004
+pub fn read_scopes(id: &str, raw: &str) -> Result<Vec<String>> {
+    let scopes = parse_scope_csv(raw);
+    check_scopes(id, &scopes)?;
+    Ok(scopes)
+}
+
+/// Refuses the scope of a new task if it cannot be used.
+// @spec WCTL-SCOPE-004
+pub fn check_scopes(id: &str, scopes: &[String]) -> Result<()> {
+    ensure!(
+        !scopes.is_empty(),
+        "task `{id}` must declare at least one scope glob"
+    );
+    Ok(())
+}
+
+/// A changed path that a task may not deliver. `verify-write` and the review report the same ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Violation {
+    /// The file is protected and the task has no `--hotspot`.
+    Protected(String),
+    /// No scope glob of the task matches the path.
+    OutOfScope(String),
+}
+
+impl Violation {
+    /// Describes the violation in one line.
+    #[must_use]
+    pub fn describe(&self, task: &TaskRecord) -> String {
+        match self {
+            Self::Protected(file) => format!(
+                "hotspot file `{file}` blocked (task `{}` does not have allow_hotspot)",
+                task.id
+            ),
+            Self::OutOfScope(file) => format!(
+                "out-of-scope file `{file}` (allowed: {})",
+                task.scope_paths.join(", ")
+            ),
+        }
+    }
+}
+
+/// Compares changed paths with a task's scope and the protected files of `rules`, in the order of
+/// `files`. One path can violate both.
+// @spec WCTL-SCOPE-002, WCTL-HOTSPOT-001
+#[must_use]
+pub fn violations(task: &TaskRecord, rules: &ClaimRules, files: &[String]) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for file in files {
+        if rules.protects(file) && !task.allow_hotspot {
+            found.push(Violation::Protected(file.clone()));
+        }
+        if !is_in_scope(file, &task.scope_paths) {
+            found.push(Violation::OutOfScope(file.clone()));
+        }
+    }
+    found
 }
 
 /// Returns all deduplicated pairs `(left_glob, right_glob)` whose matched path sets intersect,

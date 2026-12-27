@@ -12,18 +12,66 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
 use crate::command;
 use crate::config::{DEFAULT_TARGET, check_branch_name};
-use crate::git::{checked_git_output, git_output, in_repository, run_git, run_git_with_input};
+use crate::db::open_ledger;
+use crate::git::{
+    checked_git_output, git_common_dir, git_output, in_repository, repo_root, run_git,
+    run_git_with_input,
+};
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
+use crate::rules;
 
 const FIRST_COMMIT_MESSAGE: &str = "Start repository\n\nAn empty commit made by `workctl init`, so that task branches have a starting point.\n";
 /// Author of the first commit when Git does not know the user.
 const FALLBACK_NAME: &str = "workctl";
 const FALLBACK_EMAIL: &str = "workctl@localhost";
 
+#[derive(Debug, clap::Args)]
+pub struct InitArgs {
+    /// Local branch that work is published to and whose `workctl.toml` is in force.
+    /// Stays `main` until set.
+    #[arg(long, value_name = "BRANCH")]
+    target: Option<String>,
+    /// Create a Git repository here if there is none. Without this, `init` asks, or stops when
+    /// nobody can answer.
+    #[arg(long, default_value_t = false)]
+    create_repo: bool,
+    /// Install a `pre-commit` hook that checks commits in task checkouts.
+    #[expect(dead_code, reason = "HARD-SETUP implements WCTL-HOOK-001 with it")]
+    #[arg(long, default_value_t = false, hide = true)]
+    hook: bool,
+}
+
+/// Runs `workctl init`.
+// @spec WCTL-CFG-004, WCTL-SETUP-001, WCTL-SETUP-002, WCTL-SETUP-003, WCTL-SETUP-004
+pub fn run(args: &InitArgs) -> Result<()> {
+    let target = args.target.as_deref();
+    require_repository(target, args.create_repo)?;
+    let common_dir = git_common_dir()?;
+    let root = repo_root()?;
+    let created = first_commit(&common_dir, &root, target)?;
+    ignore_lease_files(&common_dir);
+    let mut conn = open_ledger()?;
+    say!(
+        "Initialized workctl DB at {}",
+        common_dir.join("workctl.db").display()
+    )?;
+    // A branch that was just created under another name is the only one there is to publish to.
+    let only = created
+        .as_deref()
+        .filter(|branch| *branch != DEFAULT_TARGET);
+    if let Some(branch) = target.or(only) {
+        rules::set_target(&mut conn, &common_dir, &root, branch)?;
+        say!("Target branch: {branch}")?;
+    } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none() {
+        note_missing_target(&root)?;
+    }
+    Ok(())
+}
+
 /// Makes sure that the current directory is in a repository, and creates one if the user agrees.
 // @spec WCTL-SETUP-001
-pub fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
+fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
     if in_repository()? {
         return Ok(());
     }
@@ -54,7 +102,7 @@ pub fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
 }
 
 /// Returns `true` if no branch, tag or remote branch has a commit.
-pub fn has_no_commits(root: &Path) -> Result<bool> {
+fn has_no_commits(root: &Path) -> Result<bool> {
     Ok(run_git(Some(root), &["rev-list", "--max-count=1", "--all"])?.is_empty())
 }
 
@@ -63,11 +111,7 @@ pub fn has_no_commits(root: &Path) -> Result<bool> {
 /// It is made from the empty tree, so staged and untracked files stay exactly as they are and no
 /// hook runs.
 // @spec WCTL-SETUP-002
-pub fn first_commit(
-    common_dir: &Path,
-    root: &Path,
-    target: Option<&str>,
-) -> Result<Option<String>> {
+fn first_commit(common_dir: &Path, root: &Path, target: Option<&str>) -> Result<Option<String>> {
     // Two agents can start at the same moment.
     let _lock = LeaseLock::acquire(common_dir)?;
     if !has_no_commits(root)? {
@@ -121,7 +165,7 @@ pub fn first_commit(
 
 /// Points out a repository whose branch has another name, before a claim or review runs into it.
 // @spec WCTL-SETUP-004
-pub fn note_missing_target(root: &Path) -> Result<()> {
+fn note_missing_target(root: &Path) -> Result<()> {
     // Empty when HEAD is detached. A branch without commits cannot be a target.
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     let full = format!("refs/heads/{current}");

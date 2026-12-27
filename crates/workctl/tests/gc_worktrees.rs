@@ -1,6 +1,6 @@
 //! Isolated temporary-repository integration tests for `workctl gc-worktrees`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 #[path = "support/identity.rs"]
 mod identity;

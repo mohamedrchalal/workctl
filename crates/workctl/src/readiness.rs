@@ -10,8 +10,32 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{ChangeCounts, Checkout, CheckoutStatus, Observations, observe};
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs, table_exists};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
+use crate::git::repo_root;
+use crate::output;
 use crate::scope::find_all_scope_overlaps;
+
+#[derive(Debug, clap::Args)]
+pub struct ReadyArgs {
+    /// Include all tasks (claimable and blocked/non-claimable) with blocker explanations.
+    #[arg(long, default_value_t = false, conflicts_with = "task")]
+    all: bool,
+    /// Explain readiness and blockers for a single task ID.
+    #[arg(long)]
+    task: Option<String>,
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ExplainArgs {
+    /// Task ID to explain.
+    id: String,
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
 
 /// Open integration lease row observed from `integration_leases`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -936,6 +960,41 @@ pub fn format_explain_json(eval: &TaskReadiness) -> Result<String> {
     let mut rendered = serde_json::to_string_pretty(eval)?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+/// Runs `workctl ready`.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn run_ready(args: &ReadyArgs) -> Result<()> {
+    if let Some(id) = &args.task {
+        return print_explain(id, args.json);
+    }
+    let conn = read_ledger()?;
+    let (now, evaluations) = evaluate_queue(&conn, &repo_root()?)?;
+    let rendered = if args.json {
+        format_ready_json(evaluations, now, args.all)?
+    } else {
+        format_ready_text(&evaluations, args.all)?
+    };
+    output::report(&rendered)?;
+    Ok(())
+}
+
+/// Runs `workctl explain`.
+pub fn run_explain(args: &ExplainArgs) -> Result<()> {
+    print_explain(&args.id, args.json)
+}
+
+// @spec WCTL-READY-001, WCTL-READY-002
+fn print_explain(id: &str, json_output: bool) -> Result<()> {
+    let conn = read_ledger()?;
+    let eval = explain_task(&conn, &repo_root()?, id)?;
+    let rendered = if json_output {
+        format_explain_json(&eval)?
+    } else {
+        format_explain_text(&eval)?
+    };
+    output::report(&rendered)?;
+    Ok(())
 }
 
 #[cfg(test)]

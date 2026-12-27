@@ -10,11 +10,9 @@ use serde_json::{Value, json};
 
 use crate::build_target::{TargetResolutionPolicy, resolve_for_checkout};
 use crate::config::{ClaimRules, DEFAULT_TARGET, Profile};
-use crate::db::{
-    TaskRecord, add_missing_columns, append_event, fetch_task, now_epoch_secs,
-    pin_legacy_submission, reviewed_source,
-};
+use crate::db::{TaskRecord, add_missing_columns, append_event, fetch_task, now_epoch_secs};
 use crate::git::repo_root;
+use crate::handoff::{pin_legacy_submission, reviewed_source};
 use crate::integration_git::{
     check_candidate, is_ancestor, publish_local, recover_local_checkout, resolve,
 };
@@ -31,13 +29,18 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             phase TEXT NOT NULL CHECK (phase IN ('claimed','checking','verified','released','published')),
             attempt INTEGER NOT NULL,
             target_branch TEXT,
-            lease_secs INTEGER
+            lease_secs INTEGER,
+            review_token TEXT
         );"
     )?;
     add_missing_columns(
         conn,
         "integration_leases",
-        &[("target_branch", "TEXT"), ("lease_secs", "INTEGER")],
+        &[
+            ("target_branch", "TEXT"),
+            ("lease_secs", "INTEGER"),
+            ("review_token", "TEXT"),
+        ],
     )
 }
 

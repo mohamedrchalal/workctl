@@ -1,10 +1,12 @@
 //! End-to-end CLI tests for checkout-isolated `CARGO_TARGET_DIR` enforcement in
 //! `workctl integrate verify` and `workctl exec-build`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/review.rs"]
+mod review;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -26,6 +28,7 @@ fn run_with_env(
 ) -> Result<Output> {
     let mut cmd = command::at(Some(dir), bin);
     cmd.args(args);
+    review::lend(&mut cmd, dir, args)?;
     for (key, value) in envs {
         match value {
             Some(val) => {

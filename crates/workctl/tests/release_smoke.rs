@@ -1,8 +1,10 @@
 //! The main flows with the real clock and no fault points, so that `cargo test --release` covers
 //! the binary that people would install. The larger suites need a debug build.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,10 +42,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 fn run(dir: &Path, claim: Option<&str>, args: &[&str]) -> Result<Output> {
     let mut cmd = command::at(Some(dir), WORKCTL);
-    cmd.args(args)
-        .env_remove("WORKCTL_CLAIM")
-        .env_remove("WORKCTL_FIXTURE_NOW")
-        .env_remove("WORKCTL_FIXTURE_FAULT");
+    cmd.args(args);
+    review::lend(&mut cmd, dir, args)?;
     if let Some(claim) = claim {
         cmd.env("WORKCTL_CLAIM", claim);
     }

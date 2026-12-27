@@ -18,6 +18,8 @@ const SCHEMA_VERSION: i64 = 1;
 const DEFAULT_WORKTREE_PATH: &str = "../wt-{id}";
 const DEFAULT_LEASE_MINUTES: i64 = 30;
 const MAX_LEASE_MINUTES: i64 = 24 * 60;
+/// Build output that the `rust` profile can always produce again.
+const RUST_DISPOSABLE: &[&str] = &["target/**"];
 const ID_PLACEHOLDER: &str = "{id}";
 
 /// Named set of defaults and built-in behavior.
@@ -98,6 +100,12 @@ pub struct Config {
     pub protected_files: Vec<String>,
     pub checks: Checks,
     pub spec_check: bool,
+    /// Whether an agent who held a task may review it.
+    // @spec WCTL-CFG-011
+    pub self_review: bool,
+    /// Ignored files that cleanup may delete and that a review does not mention.
+    // @spec WCTL-CFG-012
+    pub disposable_files: Vec<String>,
     /// Settings that the file named, as opposed to defaults.
     named: BTreeSet<&'static str>,
 }
@@ -114,6 +122,8 @@ struct RawConfig {
     protected_files: Option<Vec<String>>,
     checks: Option<Vec<Vec<String>>>,
     spec_check: Option<bool>,
+    self_review: Option<bool>,
+    disposable_files: Option<Vec<String>>,
 }
 
 impl Config {
@@ -127,18 +137,22 @@ impl Config {
     fn defaults(profile: Profile) -> Self {
         let rust = profile == Profile::Rust;
         let protected: &[&str] = if rust { HOTSPOT_PATTERNS } else { &[] };
+        let disposable: &[&str] = if rust { RUST_DISPOSABLE } else { &[] };
+        let owned = |globs: &[&str]| globs.iter().map(|glob| (*glob).to_owned()).collect();
         Self {
             profile,
             target_branch: None,
             worktree_path: DEFAULT_WORKTREE_PATH.to_owned(),
             lease_minutes: DEFAULT_LEASE_MINUTES,
-            protected_files: protected.iter().map(|glob| (*glob).to_owned()).collect(),
+            protected_files: owned(protected),
             checks: if rust {
                 Checks::BuiltIn
             } else {
                 Checks::Missing
             },
             spec_check: rust,
+            self_review: true,
+            disposable_files: owned(disposable),
             named: BTreeSet::new(),
         }
     }
@@ -189,9 +203,7 @@ impl Config {
             config.named.insert("lease_minutes");
         }
         if let Some(globs) = raw.protected_files {
-            for glob in &globs {
-                check_glob(glob).map_err(|why| format!("protected_files entry {glob:?} {why}"))?;
-            }
+            check_globs("protected_files", &globs)?;
             config.protected_files = globs;
             config.named.insert("protected_files");
         }
@@ -215,6 +227,15 @@ impl Config {
             }
             config.spec_check = enabled;
             config.named.insert("spec_check");
+        }
+        if let Some(allowed) = raw.self_review {
+            config.self_review = allowed;
+            config.named.insert("self_review");
+        }
+        if let Some(globs) = raw.disposable_files {
+            check_globs("disposable_files", &globs)?;
+            config.disposable_files = globs;
+            config.named.insert("disposable_files");
         }
         Ok(config)
     }
@@ -400,7 +421,13 @@ fn check_worktree_path(template: &str) -> Result<(), String> {
     Ok(())
 }
 
-// @spec WCTL-CFG-007
+fn check_globs(setting: &str, globs: &[String]) -> Result<(), String> {
+    globs.iter().try_for_each(|glob| {
+        check_glob(glob).map_err(|why| format!("{setting} entry {glob:?} {why}"))
+    })
+}
+
+// @spec WCTL-CFG-007, WCTL-CFG-012
 fn check_glob(glob: &str) -> Result<(), String> {
     if glob.trim().is_empty() {
         return Err("is empty".to_owned());
@@ -413,7 +440,7 @@ fn check_glob(glob: &str) -> Result<(), String> {
     }
     if glob.ends_with('/') {
         return Err(format!(
-            "names a directory; write \"{glob}**\" to protect its files"
+            "names a directory; write \"{glob}**\" to name its files"
         ));
     }
     if glob.starts_with('!') || glob.contains(['{', '}']) {
@@ -562,6 +589,28 @@ mod tests {
         assert!(!rules.protects("web/yarn.lock"));
         for bad in ["infra/", "!a", "*.{js,ts}", "/a", "a/../b", " a", "a\\b"] {
             assert!(with(&format!("protected_files = [{bad:?}]")).is_err());
+        }
+        Ok(())
+    }
+
+    // @spec WCTL-CFG-011, WCTL-CFG-012
+    #[test]
+    fn review_and_cleanup_settings_have_defaults_and_limits() -> Result<(), String> {
+        let rust = Config::builtin();
+        assert!(rust.self_review);
+        assert_eq!(rust.disposable_files, ["target/**"]);
+        let generic = with("")?;
+        assert!(generic.self_review && generic.disposable_files.is_empty());
+        assert_eq!(generic.source("self_review"), "profile");
+
+        let set = with("self_review = false\ndisposable_files = [\"node_modules/**\"]")?;
+        assert!(!set.self_review);
+        assert_eq!(set.disposable_files, ["node_modules/**"]);
+        assert_eq!(set.source("self_review"), "file");
+        assert_eq!(set.source("disposable_files"), "file");
+        assert!(with("self_review = \"no\"").is_err());
+        for bad in ["dist/", "../cache/**", "/tmp/**", ""] {
+            assert!(with(&format!("disposable_files = [{bad:?}]")).is_err());
         }
         Ok(())
     }

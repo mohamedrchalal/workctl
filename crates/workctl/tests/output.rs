@@ -1,7 +1,9 @@
 //! What callers see: a reader that stops early, such as `head`, and messages that scripts rely on.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs;
 use std::io::pipe;
@@ -74,7 +76,9 @@ impl Desk {
     }
 
     fn run(&self, args: &[&str]) -> Result<Output> {
-        Ok(command::at(Some(&self.repo), WORKCTL).args(args).output()?)
+        let mut command = command::at(Some(&self.repo), WORKCTL);
+        review::lend(&mut command, &self.repo, args)?;
+        Ok(command.args(args).output()?)
     }
 
     fn ok(&self, args: &[&str]) -> Result<String> {

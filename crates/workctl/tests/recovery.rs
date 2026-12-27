@@ -2,8 +2,10 @@
 //! Every test owns a disposable repository, ledger and set of worktrees.
 #![cfg(debug_assertions)] // The fixture clock and fault points exist only in debug builds.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/review.rs"]
+mod review;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -70,9 +72,8 @@ impl<'a> Call<'a> {
     fn run(self, args: &[&str]) -> Result<Output> {
         let mut cmd = command::at(Some(self.dir), WORKCTL);
         cmd.args(args)
-            .env("WORKCTL_FIXTURE_NOW", self.now.to_string())
-            .env_remove("WORKCTL_CLAIM")
-            .env_remove("WORKCTL_FIXTURE_FAULT");
+            .env("WORKCTL_FIXTURE_NOW", self.now.to_string());
+        review::lend(&mut cmd, self.dir, args)?;
         if let Some(claim) = self.claim {
             cmd.env("WORKCTL_CLAIM", claim);
         }
@@ -1312,6 +1313,9 @@ fn reopened_work_with_leftovers_and_a_merge_in_progress_also_need_recovery() -> 
     lab.add("DEMO-1", "demo/**")?;
     let identity = lab.claim("DEMO-1", "agent-a", T0)?;
     let tree = lab.tree("DEMO-1");
+    write(&tree.join("demo/committed.txt"), b"submitted")?;
+    git(&tree, &["add", "demo"])?;
+    git(&tree, &["commit", "-qm", "first attempt"])?;
     lab.at(T0 + 1).claim(&identity).ok(&[
         "finish",
         "DEMO-1",

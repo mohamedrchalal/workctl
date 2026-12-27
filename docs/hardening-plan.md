@@ -2,6 +2,8 @@
 
 Closes every finding of the architecture review of `1606b4d` and `a89e9e9` plus the setup and update work, and makes workctl usable on its own repository. The findings are in the first table, the decisions that every task follows are in the second section, and the tasks are in the last.
 
+**What is implemented.** The specification and the design describe the finished state. A requirement in the table *Requirements by task* below is not implemented until the task beside it has landed, and requirements that were changed for this work (also listed there) still behave as before until then. `HARD-SEAMS` itself changed no behavior except that the new settings and options are accepted and `workctl version` exists. Options without an effect are hidden from `--help`; the task that gives them one removes `hide = true` and the `#[expect(dead_code)]` beside it. This paragraph goes away with the last task.
+
 ## Findings
 
 | # | Severity | Finding | Task |
@@ -54,19 +56,61 @@ Refuse first, and let someone override with a flag that is recorded in the event
 16. **Checks and ignored files (F22).** `verify` records how many ignored paths, apart from disposable ones, were present and prints a note. The README says that checks see them.
 17. **Self-hosting (F24).** One command builds the target branch and installs that copy into `<git common dir>/bin`, also while the old copy runs. Tests pass when started from inside a claimed task, a Git hook or `integrate verify`: they remove every `WORKCTL_*` and `GIT_*` variable that they do not set. CI validates `workctl.toml`.
 
+Two details were settled while the specification was written:
+
+- **`core.hooksPath` (decision 14).** If it leads outside this clone's Git directory, `init --hook` writes nothing there and prints the line to add. A global hook folder belongs to every repository of the person, and a folder in the working tree is tracked.
+- **`mark-done` (decision 1).** After a fast-forward without a review there is no commit to compare with. `mark-done` then says that and records it, instead of guessing.
+
 ## Tasks
 
 `HARD-SEAMS` comes first and alone: it writes the specification for all of this, moves each command's arguments next to its code, accepts the new flags and settings without enforcing them yet, and prepares the tests. After it, the next seven change separate files and run at the same time. `HARD-SELF` and `HARD-DOCS` follow.
 
 | Task | Owns |
 | --- | --- |
-| HARD-SEAMS | everything |
+| HARD-SEAMS | everything while it runs, and afterwards nobody changes what is listed under *Shared files* |
 | HARD-REVIEW | `integration*.rs`, `tests/integrators.rs`, `tests/config.rs`, `tests/release_smoke.rs`, `tests/build_target_isolation.rs`, new `tests/review_*.rs` |
 | HARD-LEDGER | `db.rs`, `handoff*.rs`, `tests/recovery.rs`, `tests/timeline.rs`, new `tests/handoff.rs`, `tests/ledger_*.rs` |
-| HARD-CLAIM | `readiness.rs`, `lease.rs`, `checkout.rs`, `git.rs`, `summary.rs`, `doctor.rs`, `recovery.rs`, `dashboard/*.rs`, `tests/readiness.rs`, `tests/doctor.rs`, `tests/summary.rs`, `tests/output.rs`, new `tests/claim_*.rs` |
+| HARD-CLAIM | `readiness.rs`, `lease.rs`, `checkout.rs`, `git.rs`, `summary.rs`, `doctor.rs`, `recovery.rs`, `dashboard.rs`, `dashboard/*.rs`, `tests/readiness.rs`, `tests/doctor.rs`, `tests/summary.rs`, `tests/output.rs`, new `tests/claim_*.rs` |
 | HARD-GC | `gc.rs`, `gc/**`, `tests/gc_*.rs` |
 | HARD-SCOPE | `scope.rs`, `config.rs`, new `tests/scopes.rs` |
-| HARD-UPDATE | `update.rs`, `update/**`, `fixture.rs`, `Cargo.toml`, `Cargo.lock`, `tests/update.rs`, new `tests/update_*.rs`, `release.yml`, `docs/releasing.md`, `docs/installing.md` |
+| HARD-UPDATE | `update.rs`, `update/**`, `fixture.rs`, `Cargo.toml`, `Cargo.lock`, `crates/workctl/Cargo.toml`, `crates/workctl/release-key.pub`, `tests/update.rs`, new `tests/update_*.rs`, `release.yml`, `docs/releasing.md`, `docs/installing.md` |
 | HARD-SETUP | `setup.rs`, `hook.rs`, `tests/setup.rs`, new `tests/hook.rs`, `tests/installers.rs`, `scripts/install.*`, `scripts/try-installer.sh` |
 | HARD-SELF | `scripts/**`, `examples/**`, `tests/**`, `ci.yml`, `workctl.toml`, `AGENTS.md` |
 | HARD-DOCS | `README.md`, `CHANGELOG.md`, `docs/**` |
+
+File names without a folder are in `crates/workctl/src`, and `tests/` and `examples/` are in `crates/workctl`.
+
+### Requirements by task
+
+| Task | New requirements | Changed requirements |
+| --- | --- | --- |
+| HARD-SEAMS | WCTL-VER-001, WCTL-CFG-011 and WCTL-CFG-012 (reading and showing the settings), WCTL-SELF-002 | WCTL-CFG-001 |
+| HARD-REVIEW | WCTL-INT-005 to WCTL-INT-012 | WCTL-INT-001, WCTL-INT-003, WCTL-INT-004 |
+| HARD-LEDGER | WCTL-HAND-001 to WCTL-HAND-004, WCTL-VER-002, WCTL-VER-003 | WCTL-LEASE-003, WCTL-LEASE-005 |
+| HARD-CLAIM | WCTL-LEASE-007, WCTL-READY-004 | WCTL-SUM-001 |
+| HARD-GC | WCTL-GC-004 to WCTL-GC-007 | WCTL-GC-002, WCTL-GC-003 |
+| HARD-SCOPE | WCTL-SCOPE-004 to WCTL-SCOPE-006 | WCTL-SCOPE-001, WCTL-HOTSPOT-001 |
+| HARD-UPDATE | WCTL-UPD-005 to WCTL-UPD-012 | WCTL-UPD-001, WCTL-UPD-002 |
+| HARD-SETUP | WCTL-HOOK-001 to WCTL-HOOK-003, WCTL-SETUP-005 to WCTL-SETUP-008 | WCTL-SETUP-001 |
+| HARD-SELF | WCTL-SELF-001, WCTL-SELF-003 | |
+
+### What each task finds ready
+
+| Task | Prepared for it |
+| --- | --- |
+| HARD-REVIEW | `scope::violations(task, rules, paths)` returns `Violation::Protected` or `OutOfScope` for each path. `integration_cli.rs` has the options. `integration_identity.rs` reads `--review` and compares it with the column `review_token`, which nothing fills yet. `Config::self_review` and `Config::disposable_files` exist, and `scope::is_in_scope` matches a path with such a list. |
+| HARD-LEDGER | `handoff.rs` has `finish`, `reopen` and their options. `ReviewArg::check` returns `false` for a review without an identity. `readiness::load_open_integration_leases` finds a live review. `RepoLayout::discover` and `inspect` describe a checkout, with its changes in `Checkout::files`. `open_db` and `open_db_readonly` are the only places that open a ledger, and `LEDGER_FORMAT` is the number. |
+| HARD-CLAIM | `lease.rs` has `claim` with `--adopt-branch`, and `print_outcome`, which `recover` uses too. The closure that `lease::transfer` gives to `commit_grant` observes the checkout again, so an adopted branch can be left out of the observation without a change in `db.rs`. `Transfer::detail` adds fields to `task_claimed`. |
+| HARD-GC | `gc.rs` has the options and writes its own `worktree_gc` event. `LeaseLock::acquire` takes the lock. |
+| HARD-SCOPE | `scope::read_scopes` gets the text of `--scope` as it was typed, and `add_task` calls `check_scopes` with the result. `ClaimRules::protects` is the only place that compares protected files. |
+| HARD-UPDATE | `version --json` prints `version` and `ledger_format`. `main.rs` calls `update::run_automatic` after `init` and `finish`. |
+| HARD-SETUP | `setup.rs` has all of `init`. `hook.rs` has `verify-write` and decides before it calls `db::verify_write`. |
+
+### Shared files
+
+Nobody changes these while the seven tasks run: `main.rs`, `tasks.rs`, `version.rs`, `rules.rs`, `trust.rs`, `checks.rs`, `command.rs`, `output.rs`, `timeline.rs`, `spec_check.rs`, `build_lock.rs`, `build_target.rs`, `tests/cli.rs`, `tests/support/**` and `docs/intent/**`. If a task needs a change there, it says so in its handoff. The rest of the contract:
+
+- A function that another module calls keeps its name, its arguments and its meaning. Add a new one instead. This matters for `checkout.rs` (`RepoLayout`, `Checkout`), `gc.rs` (`list_worktrees`, `same_path`, `is_worktree_clean_except_lease`), `readiness.rs`, `lease.rs`, `setup.rs` (`require_commit`, `ignore_lease_files`), `db.rs`, `scope.rs`, `config.rs` and `ReviewArg`.
+- New notes and warnings of commands that succeed go to standard output. `tests/output.rs` requires standard error to stay empty.
+- New integration tests start programs through `tests/support/command.rs`. A suite that works with a claimed review calls `review::lend` from `tests/support/review.rs`, which supplies the review identity from the ledger.
+- Every fixture commits before `finish`. A test about something else passes the matching override.

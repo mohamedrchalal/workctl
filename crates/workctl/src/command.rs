@@ -1,4 +1,5 @@
-//! Shared process boundary for Git, build commands and disposable CLI tests.
+//! Shared process boundary for Git and build commands. The integration tests have their own in
+//! `tests/support/command.rs`, which passes on less.
 
 use std::path::Path;
 use std::process::Command;
@@ -23,6 +24,14 @@ pub fn at(cwd: Option<&Path>, program: &str) -> Command {
             "GIT_PREFIX",
         ] {
             command.env_remove(variable);
+        }
+        if cfg!(test) {
+            // Unit tests must not depend on the session that started them either.
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().starts_with("GIT_") {
+                    command.env_remove(name);
+                }
+            }
         }
     }
     command

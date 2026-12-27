@@ -1,6 +1,6 @@
 //! What `init` does for someone who starts from nothing, and what it leaves alone.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 
 use std::fs;
@@ -49,19 +49,13 @@ impl Place {
     }
 
     fn run(&self, dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
-        let mut command = command::at(Some(dir), program);
-        for name in ["AUTHOR", "COMMITTER"] {
-            command.env_remove(format!("GIT_{name}_NAME"));
-            command.env_remove(format!("GIT_{name}_EMAIL"));
-        }
-        Ok(command
+        Ok(command::at(Some(dir), program)
             .args(args)
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             // A repository around the temporary directory must not be found.
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env_remove("EMAIL")
-            .env_remove("WORKCTL_CLAIM")
             .output()?)
     }
 

@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
 use crate::checkout::{Observations, observe};
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
+use crate::git::repo_root;
+use crate::output;
 use crate::readiness::{
     OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
     is_active_task_claim, load_open_integration_leases,
@@ -33,9 +35,14 @@ impl StateCounts {
     }
 }
 
+/// Runs `workctl summary`.
+pub fn run() -> Result<()> {
+    output::report(&render(&read_ledger()?, &repo_root()?)?)
+}
+
 /// Renders the compact multi-agent dashboard for the open queue.
 // @spec WCTL-SUM-001, WCTL-READY-001, WCTL-REC-002
-pub fn render(conn: &Connection, cwd: &Path) -> Result<String> {
+fn render(conn: &Connection, cwd: &Path) -> Result<String> {
     let now = now_epoch_secs()?;
     render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))
 }
