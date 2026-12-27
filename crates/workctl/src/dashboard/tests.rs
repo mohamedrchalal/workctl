@@ -365,7 +365,7 @@ fn dashboard_demo_and_map_assets_work_without_a_ledger() -> Result<()> {
     ] {
         let response = request(&ctx, "GET", target, "127.0.0.1:43199", None)?;
         assert_eq!(response.status, 200, "{target}");
-        assert!(!response.body.is_empty());
+        assert_ne!(response.body.len(), 0, "{target}");
     }
     assert!(!ctx.common_dir.join("workctl.db").exists());
     Ok(())
