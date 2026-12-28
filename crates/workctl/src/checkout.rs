@@ -146,6 +146,9 @@ pub enum LeaseFile {
 /// them part of the submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrecordedCommits {
+    /// The branch as Git spells it, which can differ from the task's name for it in letter case. Git
+    /// finds a branch that it keeps in a list only by this name.
+    pub branch: String,
     /// Branch or revision that lacks them.
     pub base: String,
     /// Their object IDs, newest first.
@@ -529,10 +532,13 @@ impl RepoLayout {
             .find(|root| belongs(root))
     }
 
-    /// Formats `path` relative to the primary checkout when it is a sibling or inside it.
+    /// Formats `path` relative to the primary checkout when it is a sibling or inside it. The
+    /// primary checkout itself is `.`.
     #[must_use]
     pub fn display(&self, path: &Path) -> String {
-        let shown = if let Ok(inside) = path.strip_prefix(&self.primary_root) {
+        let shown = if path == self.primary_root {
+            PathBuf::from(".")
+        } else if let Ok(inside) = path.strip_prefix(&self.primary_root) {
             inside.to_path_buf()
         } else if let Some(beside) = self
             .primary_root
@@ -568,7 +574,8 @@ impl RepoLayout {
         match self.unrecorded_commits(&branch) {
             Ok(found) => checkout.unrecorded = found,
             Err(error) if checkout.status != CheckoutStatus::Unsafe => {
-                let detail = format!("the commits on `{branch}` cannot be listed: {error:#}");
+                let detail =
+                    format!("the commits on the task's branch cannot be listed: {error:#}");
                 return checkout.refuse(Problem::new("unreadable_branch", detail));
             }
             Err(_) => {}
@@ -590,7 +597,7 @@ impl RepoLayout {
         if !self.task_branches.contains(&without_case(&full)) {
             return Ok(None);
         }
-        let Some(tip) = self.tip_in_any_case(&full)? else {
+        let Some((stored, tip)) = self.find_in_any_case(&full)? else {
             return Ok(None);
         };
         let base = rules.base();
@@ -600,6 +607,7 @@ impl RepoLayout {
         )?;
         let ids: Vec<String> = found.lines().map(str::to_owned).collect();
         Ok((!ids.is_empty()).then(|| UnrecordedCommits {
+            branch: short_name(&stored).to_owned(),
             base: if rules.commit.is_some() {
                 rules.target.branch.clone()
             } else {
@@ -609,27 +617,41 @@ impl RepoLayout {
         }))
     }
 
-    /// Returns the commit of a branch, also if only a branch in other letter case is there that would
-    /// share its file. Creating the branch would hide the commits of the other one.
+    /// Returns the full name that Git has for a branch, and its commit. A branch in other letter case
+    /// that would share its file counts, because creating the branch would hide the commits of the
+    /// other one.
+    ///
+    /// All spellings are listed first: Git answers for the exact name even if its list has another
+    /// one with other commits. Two with the same commit hide nothing. A claim that adopts a branch
+    /// from the list leaves such a pair, and may have been interrupted then.
     // @spec WCTL-LEASE-007
-    fn tip_in_any_case(&self, full: &str) -> Result<Option<String>> {
-        let tip = find_commit(&self.common_dir, full)?;
-        if tip.is_some() || !branch_files_ignore_case(&self.common_dir)? {
-            return Ok(tip);
+    fn find_in_any_case(&self, full: &str) -> Result<Option<(String, String)>> {
+        if !branch_files_ignore_case(&self.common_dir)? {
+            return Ok(find_commit(&self.common_dir, full)?.map(|tip| (full.to_owned(), tip)));
         }
-        let stored = list_branches(&self.common_dir)?;
-        let mut similar = stored
+        let args = [
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads/",
+        ];
+        let stored = run_git(Some(&self.common_dir), &args)?;
+        let similar: Vec<(&str, &str)> = stored
             .lines()
-            .filter(|name| without_case(name) == without_case(full));
-        let Some(name) = similar.next() else {
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(_, name)| without_case(name) == without_case(full))
+            .collect();
+        let exact = similar.iter().find(|(_, name)| *name == full);
+        let Some((tip, name)) = exact.or(similar.first()) else {
             return Ok(None);
         };
-        if let Some(other) = similar.next() {
+        if let Some((_, other)) = similar.iter().find(|(other, _)| other != tip) {
             bail!(
-                "`{name}` and `{other}` would be the same branch on this disk; rename one of them"
+                "`{}` and `{}` would be the same branch on this disk, but have different commits; rename one of them",
+                short_name(name),
+                short_name(other)
             );
         }
-        find_commit(&self.common_dir, name)
+        Ok(Some(((*name).to_owned(), (*tip).to_owned())))
     }
 
     /// Lists the newest commits for a refusal. Subjects are other people's text, so they are cut
@@ -795,11 +817,10 @@ impl RepoLayout {
         let spelled = if held == checkout.expected_branch {
             String::new()
         } else {
-            format!(" as `{held}`, which is the same branch on this disk")
+            format!(", the same as `{}` on this disk,", checkout.expected_branch)
         };
         let detail = format!(
-            "branch `{}` is checked out at `{}`{spelled}, expected `{}`",
-            checkout.expected_branch,
+            "branch `{held}`{spelled} is checked out at `{}`, expected `{}`",
             self.display(&entry.path),
             self.display(path)
         );
@@ -900,6 +921,11 @@ fn list_task_branches(cwd: &Path) -> Result<BTreeSet<String>> {
 fn list_branches(cwd: &Path) -> Result<String> {
     let args = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
     run_git(Some(cwd), &args)
+}
+
+/// Shortens the full name of a branch to the one that people use.
+fn short_name(full: &str) -> &str {
+    full.strip_prefix("refs/heads/").unwrap_or(full)
 }
 
 /// Makes names equal that a file system without letter case could take for the same one. Going

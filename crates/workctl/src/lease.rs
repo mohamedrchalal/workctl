@@ -331,7 +331,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
     let committed = committed.map_err(|error| match &late {
         Some(found) => anyhow!(
             "{error:#}\n{}\nThe branch changed while this command was running. The checkout at `{}` stays.",
-            name_commits(layout, plan.branch, found),
+            name_commits(layout, found),
             layout.display(plan.root)
         ),
         None => error,
@@ -442,20 +442,19 @@ pub fn claim_task(
 fn explain_refusal(layout: &RepoLayout, checkout: &Checkout, verdict: &TaskReadiness) -> String {
     let refusal = format_claim_rejection(verdict);
     match &checkout.unrecorded {
-        Some(found) => format!(
-            "{refusal}\n{}",
-            name_commits(layout, &checkout.expected_branch, found)
-        ),
+        Some(found) => format!("{refusal}\n{}", name_commits(layout, found)),
         None => refusal,
     }
 }
 
-fn name_commits(layout: &RepoLayout, branch: &str, found: &UnrecordedCommits) -> String {
+/// Lists the commits and says what can be done about them.
+fn name_commits(layout: &RepoLayout, found: &UnrecordedCommits) -> String {
     let list = layout
         .list_commits(found)
         .unwrap_or_else(|error| format!("  they cannot be listed: {error:#}"));
     format!(
-        "Branch `{branch}` has {}, newest first:\n{list}",
+        "Branch `{0}` has {1}, newest first:\n{list}\nIf they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch with `git branch -m {0} <NEW-NAME>`, and also move or remove the checkout that has it, if there is one.",
+        found.branch,
         found.describe()
     )
 }
@@ -614,6 +613,7 @@ mod tests {
         let ids = |all: &[&str]| all.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
         let mut found = Checkout::absent("task/t-1");
         found.unrecorded = Some(UnrecordedCommits {
+            branch: "task/t-1".to_owned(),
             base: "main".to_owned(),
             ids: ids(&["b", "a"]),
         });

@@ -509,11 +509,31 @@ fn a_branch_in_other_letter_case_is_never_adopted_silently() -> Result<()> {
         let head = || git(&desk.tree("APP-1"), &["rev-parse", "HEAD"]);
         if same {
             ensure!(recovery_codes(&shown) == ["unrecorded_branch"], "{shown:#}");
-            ensure!(refused(&out)?.contains("step 01"), "{branch}: {out:?}");
+            let errors = refused(&out)?;
+            ensure!(errors.contains("step 01"), "{branch}: {errors}");
             ensure!(!desk.tree("APP-1").exists());
 
-            // Adopting it takes over all of its commits, whichever way Git stores them.
-            desk.ok(&[&plain[..], &["--adopt-branch"]].concat())?;
+            // Git may know the branch only by the name that it has, so the advice uses that one.
+            let rename = format!("`git branch -m {branch} <NEW-NAME>`");
+            ensure!(errors.contains(&rename), "{branch}: {errors}");
+            ensure!(errors.contains(&format!("Branch `{branch}` has")));
+            let detail = shown["blockers"][0]["detail"].as_str().context("detail")?;
+            ensure!(detail.contains(&format!("no record of branch `{branch}`")));
+            let inspected = desk.json(&["recover", "APP-1", "--json"])?;
+            let advice = &inspected["suggested_action"]["detail"];
+            let advice = advice.as_str().context("advice")?;
+            ensure!(
+                advice.contains(&format!("commits on `{branch}`")),
+                "{advice}"
+            );
+            ensure!(advice.contains(&format!("rename `{branch}`")), "{advice}");
+
+            // Adopting it takes over all of its commits, whichever way Git stores them. An
+            // interruption can leave the task's own branch beside the one in the list.
+            let adopt = [&plain[..], &["--adopt-branch"]].concat();
+            let out = desk.call(&desk.repo, NOW, &adopt, Some("worktree-provisioned"))?;
+            ensure!(out.status.code() == Some(FAULT_EXIT), "{branch}: {out:?}");
+            desk.ok(&adopt)?;
             ensure!(head()? == tip, "{branch}: adopted without its commits");
             let commits = desk.claimed_event("APP-1")?["adopted_commits"].clone();
             ensure!(commits.as_array().is_some_and(|all| all.len() == 2));
@@ -531,23 +551,32 @@ fn a_branch_in_other_letter_case_is_never_adopted_silently() -> Result<()> {
 // @spec WCTL-LEASE-007
 #[test]
 fn two_branches_that_the_disk_would_mix_up_stop_a_claim() -> Result<()> {
-    let desk = Desk::new()?;
-    if !case_is_ignored(&desk)? {
-        return Ok(());
-    }
-    desk.add("APP-1", "a/**", "")?;
-    for branch in ["Task/app-1", "task/APP-1"] {
-        desk.commits(branch, "main", &numbered(1))?;
-        pack(&desk)?;
-    }
-    for more in [&[][..], &["--adopt-branch"]] {
-        let args = [&["claim", "APP-1", "--agent", "ada"], more].concat();
-        let errors = refused(&desk.run(&args)?)?;
-        for branch in ["Task/app-1", "task/APP-1"] {
-            ensure!(errors.contains(branch), "{errors}");
+    for (second, packed) in [
+        ("task/APP-1", true),
+        // The name that the claim would use exists itself, and Git finds it first.
+        ("task/app-1", true),
+        ("task/app-1", false),
+    ] {
+        let desk = Desk::new()?;
+        if !case_is_ignored(&desk)? {
+            return Ok(());
         }
+        desk.add("APP-1", "a/**", "")?;
+        desk.commits("Task/app-1", "main", &numbered(1))?;
+        pack(&desk)?;
+        desk.commits(second, "main", &["other work".to_owned()])?;
+        if packed {
+            git(&desk.repo, &["pack-refs", "--all", "--prune"])?;
+        }
+        for more in [&[][..], &["--adopt-branch"]] {
+            let args = [&["claim", "APP-1", "--agent", "ada"], more].concat();
+            let errors = refused(&desk.run(&args)?)?;
+            for branch in ["Task/app-1", second] {
+                ensure!(errors.contains(&format!("`{branch}`")), "{errors}");
+            }
+        }
+        ensure!(!desk.tree("APP-1").exists());
     }
-    ensure!(!desk.tree("APP-1").exists());
     Ok(())
 }
 
@@ -595,7 +624,8 @@ fn a_branch_in_other_letter_case_is_found_in_another_checkout() -> Result<()> {
             );
             let errors = refused(&out)?;
             ensure!(
-                errors.contains("wt-elsewhere") && errors.contains(branch),
+                errors.contains(&format!("branch `{branch}`, the same as `task/app-1`"))
+                    && errors.contains("checked out at `../wt-elsewhere`"),
                 "{case}: {errors}"
             );
             refused(&desk.run(&["claim", "APP-1", "--agent", "ada", "--adopt-branch"])?)?;
@@ -608,6 +638,26 @@ fn a_branch_in_other_letter_case_is_found_in_another_checkout() -> Result<()> {
         let now = git(&elsewhere, &["rev-parse", "HEAD"])?;
         ensure!(now == tip, "{case}: the claim moved the other checkout");
     }
+    Ok(())
+}
+
+/// The primary checkout has the place `.`, not an empty one.
+// @spec WCTL-REC-001, WCTL-REC-004
+#[test]
+fn a_task_branch_in_the_primary_checkout_is_named_with_its_place() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    git(&desk.repo, &["switch", "-qc", "task/app-1"])?;
+    let errors = refused(&desk.run(&["claim", "APP-1", "--agent", "ada"])?)?;
+    ensure!(
+        errors.contains("branch `task/app-1` is checked out at `.`, expected `../wt-app-1`"),
+        "{errors}"
+    );
+    let inspected = desk.json(&["recover", "APP-1", "--json"])?;
+    ensure!(
+        inspected["checkout"]["observed_path"] == ".",
+        "{inspected:#}"
+    );
     Ok(())
 }
 
