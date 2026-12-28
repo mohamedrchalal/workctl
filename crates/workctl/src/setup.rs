@@ -16,7 +16,7 @@ use crate::config::{DEFAULT_TARGET, check_branch_name};
 use crate::db::open_ledger;
 use crate::git::{
     checked_git_output, git_common_dir, git_output, in_repository, repo_root, run_git,
-    run_git_with_input,
+    run_git_with_input, show_path,
 };
 use crate::hook;
 use crate::lease::LeaseLock;
@@ -56,7 +56,7 @@ pub fn run(args: &InitArgs) -> Result<()> {
     let mut conn = open_ledger()?;
     say!(
         "Initialized workctl DB at {}",
-        common_dir.join("workctl.db").display()
+        show_path(&common_dir.join("workctl.db"))
     )?;
     // A branch that was just created under another name is the only one there is to publish to.
     let only = created
@@ -84,16 +84,13 @@ fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
     let branch = target.unwrap_or(DEFAULT_TARGET);
     check_branch_name(branch).map_err(|why| anyhow::anyhow!("--target {why}"))?;
     let here = std::env::current_dir().context("the current directory cannot be read")?;
+    let shown = show_path(&here);
     if !create {
         ensure!(
             stdin().is_terminal(),
-            "`{}` is not in a Git repository. Ask the user whether to create one there; if they agree, run `workctl init --create-repo`",
-            here.display()
+            "`{shown}` is not in a Git repository. Ask the user whether to create one there; if they agree, run `workctl init --create-repo`"
         );
-        complain!(
-            "`{}` is not in a Git repository. Create one there? [y/N]",
-            here.display()
-        );
+        complain!("`{shown}` is not in a Git repository. Create one there? [y/N]");
         let mut answer = String::new();
         stdin().read_line(&mut answer)?;
         ensure!(
@@ -103,7 +100,7 @@ fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
     }
     let first = format!("--initial-branch={branch}");
     run_git(Some(&here), &["init", "--quiet", &first])?;
-    say!("Created a Git repository in {}", here.display())?;
+    say!("Created a Git repository in {shown}")?;
     Ok(())
 }
 
@@ -115,7 +112,7 @@ fn require_top() -> Result<()> {
     ensure!(
         below.is_empty(),
         "this folder is inside the Git repository `{}`, so no repository was created; `workctl init` without --create-repo sets up that one",
-        repo_root()?.display()
+        show_path(&repo_root()?)
     );
     Ok(())
 }
@@ -227,7 +224,7 @@ fn add_ignore_rules(common_dir: &Path) -> Result<()> {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => {
-            return Err(error).with_context(|| format!("failed to read {}", path.display()));
+            return Err(error).with_context(|| format!("failed to read {}", show_path(&path)));
         }
     };
     let missing: Vec<String> = [LEASE_FILE, LEASE_TEMP_FILE]
@@ -253,5 +250,5 @@ fn add_ignore_rules(common_dir: &Path) -> Result<()> {
         .append(true)
         .open(&path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
-        .with_context(|| format!("failed to write {}", path.display()))
+        .with_context(|| format!("failed to write {}", show_path(&path)))
 }

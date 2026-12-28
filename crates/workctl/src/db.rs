@@ -16,8 +16,8 @@ use crate::checkout::{Checkout, LEASE_FILE, Observations, validate_task_id};
 use crate::config::ClaimRules;
 use crate::fixture::{FaultPoint, fault};
 use crate::git::{
-    current_branch, git_common_dir, merge_head, read_text_file, repo_root, staged_against,
-    staged_files,
+    current_branch, git_common_dir, merge_head, read_text_file, repo_root, show_path,
+    staged_against, staged_files,
 };
 use crate::integration;
 use crate::integration_git::is_ancestor;
@@ -119,7 +119,7 @@ pub fn check_format(conn: &Connection) -> Result<()> {
 pub fn open_db(git_common_dir: &Path) -> Result<Connection> {
     let db_path = git_common_dir.join("workctl.db");
     let conn = Connection::open(&db_path)
-        .with_context(|| format!("failed to open {}", db_path.display()))?;
+        .with_context(|| format!("failed to open {}", show_path(&db_path)))?;
     // Before anything else, so that the first upgrade of an older ledger waits as long as any other
     // change.
     conn.busy_timeout(WRITE_WAIT)?;
@@ -169,7 +169,7 @@ pub fn open_db_readonly(git_common_dir: &Path) -> Result<Option<Connection>> {
         return Ok(None);
     }
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("failed to open {} read-only", db_path.display()))?;
+        .with_context(|| format!("failed to open {} read-only", show_path(&db_path)))?;
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA query_only = ON;",
@@ -727,7 +727,7 @@ pub fn verify_write(conn: &Connection, claim: Option<&str>) -> Result<usize> {
     let raw_lease = read_text_file(&lease_path).with_context(|| {
         format!(
             "missing or unreadable {}; claim a task before committing",
-            lease_path.display()
+            show_path(&lease_path)
         )
     })?;
     let lease: WorktreeLease =

@@ -77,7 +77,7 @@ An integrator can therefore resolve a conflict with the target in the task's che
 
 **Which copy it starts.** The one that installed it, because `PATH` can lead to another one. If that copy is gone, the one on `PATH`. If there is none, the script can see only the lease file and the name of the branch. It refuses where one of them says that this is a task, and lets everybody else commit with a note.
 
-**What it cannot do.** `git commit --no-verify` skips it. Git does not run `pre-commit` for a merge, rebase, cherry-pick or revert that completes without a conflict. A push is not checked. The hook also cannot see that `--amend` replaces a commit. The review is what decides in the end, because it compares the finished candidate with the scope.
+**What it cannot do.** `git commit --no-verify` skips it. Git does not run `pre-commit` for a merge, rebase, cherry-pick or revert that completes without a conflict. For a clean merge it runs `pre-merge-commit`, which workctl does not install. If somebody merges another branch into the task's branch that way, only the review compares the result with the scope. A push is not checked. The hook also cannot see that `--amend` replaces a commit. The review is what decides in the end, because it compares the finished candidate with the scope.
 
 ## Repository configuration
 
@@ -137,6 +137,7 @@ A candidate may change `workctl.toml`. Verification then also requires the candi
 - The approved commands themselves are stored in the ledger, inside the Git directory. They are not tracked, pushed or cloned. Verification compares the commands it is about to run with the stored ones, argument by argument. Any difference, including order, needs approval again. Only the latest approval counts.
 - `workctl trust --revoke` withdraws it.
 - The built-in `just check` and `just test` come from workctl and need no approval, as before.
+- A merge that changes the list ends the approval. `integrate publish`, `integrate claim` and `summary` say so in one line, because the next reviewer would otherwise find out only when `integrate verify` refuses a finished candidate. If the candidate itself changes the list, `integrate verify` says that it runs the one from the pinned base.
 
 Commands are lists of arguments. workctl starts the program directly and adds no shell. A program name containing `/` is resolved inside the candidate checkout. Any other name is looked up on `PATH`, on Windows with the usual `.exe`, `.cmd` and `.bat` endings so that `npm` works everywhere, and never in the current directory.
 
@@ -235,7 +236,7 @@ SQLite can make its own update atomic. It cannot include Git or the filesystem i
 
 A first claim can also meet a `task/<id>` branch that workctl never recorded. If it has no commits that the target lacks, it is what an interrupted claim leaves behind, and the claim goes on. If it has, somebody made them, and they would become part of the submission. The evaluator then reports `unrecorded_branch`, and `--adopt-branch` accepts it. `--adopt-branch` does not accept uncommitted work: such a checkout must be committed or cleaned by hand first.
 
-On Windows and macOS, `Task/app-1` and `task/app-1` are one file in Git's directory and can still be two entries in its packed list. workctl asks the disk whether it tells the two apart and then treats them as one branch. If both exist with commits that would get lost, it stops with `unreadable_branch` and names the commands that keep them.
+On Windows and macOS, `Task/app-1` and `task/app-1` are one file in Git's directory and can still be two entries in its packed list. workctl asks the disk whether it tells the two apart and then treats them as one branch. If both exist with commits that would get lost, it stops with `ambiguous_branch`. The blocker's `detail` has the reason on its first line and the commands that keep the commits on the lines below, so that every surface shows both without rules of its own.
 
 When step 5 fails without a crash, the previous lease file is put back. When two operators present the same fence, the lock orders them. The second finds a newer fence and gets a stale-state error.
 

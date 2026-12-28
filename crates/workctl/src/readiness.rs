@@ -875,10 +875,17 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             "task `{}` cannot be claimed yet: {detail}. The ledger was not changed",
             eval.id
         ),
-        ReadinessBlocker::Recovery { detail, .. } => format!(
-            "task `{}` needs recovery: {detail}. Nothing was changed. Inspect it with `workctl recover {}`",
-            eval.id, eval.id
-        ),
+        ReadinessBlocker::Recovery { detail, .. } => {
+            // Steps, if there are any, are on the lines below the reason.
+            let (reason, steps) = match detail.split_once('\n') {
+                Some((reason, steps)) => (reason, format!("\n{steps}")),
+                None => (detail.as_str(), String::new()),
+            };
+            format!(
+                "task `{}` needs recovery: {reason}. Nothing was changed. Inspect it with `workctl recover {}`{steps}",
+                eval.id, eval.id
+            )
+        }
         ReadinessBlocker::Config { detail, .. } => format!(
             "task `{}` cannot be claimed until the configuration is repaired: {detail}",
             eval.id

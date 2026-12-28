@@ -64,6 +64,15 @@ impl Problem {
     }
 }
 
+// Lets a reason keep its code on the way through functions that also fail in other ways.
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for Problem {}
+
 /// Counts of unfinished changes. One file can be both staged and unstaged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ChangeCounts {
@@ -574,9 +583,12 @@ impl RepoLayout {
         match self.unrecorded_commits(&branch) {
             Ok(found) => checkout.unrecorded = found,
             Err(error) if checkout.status != CheckoutStatus::Unsafe => {
-                let detail =
-                    format!("the commits on the task's branch cannot be listed: {error:#}");
-                return checkout.refuse(Problem::new("unreadable_branch", detail));
+                let problem = error.downcast().unwrap_or_else(|error| {
+                    let detail =
+                        format!("the commits on the task's branch cannot be listed: {error:#}");
+                    Problem::new("unreadable_branch", detail)
+                });
+                return checkout.refuse(problem);
             }
             Err(_) => {}
         }
@@ -660,7 +672,7 @@ impl RepoLayout {
                 return Ok(Some(((*name).to_owned(), (*tip).to_owned())));
             }
         }
-        ensure!(similar.is_empty(), "{}", explain_mix_up(&similar, full));
+        ensure!(similar.is_empty(), explain_mix_up(&similar, full));
         Ok(None)
     }
 
@@ -956,22 +968,39 @@ fn short_name(full: &str) -> &str {
 /// or deleting the one in its list also moves the file of the other, and the commits that nobody
 /// named are lost. So each gets a new name by its commit first. The branch that Git opens leads the
 /// list, because then it can delete both.
+///
+/// The first line is the reason. The last one is a step too, because `doctor` adds the command that
+/// looks at the task again.
 // @spec WCTL-LEASE-007
-fn explain_mix_up(similar: &[(&str, &str)], full: &str) -> String {
-    let each = |show: &dyn Fn(usize, &str, &str) -> String| {
-        let shown = similar.iter().enumerate();
-        let shown: Vec<String> = shown
-            .map(|(at, (tip, name))| show(at + 1, tip, short_name(name)))
-            .collect();
-        shown.join(" and ")
-    };
-    format!(
-        "{} would be the same branch on this disk, and one has commits that the other lacks. Do not rename or delete them yet, because that can lose commits. First keep the commits under new names: {}. Then move or remove the checkout that has an old name, if there is one, and delete the old names one at a time: {}. If one was the work for this task, `git branch -m <NEW-NAME> {}` gives it back",
-        each(&|_, tip, name| format!("`{name}` ({tip})")),
-        each(&|at, tip, _| format!("`git branch <NEW-NAME-{at}> {tip}`")),
-        each(&|_, _, name| format!("`git branch -D {name}`")),
+fn explain_mix_up(similar: &[(&str, &str)], full: &str) -> Problem {
+    let names: Vec<String> = similar
+        .iter()
+        .map(|(_, name)| format!("`{}`", short_name(name)))
+        .collect();
+    let mut lines = vec![format!(
+        "{} are the same branch on this disk, and one has commits that another lacks",
+        names.join(" and ")
+    )];
+    let mut step = |text: String| lines.push(format!("      {text}"));
+    step("Do not rename or delete them yet, because that can lose commits.".to_owned());
+    step("1. Keep the commits under new names:".to_owned());
+    for (at, (tip, name)) in similar.iter().enumerate() {
+        let (at, name) = (at + 1, short_name(name));
+        step(format!(
+            "   `git branch <NEW-NAME-{at}> {tip}` for `{name}`"
+        ));
+    }
+    step("2. Move or remove the checkout that has an old name, if there is one.".to_owned());
+    step("3. Delete the old names, one at a time and in this order:".to_owned());
+    for (_, name) in similar {
+        step(format!("   `git branch -D {}`", short_name(name)));
+    }
+    step(format!(
+        "4. If one was the work for this task, give it back: `git branch -m <NEW-NAME> {}`",
         short_name(full)
-    )
+    ));
+    step("5. Look at the task again".to_owned());
+    Problem::new("ambiguous_branch", lines.join("\n"))
 }
 
 /// Makes names equal that a file system without letter case could take for the same one. Going
@@ -1236,6 +1265,13 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
     Ok(PathBuf::from(
         std::str::from_utf8(bytes).context("Git reported a path that is not UTF-8")?,
     ))
+}
+
+/// Returns the merge, rebase, cherry-pick, revert or bisect that the checkout at `root` is in.
+// @spec WCTL-HOOK-002
+pub fn operation_at(root: &Path) -> Result<Option<&'static str>> {
+    let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
+    Ok(operation_in_progress(Path::new(&git_dir)))
 }
 
 fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {

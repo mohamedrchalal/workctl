@@ -146,6 +146,19 @@ pub fn current_branch() -> Result<String> {
     run_git(None, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
+/// Formats a path for a message, with `/` between folders. Git writes them like that on Windows too,
+/// and a name that is added there gets a `\`, so one path would show both. Elsewhere, `\` can be part
+/// of a name.
+// @spec WCTL-OUT-003
+pub fn show_path(path: &Path) -> String {
+    let shown = path.to_string_lossy();
+    if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown.into_owned()
+    }
+}
+
 /// Lists staged file paths, exactly as Git reports them. A scope is compared with the literal path.
 /// Renames are reported as a removal plus an addition, and every change type counts.
 // @spec WCTL-SCOPE-002, WCTL-SCOPE-003
@@ -233,7 +246,7 @@ pub fn provision_worktree(
 
 /// Reads a UTF-8 file from disk.
 pub fn read_text_file(path: &Path) -> Result<String> {
-    fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))
+    fs::read_to_string(path).with_context(|| format!("failed to read {}", show_path(path)))
 }
 
 /// Writes a UTF-8 test fixture, creating parent directories as needed.

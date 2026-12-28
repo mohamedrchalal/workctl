@@ -370,6 +370,68 @@ fn only_what_is_committed_on_the_target_is_built() -> Result<()> {
     Ok(())
 }
 
+/// Cargo also reads settings from the folders above the one it builds in, and from the home
+/// directory. One that names another target moves the result, or builds for another system.
+// @spec WCTL-SELF-001
+#[test]
+fn a_target_in_somebodys_cargo_settings_does_not_matter() -> Result<()> {
+    let bench = Bench::new()?;
+    let settings = bench.root.join(".cargo/config.toml");
+    fs::create_dir(bench.root.join(".cargo"))?;
+    let host = self_install::host()?;
+    for (name, target) in [("two", host.as_str()), ("three", "no-such-target")] {
+        fs::write(&settings, format!("[build]\ntarget = \"{target}\"\n"))?;
+        bench.commit(&program(name, 1))?;
+        bench.refresh().with_context(|| target.to_owned())?;
+        ensure!(bench.name_of("workctl")? == name);
+    }
+    Ok(())
+}
+
+/// A run can be stopped at any moment. If that is right before or after the swap, the old copy must
+/// have the name under which people look for it. The files here are no programs, because this
+/// process writes them.
+// @spec WCTL-SELF-001
+#[test]
+fn the_old_copy_is_the_previous_one_before_it_is_replaced() -> Result<()> {
+    let root = folder::create("workctl self install swap")?;
+    let result = swap_in(&root);
+    fs::remove_dir_all(&root)?;
+    result
+}
+
+fn swap_in(root: &Path) -> Result<()> {
+    let bin = root.join("bin");
+    fs::create_dir(&bin)?;
+    let program = root.join("built");
+    let read = |name: &str| fs::read_to_string(bin.join(format!("{name}{EXE_SUFFIX}"))).ok();
+    let copies = || (read("workctl"), read("workctl-previous"));
+    let mut before = None;
+    for new in ["one", "two", "three"] {
+        fs::write(&program, new)?;
+
+        // Nothing is lost either if the system refuses the swap. If no copy had the other name
+        // yet, the present one has it now.
+        let kept = copies().1.or_else(|| before.clone());
+        let refused = self_install::replace(&bin, &program, "commit", |_, _| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        ensure!(refused.is_err());
+        ensure!(copies() == (before.clone(), kept), "{new}: {:?}", copies());
+
+        let mut at_swap = None;
+        self_install::replace(&bin, &program, "commit", |next, current| {
+            at_swap = Some(copies());
+            fs::rename(next, current)
+        })?;
+        let old_twice = (before.clone(), before.clone());
+        ensure!(at_swap == Some(old_twice), "{new}: {at_swap:?}");
+        ensure!(copies() == (Some(new.to_owned()), before), "{new}");
+        before = Some(new.to_owned());
+    }
+    Ok(())
+}
+
 // @spec WCTL-SELF-001
 #[test]
 fn copies_that_run_are_replaced_and_go_on() -> Result<()> {

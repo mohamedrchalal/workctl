@@ -556,6 +556,29 @@ fn commands(errors: &str) -> Vec<String> {
         .collect()
 }
 
+/// The reason comes first and is short, and each command has a line of its own.
+fn check_mix_up(shown: &str, branches: &[(&str, &str)]) -> Result<()> {
+    let reason = "are the same branch on this disk";
+    let (at, first) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains(reason))
+        .with_context(|| format!("no reason: {shown}"))?;
+    ensure!(!shown.contains("cannot be listed"), "{shown}");
+    let steps: Vec<&str> = shown.lines().skip(at + 1).collect();
+    for (branch, tip) in branches {
+        ensure!(first.contains(&format!("`{branch}`")), "{shown}");
+        for wanted in [format!("> {tip}`"), format!("`git branch -D {branch}`")] {
+            let lines = steps.iter().filter(|line| line.contains(&wanted));
+            ensure!(lines.count() == 1, "`{wanted}`: {shown}");
+        }
+    }
+    for line in steps {
+        ensure!(line.matches("`git ").count() <= 1, "{shown}");
+    }
+    Ok(())
+}
+
 /// Nobody can say which of the two the claim would hide or continue. Whoever follows the advice
 /// loses neither, although Git can take one branch for the other when it renames or deletes them.
 // @spec WCTL-LEASE-007
@@ -589,13 +612,20 @@ fn two_branches_that_the_disk_would_mix_up_stop_a_claim() -> Result<()> {
         for more in [&[][..], &["--adopt-branch"]] {
             let args = [&["claim", "APP-1", "--agent", "ada"], more].concat();
             let errors = refused(&desk.run(&args)?)?;
-            for (branch, tip) in [(first, &precious), (second, &other)] {
-                ensure!(
-                    errors.contains(&format!("`{branch}` ({tip})")),
-                    "{case}: {errors}"
-                );
-            }
+            check_mix_up(&errors, &[(first, &precious), (second, &other)])
+                .with_context(|| case.clone())?;
             advice = commands(&errors);
+        }
+        let shown = desk.json(&["explain", "APP-1", "--json"])?;
+        ensure!(
+            recovery_codes(&shown) == ["ambiguous_branch"],
+            "{case}: {shown:#}"
+        );
+        for look in ["explain", "recover", "doctor"] {
+            let id = (look != "doctor").then_some("APP-1");
+            let args: Vec<&str> = [look].into_iter().chain(id).collect();
+            check_mix_up(&desk.ok(&args)?, &[(first, &precious), (second, &other)])
+                .with_context(|| format!("{case}: {look}"))?;
         }
         ensure!(!desk.tree("APP-1").exists(), "{case}");
 
@@ -703,7 +733,7 @@ fn a_longer_branch_that_git_would_not_open_is_not_adopted() -> Result<()> {
     desk.commits("task/APP-1", "Task/app-1~1", &[])?;
     let args = ["claim", "APP-1", "--agent", "ada", "--adopt-branch"];
     let errors = refused(&desk.run(&args)?)?;
-    ensure!(errors.contains("`Task/app-1` ("), "{errors}");
+    ensure!(errors.contains("`git branch -D Task/app-1`"), "{errors}");
     ensure!(!desk.tree("APP-1").exists());
     Ok(())
 }

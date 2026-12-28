@@ -14,13 +14,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::Connection;
 
-use crate::checkout::{LEASE_FILE, LeaseFile, paused_branch_at, peek_lease_file, same_branch};
+use crate::checkout::{
+    LEASE_FILE, LeaseFile, operation_at, paused_branch_at, peek_lease_file, same_branch,
+};
 use crate::db::{
     TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger, table_exists,
     verify_write,
 };
 use crate::gc::same_path;
-use crate::git::{git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git};
+use crate::git::{
+    git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git, show_path,
+};
 use crate::handoff::reviewed_source;
 use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
@@ -108,10 +112,18 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
             Some(merged) => is_ancestor(&submission, &merged)?,
             None => false,
         };
-    ensure!(
-        contained,
-        "HEAD is detached, and this commit does not contain {submission}, which was submitted for `{id}`; start with `git switch --detach {submission}` and merge the target branch into it"
-    );
+    if !contained {
+        // `git switch` would refuse in the middle of one.
+        let start = match operation_at(&root)? {
+            Some(name) if name != "bisect" => {
+                format!("end the {name} with `git {name} --abort`, start again")
+            }
+            _ => "start".to_owned(),
+        };
+        bail!(
+            "HEAD is detached, and this commit does not contain {submission}, which was submitted for `{id}`; {start} with `git switch --detach {submission}` and merge the target branch into it"
+        );
+    }
     Ok(id)
 }
 
@@ -128,20 +140,22 @@ fn explain_unpinned(why: anyhow::Error, id: &str) -> anyhow::Error {
 }
 
 /// Says why a detached HEAD is no place for work on a task that is not in review.
+///
+/// `git switch` refuses to leave a merge, cherry-pick or revert. `--quit` would let it, and keep
+/// what is staged. But it forgets the other commits of a cherry-pick of several, and leaves those
+/// behind that were copied already.
+// @spec WCTL-HOOK-002
 fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
     let id = &task.id;
-    let back = if paused_branch_at(root)?.is_some() {
-        "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
-    } else {
-        let branch = task.branch.as_deref().unwrap_or("<BRANCH>");
-        // `git switch` refuses to leave a merge.
-        if merge_head()?.is_some() {
-            format!(
-                "keep a copy of the files that you resolved, end the merge with `git merge --abort`, go back with `git switch {branch}` and merge again there"
-            )
-        } else {
-            format!("go back with `git switch {branch}`, which keeps your staged changes")
+    let branch = task.branch.as_deref().unwrap_or("<BRANCH>");
+    let back = match operation_at(root)? {
+        Some("rebase" | "bisect") => {
+            "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
         }
+        Some(name) => format!(
+            "keep a copy of the files that you resolved, end the {name} with `git {name} --abort`, go back with `git switch {branch}` and repeat the {name} there"
+        ),
+        None => format!("go back with `git switch {branch}`, which keeps your staged changes"),
     };
     Ok(if task.state == "claimed" {
         format!(
@@ -194,7 +208,7 @@ fn task_checkout() -> Result<Option<String>> {
         }
         bail!(
             "commit refused, because this checkout has a lease file but the clone has no task ledger in {}; restore the ledger, or delete `{LEASE_FILE}` if this checkout belongs to no task",
-            common_dir.display()
+            show_path(&common_dir)
         );
     };
     let unreadable = lease == LeaseFile::Unreadable;
@@ -341,12 +355,12 @@ impl Place {
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Hook::Missing),
                 Err(error) => {
                     return Err(error)
-                        .with_context(|| format!("failed to read {}", self.file.display()));
+                        .with_context(|| format!("failed to read {}", show_path(&self.file)));
                 }
                 // A link leads to a file that has another owner, even if workctl wrote the text.
                 Ok(meta) if meta.is_file() => {
                     let text = fs::read(&self.file)
-                        .with_context(|| format!("failed to read {}", self.file.display()))?;
+                        .with_context(|| format!("failed to read {}", show_path(&self.file)))?;
                     let text = String::from_utf8_lossy(&text).into_owned();
                     if is_unedited(&text, root)? {
                         return Ok(Hook::Ours(text));
@@ -466,7 +480,7 @@ pub fn install(common_dir: &Path, root: &Path) -> Result<()> {
     // Another `init` could write the hook between the look at it and the change.
     let _lock = LeaseLock::acquire(common_dir)?;
     let place = Place::find(common_dir)?;
-    let shown = place.file.display();
+    let shown = show_path(&place.file);
     let program = quoted_program()?;
     let state = place.state(root)?;
     let before = match &state {
@@ -497,7 +511,7 @@ pub fn install(common_dir: &Path, root: &Path) -> Result<()> {
 /// Says how all checkouts get the folder in the Git directory. A setting that other repositories
 /// use too is overridden, not removed.
 fn way_to_one_folder(place: &Place, setting: &Setting) -> String {
-    let folder = place.file.parent().unwrap_or(&place.file).display();
+    let folder = show_path(place.file.parent().unwrap_or(&place.file));
     match setting.scope.as_str() {
         "local" if !setting.hides_another => {
             "`git config --unset core.hooksPath` makes them all use this one.".to_owned()
@@ -517,7 +531,7 @@ fn way_to_one_folder(place: &Place, setting: &Setting) -> String {
 /// Says what to do about a hook that workctl must not change.
 fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
     let file = place.editable();
-    let shown = file.display();
+    let shown = show_path(&file);
     if matches!(state, Hook::Calls) {
         say!("{shown} already calls workctl. It is not only workctl's, so it stays as it is.")?;
     } else {
@@ -533,7 +547,7 @@ fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
         } else {
             say!(
                 "The commit hook was not installed: Git looks for hooks in {}, outside this clone's Git directory. That folder may be tracked or shared with other repositories, so workctl writes nothing there.",
-                place.file.parent().unwrap_or(&place.file).display()
+                show_path(place.file.parent().unwrap_or(&place.file))
             )?;
             SHARED_LINE.to_owned()
         };
@@ -574,7 +588,8 @@ pub fn note_unchecked(common_dir: &Path, root: &Path) -> Result<()> {
 /// Replaces the hook in one step, so that a commit at the same moment never runs half of it.
 fn write_hook(path: &Path, text: &str) -> Result<()> {
     let folder = path.parent().context("the hook has no folder")?;
-    fs::create_dir_all(folder).with_context(|| format!("failed to create {}", folder.display()))?;
+    fs::create_dir_all(folder)
+        .with_context(|| format!("failed to create {}", show_path(folder)))?;
     let temp = folder.join(format!("pre-commit.workctl-{}", std::process::id()));
     let written = fs::File::create(&temp)
         .and_then(|mut file| file.write_all(text.as_bytes()))
@@ -583,7 +598,7 @@ fn write_hook(path: &Path, text: &str) -> Result<()> {
     if written.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    written.with_context(|| format!("failed to write {}", path.display()))
+    written.with_context(|| format!("failed to write {}", show_path(path)))
 }
 
 #[cfg(unix)]

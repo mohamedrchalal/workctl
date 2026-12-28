@@ -8,6 +8,8 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/program.rs"]
+mod program;
 
 use std::ffi::OsString;
 use std::fs;
@@ -15,11 +17,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::Connection;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
-/// Fixture clock of every command that does not set another one.
-const NOW: i64 = 1_800_000_000;
 const PERSON: Option<&str> = None;
 
 /// A repository with one task, `APP-1`, whose scope is `a/**`.
@@ -44,22 +45,7 @@ fn shown(out: &Output) -> String {
 
 /// Makes a copy of workctl that can be started at once.
 fn copy_workctl(to: &Path) -> Result<()> {
-    copy_program(Path::new(WORKCTL), to)
-}
-
-/// Copies something that Git or a test starts.
-///
-/// Linux starts no file that a process has open for writing. Each program that another test starts
-/// has everything open that this process has open in that moment, until it really runs. So only
-/// `cp` ever opens the copy, and it has ended when this returns.
-fn copy_program(from: &Path, to: &Path) -> Result<()> {
-    if cfg!(unix) {
-        let out = command::at(None, "cp").args([from, to]).output()?;
-        ensure!(out.status.success(), "{}", shown(&out));
-    } else {
-        fs::copy(from, to)?;
-    }
-    Ok(())
+    program::copy(Path::new(WORKCTL), to)
 }
 
 /// `PATH` without the folders that contain a workctl of the person who runs the tests.
@@ -118,8 +104,7 @@ impl Shop {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CEILING_DIRECTORIES", &self.root)
             .env("GIT_EDITOR", "true")
-            .env("PATH", plain_path()?)
-            .env("WORKCTL_FIXTURE_NOW", NOW.to_string());
+            .env("PATH", plain_path()?);
         Ok(command)
     }
 
@@ -145,7 +130,14 @@ impl Shop {
         let out = self.command(dir, program)?.args(args).output()?;
         ensure!(out.status.success(), "{args:?}: {}", shown(&out));
         ensure!(out.stderr.is_empty(), "{args:?}: {}", shown(&out));
-        Ok(String::from_utf8(out.stdout)?)
+        let shown = String::from_utf8(out.stdout)?;
+        if args.first() == Some(&"init") {
+            // Git separates folders with `/` on Windows too. A quoted `'` in the line to add has a
+            // `\` everywhere.
+            let paths = shown.replace(r"'\''", "");
+            ensure!(!cfg!(windows) || !paths.contains('\\'), "{shown}");
+        }
+        Ok(shown)
     }
 
     /// Starts `git commit` as somebody who holds `claim`.
@@ -193,6 +185,23 @@ impl Shop {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
+    fn ledger(&self) -> Result<Connection> {
+        Ok(Connection::open(self.repo.join(".git/workctl.db"))?)
+    }
+
+    /// Lets the claim on `APP-1` be expired while `during` runs. Release builds have no test clock,
+    /// so the ledger changes and not the time.
+    fn while_expired(&self, during: impl FnOnce() -> Result<()>) -> Result<()> {
+        let ledger = self.ledger()?;
+        let ends = "SELECT lease_expires_at FROM tasks WHERE id = 'APP-1'";
+        let ends: i64 = ledger.query_row(ends, [], |row| row.get(0))?;
+        let set = "UPDATE tasks SET lease_expires_at = ?1 WHERE id = 'APP-1'";
+        ledger.execute(set, [1])?;
+        during()?;
+        ledger.execute(set, [ends])?;
+        Ok(())
+    }
+
     fn hook(&self) -> PathBuf {
         self.repo.join(".git/hooks/pre-commit")
     }
@@ -203,15 +212,14 @@ impl Shop {
         Ok(())
     }
 
-    /// Writes a hook of somebody else, one that Git runs. What [`copy_program`] says holds for
-    /// scripts too.
+    /// Writes a hook of somebody else, one that Git runs.
     fn own_hook(path: &Path, text: &str) -> Result<()> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
         let draft = path.with_extension("draft");
         fs::write(&draft, text)?;
-        copy_program(&draft, path)?;
+        program::copy(&draft, path)?;
         fs::remove_file(&draft)?;
         #[cfg(unix)]
         {
@@ -317,12 +325,7 @@ fn an_agent_that_no_longer_holds_the_task_cannot_commit_in_its_checkout() -> Res
     let holder = Some(claim.as_str());
     shop.stage(&tree, "a/x.txt", "one\n")?;
 
-    let mut late = shop.command(&tree, "git")?;
-    late.args(["commit", "-qm", "late"])
-        .env("WORKCTL_CLAIM", &claim)
-        .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
-    let late = late.output()?;
-    ensure!(!late.status.success() && shown(&late).contains("lease expired"));
+    shop.while_expired(|| shop.refused(&tree, holder, &[], &["lease expired"]))?;
 
     // Without its lease file the checkout is still the task's: by its path, and by its branch.
     let lease = tree.join(".worktree-lease.json");
@@ -486,6 +489,34 @@ fn the_holder_of_a_task_can_merge_the_target_and_nothing_else() -> Result<()> {
     Ok(())
 }
 
+/// Git starts another hook for a merge without conflicts, `pre-merge-commit`. So work of others that
+/// has not landed gets onto the branch unseen, and the review is the first to notice it.
+// @spec WCTL-HOOK-002, WCTL-INT-005
+#[test]
+fn a_clean_merge_of_another_branch_is_noticed_by_the_review_only() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    shop.git(&["switch", "-qc", "side"])?;
+    shop.write("b.txt", "side\n")?;
+    shop.passes(&shop.repo, PERSON, &["-a"])?;
+    shop.git(&["switch", "-q", "main"])?;
+    shop.stage(&tree, "a/x.txt", "task\n")?;
+    shop.passes(&tree, Some(&claim), &[])?;
+    // Nobody needs the claim identity for this one.
+    shop.git_in(&tree, &["merge", "-q", "--no-edit", "side"])?;
+    shop.finish(&claim)?;
+
+    let pinned = shop.ok(&["integrate", "claim", "APP-1", "--agent", "rita"])?;
+    let out = shop
+        .command(&tree, WORKCTL)?
+        .args(["integrate", "verify", "APP-1", "--agent", "rita"])
+        .env("WORKCTL_REVIEW", review_identity(&pinned)?)
+        .output()?;
+    let text = shown(&out);
+    ensure!(!out.status.success() && text.contains("`b.txt`"), "{text}");
+    Ok(())
+}
+
 /// Text that only a review of `APP-1` by `rita` knows.
 fn review_identity(shown: &str) -> Result<String> {
     shown
@@ -592,7 +623,7 @@ fn an_integrator_can_commit_a_candidate_before_and_during_the_review() -> Result
         ensure!(shop.git(&["rev-parse", "task/app-1"])? == submission);
 
         // Nobody can prove to hold a review that an older version claimed.
-        let ledger = rusqlite::Connection::open(shop.repo.join(".git/workctl.db"))?;
+        let ledger = shop.ledger()?;
         ledger.execute("UPDATE integration_leases SET review_token = NULL", [])?;
         let out = shop.commit_as_reviewer(&tree, &review, &["--allow-empty"])?;
         let text = self::shown(&out);
@@ -602,12 +633,10 @@ fn an_integrator_can_commit_a_candidate_before_and_during_the_review() -> Result
         );
 
         // An expired review has no holder any more.
+        let expired = ledger.execute("UPDATE integration_leases SET expires_at = 1", [])?;
+        ensure!(expired == 1);
         shop.stage(&tree, "a/x.txt", "after the review\n")?;
-        let mut late = shop.command(&tree, "git")?;
-        late.args(["commit", "-qm", "late"])
-            .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
-        let late = late.output()?;
-        ensure!(late.status.success(), "{}", self::shown(&late));
+        shop.passes(&tree, PERSON, &[])?;
     }
     Ok(())
 }
@@ -651,11 +680,8 @@ fn a_detached_head_frees_nobody_from_the_lease_or_the_scope() -> Result<()> {
     let back = ["is claimed by `ada`", "`git switch task/app-1`"];
     shop.refused(&tree, holder, &[], &back)?;
     shop.refused(&tree, PERSON, &["--amend"], &back)?;
-    let mut late = shop.command(&tree, "git")?;
-    late.args(["commit", "-qm", "late"])
-        .env("WORKCTL_CLAIM", &claim)
-        .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
-    ensure!(!late.output()?.status.success(), "an expired claim is one");
+    // An expired claim is still one.
+    shop.while_expired(|| shop.refused(&tree, holder, &[], &back))?;
 
     // Git does not switch branches during a merge, so the merge has to end first.
     shop.git_in(&tree, &["reset", "-q", "--hard"])?;
@@ -710,6 +736,67 @@ fn a_detached_head_frees_nobody_from_the_lease_or_the_scope() -> Result<()> {
     Ok(())
 }
 
+/// Git switches no branches while it copies or reverts commits, not even between two of several.
+/// The steps in the refusal are followed here, and lead to a commit on the task's branch.
+// @spec WCTL-HOOK-002
+#[test]
+fn the_way_back_from_a_cherry_pick_or_revert_works() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    let conflict = |args: &[&str]| -> Result<()> {
+        let out = shop.command(&tree, "git")?.args(args).output()?;
+        ensure!(!out.status.success(), "no conflict: {}", shown(&out));
+        Ok(())
+    };
+    // Each commit replaces the text of the one before it, so every copy of the first two conflicts.
+    for text in ["one\n", "two\n", "three\n"] {
+        shop.stage(&tree, "a/x.txt", text)?;
+        shop.passes(&tree, holder, &[])?;
+    }
+    let start = shop.head(&tree)?;
+    let (one, several) = ("HEAD~1", "HEAD~3..HEAD~1");
+
+    for name in ["cherry-pick", "revert"] {
+        for (commits, between) in [(one, false), (several, false), (several, true)] {
+            let case = || format!("{name} {commits}, between two: {between}");
+            shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+            conflict(&[name, commits]).with_context(case)?;
+            shop.stage(&tree, "a/x.txt", "resolved\n")?;
+            if between {
+                // Past the hook. Then Git only remembers which commits are left.
+                let past = ["commit", "-q", "--no-verify", "-m", "first"];
+                shop.git_in(&tree, &past)?;
+            }
+            let abort = format!("`git {name} --abort`");
+            let back = ["is claimed by `ada`", &abort, "`git switch task/app-1`"];
+            shop.refused(&tree, holder, &["--allow-empty"], &back)
+                .with_context(case)?;
+            // The second step alone is what Git refuses.
+            conflict(&["switch", "task/app-1"]).with_context(case)?;
+
+            let step = |args: &[&str]| shop.git_in(&tree, args).with_context(case);
+            step(&[name, "--abort"])?;
+            step(&["switch", "-q", "task/app-1"])?;
+            ensure!(shop.head(&tree)? == start, "{}", case());
+            conflict(&[name, commits]).with_context(case)?;
+            shop.stage(&tree, "a/x.txt", "resolved\n")?;
+            shop.passes(&tree, holder, &[]).with_context(case)?;
+            if commits == several {
+                step(&[name, "--quit"])?;
+            }
+            step(&["reset", "-q", "--hard", &start])?;
+        }
+    }
+
+    // A rebase that started on a detached HEAD does not say to which branch it belongs.
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    conflict(&["rebase", "-q", "--exec", "false", "HEAD~1"])?;
+    let parts = ["is claimed by `ada`", "`git rebase --abort`"];
+    shop.refused(&tree, holder, &["--allow-empty"], &parts)?;
+    Ok(())
+}
+
 /// A candidate contains the submission as it was submitted. Anything else could not be reviewed.
 // @spec WCTL-HOOK-002, WCTL-INT-001
 #[test]
@@ -730,6 +817,18 @@ fn a_detached_commit_without_the_submission_is_refused() -> Result<()> {
     shop.stage(&tree, "a/x.txt", "both\n")?;
     shop.refused(&tree, PERSON, &[], &parts)?;
     shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+
+    // Git does not switch in the middle of this, so it has to end first.
+    let mut copy = shop.command(&tree, "git")?;
+    let copy = copy.args(["cherry-pick", "task/app-1"]).output()?;
+    ensure!(!copy.status.success(), "no conflict: {}", shown(&copy));
+    shop.stage(&tree, "a/x.txt", "both\n")?;
+    let end_first = [&parts[..], &["`git cherry-pick --abort`"]].concat();
+    shop.refused(&tree, PERSON, &[], &end_first)?;
+    shop.git_in(&tree, &["cherry-pick", "--abort"])?;
+    shop.git_in(&tree, &["switch", "-q", "--detach", &submission])?;
+    shop.merge_by_hand(&tree, "main")?;
+    shop.passes(&tree, PERSON, &[])?;
 
     // Git does not tell a hook that a commit replaces the submission. The review notices it.
     shop.git_in(&tree, &["switch", "-q", "--detach", "task/app-1"])?;
@@ -793,7 +892,7 @@ fn a_detached_commit_without_the_submission_is_refused() -> Result<()> {
 #[test]
 fn a_submission_from_an_older_version_is_recorded_before_a_candidate() -> Result<()> {
     let (shop, tree, _) = Shop::submitted()?;
-    let ledger = rusqlite::Connection::open(shop.repo.join(".git/workctl.db"))?;
+    let ledger = shop.ledger()?;
     let removed = ledger.execute(
         "UPDATE events SET payload = json_remove(payload, '$.submitted_oid') WHERE event_type = 'task_finished'",
         [],

@@ -180,13 +180,14 @@ impl Repo {
             .status()?;
         ensure!(written.success(), "failed to write the files of {commit}");
 
-        // `cargo run` names the program that it is itself.
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let cargo = cargo();
         let target = folder.join("target");
+        // Named here, a target in the caller's variables or Cargo settings does not count. It would
+        // move the result, or build a program that does not run on this system.
+        let host = host()?;
         let status = command::at(Some(&source), &cargo)
-            // It would add a level to the place of the result.
-            .env_remove("CARGO_BUILD_TARGET")
             .args(["build", "--release", "--locked", "--bin", "workctl"])
+            .args(["--target", &host])
             .arg("--target-dir")
             .arg(&target)
             .status()
@@ -195,7 +196,8 @@ impl Repo {
             status.success(),
             "the build of {commit} failed; nothing was replaced"
         );
-        Built::check(target.join("release").join(format!("workctl{EXE_SUFFIX}")))
+        let program = format!("workctl{EXE_SUFFIX}");
+        Built::check(target.join(host).join("release").join(program))
     }
 
     fn install(&self, built: &Built, ledger: Option<&Connection>, commit: &str) -> Result<()> {
@@ -205,7 +207,9 @@ impl Repo {
         let bin = self.bin();
         fs::create_dir_all(&bin)?;
         sweep(&bin);
-        let replaced = replace(&bin, &built.program, commit);
+        let replaced = replace(&bin, &built.program, commit, |next, current| {
+            fs::rename(next, current)
+        });
         sweep(&bin);
         let previous = replaced?;
 
@@ -317,7 +321,15 @@ fn back_up(ledger: &Connection, file: &Path) -> Result<()> {
 /// Windows does not replace a program that is running, unless its file has a second name. The old
 /// copy therefore becomes `workctl-previous` before the swap and not after it. So a run that is
 /// stopped anywhere never leaves the old copy under a spare name only.
-fn replace(bin: &Path, program: &Path, commit: &str) -> Result<Option<PathBuf>> {
+///
+/// `swap` renames its first path to its second. A test looks at the copies in that moment.
+// @spec WCTL-SELF-001
+pub(crate) fn replace(
+    bin: &Path,
+    program: &Path,
+    commit: &str,
+    swap: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Option<PathBuf>> {
     // Windows keeps the spare file of a program that still runs. With a stamp, no name is taken.
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let file = |name: &str| bin.join(format!("{name}{EXE_SUFFIX}"));
@@ -335,7 +347,7 @@ fn replace(bin: &Path, program: &Path, commit: &str) -> Result<Option<PathBuf>> 
             .and_then(|_| Ok(fs::rename(&kept, &previous)?))
             .context("failed to keep the present copy; nothing was replaced")?;
     }
-    if let Err(why) = fs::rename(&next, &current) {
+    if let Err(why) = swap(&next, &current) {
         // Without an older copy this does nothing.
         let _ = fs::rename(&older, &previous);
         return Err(why).with_context(|| {
@@ -403,6 +415,25 @@ fn record(lock: &mut File, folder: &Path) -> Result<()> {
     lock.set_len(0)?;
     lock.rewind()?;
     Ok(lock.write_all(folder.to_string_lossy().as_bytes())?)
+}
+
+fn cargo() -> String {
+    // `cargo run` names the program that it is itself.
+    std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
+}
+
+/// Returns the name that Cargo has for the system it runs on.
+pub(crate) fn host() -> Result<String> {
+    let cargo = cargo();
+    let out = command::at(None, &cargo)
+        .args(["version", "--verbose"])
+        .output()
+        .with_context(|| format!("failed to start {cargo}"))?;
+    let text = String::from_utf8(out.stdout)?;
+    let host = text.lines().find_map(|line| line.strip_prefix("host: "));
+    Ok(host
+        .with_context(|| format!("`{cargo} version --verbose` names no host"))?
+        .to_owned())
 }
 
 /// Returns the target branch that the ledger names.

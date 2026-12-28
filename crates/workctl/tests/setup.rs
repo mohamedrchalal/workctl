@@ -121,6 +121,27 @@ fn a_repository_is_never_created_without_consent() -> Result<()> {
     Ok(())
 }
 
+/// Git writes `/` between folders on Windows too, and the names that workctl adds must not differ.
+/// The tests of the hook look at the messages of `init --hook`.
+// @spec WCTL-OUT-003
+#[test]
+fn init_shows_a_path_with_one_kind_of_separator() -> Result<()> {
+    let place = Place::new(true)?;
+    let mut here = place.dir.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        here = here.replace('\\', "/");
+    }
+    place.refused(&["init"], &format!("`{here}` is not in a Git repository"))?;
+    let shown = place.ok(&["init", "--create-repo"])?;
+    for message in [
+        format!("Created a Git repository in {here}\n"),
+        "/shop/.git/workctl.db\n".to_owned(),
+    ] {
+        ensure!(shown.contains(&message), "`{message}` missing: {shown}");
+    }
+    Ok(())
+}
+
 // @spec WCTL-SETUP-001, WCTL-SETUP-002, WCTL-SETUP-003
 #[test]
 fn an_empty_directory_is_ready_for_a_claim_after_one_command() -> Result<()> {
