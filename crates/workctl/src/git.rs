@@ -6,15 +6,22 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use crate::command;
 
 /// Pauses in milliseconds before another try, if Git may have met a checkout that somebody is just
-/// creating. A failure that lasts is reported after two thirds of a second.
+/// creating. A failure that lasts is reported after two thirds of a second, plus the time of the
+/// attempts.
 const PAUSES: [u64; 6] = [10, 20, 40, 80, 160, 320];
+
+/// No attempt begins later than this after the first one. Git stops at the notes of another checkout
+/// before it does anything slow, so all attempts fit, also on a busy computer. A failure that takes
+/// long has another reason, such as a filter that cannot reach its server, and repeating it would hold
+/// up every other claim.
+const LAST_TRY: Duration = Duration::from_secs(2);
 
 /// Runs Git and preserves its exit status for commands with meaningful nonzero codes.
 pub fn git_output(cwd: Option<&Path>, args: &[&str]) -> Result<Output> {
@@ -90,11 +97,12 @@ pub fn worktree_list(cwd: &Path, global: &[&str]) -> Result<String> {
 }
 
 /// Repeats `attempt` with short pauses until it succeeds, as long as `harmless` says that a failure
-/// left nothing behind.
+/// left nothing behind. Slow failures are not repeated beyond [`LAST_TRY`].
 fn try_again<T>(mut attempt: impl FnMut() -> Result<T>, harmless: impl Fn() -> bool) -> Result<T> {
-    for pause in PAUSES {
+    let begin = Instant::now();
+    for pause in PAUSES.map(Duration::from_millis) {
         match attempt() {
-            Err(_) if harmless() => std::thread::sleep(Duration::from_millis(pause)),
+            Err(_) if begin.elapsed() + pause < LAST_TRY && harmless() => std::thread::sleep(pause),
             result => return result,
         }
     }
@@ -351,21 +359,19 @@ fn walk_dir(dir: &Path, suffix: &str, found: &mut BTreeSet<PathBuf>) -> Result<(
 mod tests {
     use super::*;
 
-    /// Git leaves a note about a new checkout empty for a moment, and then every other
-    /// `git worktree add` stops.
-    // @spec WCTL-LEASE-008
-    #[test]
-    fn a_checkout_that_somebody_else_begins_does_not_stop_a_new_one() -> Result<()> {
+    fn in_temp_dir(name: &str, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("workctl-add-{}-{stamp}", std::process::id()));
-        let result = create_beside_an_unfinished_one(&base);
+        let base =
+            std::env::temp_dir().join(format!("workctl-{name}-{}-{stamp}", std::process::id()));
+        let result = test(&base);
         fs::remove_dir_all(&base)?;
         result
     }
 
-    fn create_beside_an_unfinished_one(base: &Path) -> Result<()> {
+    /// Makes a repository with one commit in `base`.
+    fn make_repo(base: &Path) -> Result<PathBuf> {
         let repo = base.join("repo");
         write_text_file(&repo.join("a.txt"), "base")?;
         for args in [
@@ -375,10 +381,26 @@ mod tests {
             &["config", "commit.gpgsign", "false"],
             &["add", "."],
             &["commit", "-qm", "base"],
-            &["worktree", "add", "-q", "--detach", "../other"],
         ] {
             run_git(Some(&repo), args)?;
         }
+        Ok(repo)
+    }
+
+    /// Git leaves a note about a new checkout empty for a moment, and then every other
+    /// `git worktree add` stops.
+    // @spec WCTL-LEASE-008
+    #[test]
+    fn a_checkout_that_somebody_else_begins_does_not_stop_a_new_one() -> Result<()> {
+        in_temp_dir("add", create_beside_an_unfinished_one)
+    }
+
+    fn create_beside_an_unfinished_one(base: &Path) -> Result<()> {
+        let repo = make_repo(base)?;
+        run_git(
+            Some(&repo),
+            &["worktree", "add", "-q", "--detach", "../other"],
+        )?;
         let note = repo.join(".git/worktrees/other/commondir");
         let complete = read_text_file(&note)?;
         write_text_file(&note, "")?;
@@ -395,5 +417,66 @@ mod tests {
         })?;
         assert_eq!(read_text_file(&place.join("a.txt"))?, "base");
         Ok(())
+    }
+
+    /// The claim holds the lease lock meanwhile, so a filter that waits for its server and then fails
+    /// must not run again and again.
+    // @spec WCTL-LEASE-008
+    #[test]
+    fn a_slow_failure_of_git_is_not_repeated() -> Result<()> {
+        in_temp_dir("slow", |base| {
+            let repo = make_repo(base)?;
+            write_text_file(&repo.join(".gitattributes"), "a.txt filter=slow\n")?;
+            run_git(Some(&repo), &["add", "."])?;
+            run_git(Some(&repo), &["commit", "-qm", "filter"])?;
+            let script = base.join("slow.sh");
+            write_text_file(
+                &script,
+                "echo run >> \"$(dirname \"$0\")/runs\"\nsleep 2\necho no server >&2\nexit 1\n",
+            )?;
+            let smudge = format!("sh '{}'", show_path(&script));
+            run_git(Some(&repo), &["config", "filter.slow.smudge", &smudge])?;
+            run_git(Some(&repo), &["config", "filter.slow.required", "true"])?;
+
+            let place = base.join("wt-t-1");
+            let error = provision_worktree(&repo, "task/t-1", "main", &place)
+                .err()
+                .context("the filter did not stop Git")?;
+            assert!(format!("{error:#}").contains("no server"), "{error:#}");
+            assert!(!place.exists(), "Git left something behind");
+            assert_eq!(read_text_file(&base.join("runs"))?.lines().count(), 1);
+            Ok(())
+        })
+    }
+
+    /// Another try in a place that is taken could only fail for that reason, and hide the first one.
+    // @spec WCTL-LEASE-008
+    #[test]
+    fn a_failure_that_left_a_checkout_is_reported_as_it_was() -> Result<()> {
+        in_temp_dir("left", |base| {
+            let repo = make_repo(base)?;
+            let hooks = repo.join(".git/hooks");
+            let hook = hooks.join("post-checkout");
+            write_text_file(&hook, "#!/bin/sh\necho the hook says no >&2\nexit 1\n")?;
+            run_git(
+                Some(&repo),
+                &["config", "core.hooksPath", &show_path(&hooks)],
+            )?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+            }
+            let place = base.join("wt-t-1");
+            let error = provision_worktree(&repo, "task/t-1", "main", &place)
+                .err()
+                .context("the hook did not stop Git")?;
+            assert!(place.exists());
+            assert!(
+                format!("{error:#}").contains("the hook says no"),
+                "{error:#}"
+            );
+            Ok(())
+        })
     }
 }

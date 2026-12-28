@@ -507,7 +507,7 @@ fn a_checkout_without_an_index_is_not_called_changed() -> Result<()> {
             .as_str()
             .with_context(|| format!("{seen:#}"))?;
         ensure!(
-            reason.contains("has not finished creating") && reason.contains("look again"),
+            reason.contains("look again") && reason.contains("--no-checkout"),
             "{reason}"
         );
 
@@ -528,6 +528,52 @@ fn a_checkout_without_an_index_is_not_called_changed() -> Result<()> {
             seen["worktrees"]["dirty_worktrees"][0]["branch"] == "by-hand",
             "{seen:#}"
         );
+        Ok(())
+    })
+}
+
+/// A checkout can disappear after `doctor` has looked into it. Here it does so while Git looks into the
+/// next one: Git asks a filter there whether a file with a new time has changed.
+// @spec WCTL-DOC-005
+#[test]
+fn a_checkout_that_disappears_while_doctor_looks_is_left_out() -> Result<()> {
+    temp_repo(true, |repo| {
+        let root = repo.parent().context("no parent")?;
+        for name in ["a-leaving", "b-staying"] {
+            let place = root.join(name).to_string_lossy().into_owned();
+            ok(repo, "git", &["worktree", "add", "-b", name, &place])?;
+        }
+        let leaving = root.join("a-leaving");
+        let staying = root.join("b-staying");
+        commit_task_file(&staying, "T-1", "same\n")?;
+        write_file(&leaving, "new.txt", "new\n")?;
+        let dirty = || -> Result<Value> {
+            let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+            ensure!(
+                seen["worktrees"]["unreadable_worktrees"] == serde_json::json!([]),
+                "{seen:#}"
+            );
+            Ok(seen["worktrees"]["dirty_worktrees"].clone())
+        };
+        let before = dirty()?;
+        ensure!(before[0]["branch"] == "a-leaving", "{before:#}");
+
+        write_file(
+            root,
+            "leave.sh",
+            "cd \"$(dirname \"$0\")\" && [ -d a-leaving ] && mv a-leaving left\ncat\n",
+        )?;
+        let script = root.join("leave.sh").to_string_lossy().replace('\\', "/");
+        let clean = format!("sh '{script}'");
+        ok(repo, "git", &["config", "filter.leave.clean", &clean])?;
+        write_file(repo, ".git/info/attributes", "t-1.txt filter=leave\n")?;
+        let file = File::options().write(true).open(staying.join("t-1.txt"))?;
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))?;
+        drop(file);
+
+        let after = dirty()?;
+        ensure!(root.join("left").is_dir(), "the filter did not run");
+        ensure!(after == serde_json::json!([]), "{after:#}");
         Ok(())
     })
 }

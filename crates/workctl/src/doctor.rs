@@ -424,7 +424,8 @@ fn forget_removed(observed: &mut [ObservedWorktree]) {
 /// Until Git has written every file it keeps a new checkout locked, and the index comes last. Before
 /// that, the checkout cannot be read or looks as if everything had changed. A claim holds the lease
 /// lock during that time. If nobody does and the index is still missing, then somebody works without
-/// workctl, or the creation was interrupted. Nobody can tell these apart by looking once.
+/// workctl, or the creation was interrupted. Nobody can tell these apart by looking once. A checkout
+/// made with `git worktree add --no-checkout --lock` stays like that on purpose.
 // @spec WCTL-DOC-005
 fn inspect_when_complete(entry: &WorktreeEntry, common_dir: &Path) -> Option<Result<bool>> {
     let found = is_worktree_clean_except_lease(&entry.path);
@@ -443,7 +444,7 @@ fn inspect_when_complete(entry: &WorktreeEntry, common_dir: &Path) -> Option<Res
         }
     }
     Some(Err(anyhow!(
-        "Git has not finished creating this checkout; look again in a moment, and if this stays, the creation was interrupted"
+        "Git has not written the files of this checkout yet; look again in a moment, and if this stays, its creation was interrupted, or it was made with `--no-checkout --lock`"
     )))
 }
 
@@ -1230,7 +1231,8 @@ pub fn run(args: &DoctorArgs) -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{NewTaskSpec, add_task, init_schema};
+    use crate::db::{NewTaskSpec, add_task, init_schema, open_db};
+    use crate::git::{run_git, write_text_file};
     use crate::integration;
     use rusqlite::params;
 
@@ -1395,6 +1397,70 @@ mod tests {
             (observed[1].is_clean, observed[1].exists_on_disk),
             (None, false)
         );
+    }
+
+    /// What ended after `doctor` had read the worktrees and the ledger is no fault.
+    // @spec WCTL-DOC-005
+    #[test]
+    fn work_that_ended_while_doctor_looked_is_no_fault() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("workctl-ended-{}-{stamp}", std::process::id()));
+        let result = look_after_the_end(&base);
+        std::fs::remove_dir_all(&base)?;
+        result
+    }
+
+    fn look_after_the_end(base: &Path) -> Result<()> {
+        let repo = base.join("repo");
+        let common_dir = repo.join(".git");
+        write_text_file(&repo.join("a.txt"), "base")?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "base"],
+            &["worktree", "add", "-q", "--detach", "../wt-t-1"],
+        ] {
+            run_git(Some(&repo), args)?;
+        }
+        let tree = base.join("wt-t-1");
+        write_text_file(&tree.join("a.txt"), "work of the new owner")?;
+
+        // A publication that is over has left the checkout of the target branch clean.
+        assert_eq!(look_past_publication(&repo), (true, false));
+        assert_eq!(look_past_publication(&tree), (false, false));
+
+        // Changes in a checkout that was still locked when Git listed it began after that.
+        let mut entry = list_worktrees(&repo)?.pop().context("no worktree")?;
+        let is_clean = |entry: &WorktreeEntry| {
+            let found = inspect_when_complete(entry, &common_dir);
+            found.transpose()
+        };
+        assert_eq!(is_clean(&entry)?, Some(false));
+        entry.is_locked = true;
+        assert_eq!(is_clean(&entry)?, None);
+
+        // The lease file is missing. That is a fault only for the owner whom the ledger still names.
+        let mut conn = open_db(&common_dir)?;
+        init_schema(&conn)?;
+        seed(&mut conn, "T-1", &[])?;
+        conn.execute(
+            "UPDATE tasks SET state = 'claimed', fence_token = 1, worktree_path = '../wt-t-1'",
+            [],
+        )?;
+        let tasks = list_tasks(&conn)?;
+        let found = compare_lease_files(&tasks, &repo, &common_dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lease_file, "missing");
+        conn.execute("UPDATE tasks SET fence_token = 2", [])?;
+        let found = compare_lease_files(&tasks, &repo, &common_dir);
+        assert_eq!(found, []);
+        Ok(())
     }
 
     // @spec WCTL-DOC-002

@@ -1248,6 +1248,79 @@ fn check_halfway(desk: &Desk) -> Result<()> {
     Ok(())
 }
 
+/// Checks that every view calls APP-1 a task that needs a recovery, or that every one says to look
+/// again.
+fn check_verdict(desk: &Desk, recovery: bool) -> Result<()> {
+    let kind = if recovery { "recovery" } else { "state" };
+    let state = "somebody is claiming this task right now";
+    for args in [
+        &["explain", "APP-1", "--json"][..],
+        &["recover", "APP-1", "--json"],
+    ] {
+        let seen = desk.json(args)?;
+        let blockers = seen["blockers"].as_array().context("blockers")?;
+        ensure!(
+            blockers.len() == 1 && blockers[0]["kind"] == kind,
+            "{args:?}, expected {kind}: {seen:#}"
+        );
+        let detail = blockers[0]["detail"].as_str().context("detail")?;
+        ensure!(
+            detail.contains(state) != recovery
+                && (blockers[0]["code"] == "dirty_checkout") == recovery,
+            "{detail}"
+        );
+    }
+    let ready = desk.ok(&["ready", "--all"])?;
+    ensure!(
+        ready.contains("[recovery] dirty_checkout") == recovery
+            && ready.contains(state) != recovery,
+        "expected {kind}: {ready}"
+    );
+    let summary = desk.ok(&["summary"])?;
+    ensure!(
+        summary.contains("recover | (none)") != recovery,
+        "expected {kind}: {summary}"
+    );
+    let doctor = desk.json(&["doctor", "--json"])?;
+    let required = &doctor["leases"]["recovery_required"];
+    ensure!(
+        required.as_array().map(Vec::len) == Some(usize::from(recovery)),
+        "expected {kind}: {doctor:#}"
+    );
+    Ok(())
+}
+
+/// A claim that is running hides nothing but the checkout that it creates. One that was killed leaves
+/// its note behind, and then the damage has to be reported, or nobody would ever repair it.
+// @spec WCTL-READY-005
+#[test]
+fn only_the_claim_that_creates_a_checkout_hides_what_is_in_it() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    desk.add("APP-2", "b/**", "")?;
+    let claim = ["claim", "APP-1", "--agent", "ada"];
+    let out = desk.call(&desk.repo, NOW, &claim, Some("worktree-provisioned"))?;
+    ensure!(out.status.code() == Some(FAULT_EXIT), "{out:?}");
+    fs::write(desk.tree("APP-1").join("base.txt"), "half\n")?;
+    let notes = desk.repo.join(".git/workctl-provision");
+    ensure!(notes.join("wt-app-1").is_file(), "the claim left no note");
+
+    // The claim is over.
+    check_verdict(&desk, true)?;
+
+    let lock = fs::File::open(desk.repo.join(".git/workctl-lease.lock"))?;
+    lock.lock()?;
+    check_verdict(&desk, false)?;
+
+    // Somebody claims another task.
+    fs::remove_file(notes.join("wt-app-1"))?;
+    let place = desk.tree("APP-2").to_string_lossy().into_owned();
+    fs::write(notes.join("wt-app-2"), place)?;
+    check_verdict(&desk, true)?;
+    lock.unlock()?;
+    check_verdict(&desk, true)
+}
+
 /// The commits of a branch that Git cannot read are nobody's fault, least of all the checkout's.
 // @spec WCTL-LEASE-007
 #[test]
