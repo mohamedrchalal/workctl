@@ -6,6 +6,8 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/program.rs"]
+mod program;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -992,8 +994,8 @@ fn a_removal_that_fails_halfway_is_reported_and_does_not_stop_the_others() -> Re
         let guard = hold(busy.parent().context("a file has a parent")?)?;
         let out = run(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
         drop(guard);
-        if !busy.exists() {
-            // Root can delete everything on Unix.
+        if cfg!(unix) && !busy.exists() {
+            unreadable::skipped("this user can delete everything, as root can");
             return Ok(());
         }
         let report = String::from_utf8(out.stdout)?;
@@ -1233,13 +1235,13 @@ fn the_lease_lock_is_held_until_the_checkout_and_its_branch_are_gone() -> Result
             shown(&reached),
             shown(&go)
         );
-        let hook = put(&hooks, "reference-transaction", &script)?;
+        let draft = put(&hooks, "draft", &script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
         }
-        ensure!(hook.is_file());
+        program::copy(&draft, &hooks.join("reference-transaction"))?;
         ok(repo, "git", &["config", "core.hooksPath", &shown(&hooks)])?;
 
         let child = command::at(Some(repo), WORKCTL)

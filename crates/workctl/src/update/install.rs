@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 
 use super::program::Budget;
 use super::release::{Version, sha256_of};
-use super::stop::{Stop, stop};
 use crate::fixture::{FaultPoint, fault};
 
 pub const CURRENT: &str = "workctl";
@@ -291,7 +290,7 @@ impl Install {
             ..settings.clone()
         })
         .context("nothing was changed")?;
-        stop(Stop::ChangeRecorded);
+        fault(FaultPoint::UpdateChangeRecorded);
         let result = self.replace(incoming);
         if result.is_err() && matches!(self.needed(), Ok(None)) {
             // Everything was put back. If this fails too, the next action finds that out by itself.
@@ -320,7 +319,7 @@ impl Install {
         }
         // The new binary is in place. What cannot be deleted now is deleted by the next repair.
         let _ = self.discard(OLDER);
-        stop(Stop::Swapped);
+        fault(FaultPoint::UpdateSwapped);
         Ok(())
     }
 

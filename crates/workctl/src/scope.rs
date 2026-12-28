@@ -123,6 +123,11 @@ fn scope_problem(scope: &str) -> Option<&'static str> {
         Some("contains `..`; write the path that it leads to")
     } else if has_part(|part| part.eq_ignore_ascii_case(".git")) {
         Some("points into a `.git` directory, whose files are never part of a commit")
+    } else if path.contains(['{', '}']) {
+        // Without this, `src/{a,b}/**` would become the scopes `src/{a` and `b}/**`.
+        Some(
+            "contains a brace, and a scope has no alternatives; list the paths separately, such as `src/a/**,src/b/**`, and write `?` for a brace in a file name",
+        )
     } else {
         None
     }

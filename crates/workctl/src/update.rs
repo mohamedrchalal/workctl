@@ -8,13 +8,11 @@
 //! replaced binary stays as `workctl-previous`.
 //!
 //! `install.rs` replaces the binaries and repairs an interrupted swap, `release.rs` knows what a
-//! release contains and who signed it, `program.rs` runs other programs within a time limit, and
-//! `stop.rs` lets tests interrupt an update.
+//! release contains and who signed it, and `program.rs` runs other programs within a time limit.
 
 mod install;
 mod program;
 mod release;
-mod stop;
 
 use std::fs;
 use std::path::Path;
@@ -26,11 +24,11 @@ use serde_json::Value;
 
 use crate::command;
 use crate::db::{LEDGER_FORMAT, now_epoch_secs};
+use crate::fixture::{FaultPoint, fault, update_limit};
 use crate::output::{complain, say};
 use install::{Action, CURRENT, Change, Install, PREVIOUS, Repair, Settings};
 use program::Budget;
 use release::{Offer, Source, Version, trusted_key};
-use stop::{Stop, stop};
 
 const AUTOMATIC_INTERVAL_SECS: i64 = 24 * 60 * 60;
 /// An automatic update ends within 30 seconds. It stops waiting for programs after this time. The
@@ -96,8 +94,9 @@ pub fn run(args: &UpdateArgs) -> Result<()> {
     };
     if let Some(interrupted) = &interrupted {
         say!("{interrupted}")?;
-        if interrupted.is_wanted() {
-            // Its pin counts from now on. The record stays for a command that answers it.
+        if interrupted.is_wanted() || args.rollback {
+            // Its pin counts from now on. The record stays for a command that answers it. A rollback
+            // needs it until it has said how it ended, or else a repeated one goes too far.
             install.save(&settings)?;
         } else {
             close(&install, &mut settings)?;
@@ -226,7 +225,7 @@ fn conclude(install: &Install, settings: &mut Settings, message: &str) -> Result
 fn close(install: &Install, settings: &mut Settings) -> Result<()> {
     settings.change = None;
     install.save(settings)?;
-    stop(Stop::ChangeClosed);
+    fault(FaultPoint::UpdateChangeClosed);
     Ok(())
 }
 
@@ -416,7 +415,8 @@ fn format_note(version: Version, format: Option<i64>) -> Option<String> {
 ///   the previous version back. That can be the rollback that is repeated now, or an update to a
 ///   version that was rolled back earlier. The files do not tell, so the user decides.
 ///
-/// A refusal answers the interrupted change, so the next rollback is a new one.
+/// A refusal answers the interrupted change, so the next rollback is a new one. Like in [`conclude`],
+/// the user has to know that before the record is gone.
 // @spec WCTL-UPD-002, WCTL-UPD-006
 fn ensure_one_step(
     source: Source<'_>,
@@ -443,16 +443,17 @@ fn ensure_one_step(
     if !undone {
         return Ok(());
     }
-    close(source.install, settings)?;
     let next = if source.install.file(PREVIOUS).exists() {
         "; to go back further, run `workctl update --rollback` again"
     } else {
         ", and there is no previous version to go back to"
     };
-    bail!(
+    complain!(
         "nothing was rolled back, because `workctl` is {}, as before the interrupted change{next}",
         state(source)
-    )
+    );
+    close(source.install, settings)?;
+    bail!("nothing was rolled back")
 }
 
 // @spec WCTL-UPD-002, WCTL-UPD-003, WCTL-UPD-007
@@ -502,7 +503,7 @@ fn is_idle(settings: &Settings, now: i64) -> bool {
 }
 
 fn try_automatic(notes: &mut Vec<String>) -> Result<()> {
-    let limit = crate::fixture::update_limit().unwrap_or(AUTOMATIC_LIMIT);
+    let limit = update_limit().unwrap_or(AUTOMATIC_LIMIT);
     let budget = Budget::of(limit);
     let Some(install) = Install::find()? else {
         return Ok(());
@@ -535,7 +536,7 @@ fn try_automatic(notes: &mut Vec<String>) -> Result<()> {
             let wait = if interrupted.installed {
                 ""
             } else {
-                ". Automatic updates wait until that command is repeated, or until `workctl update --unpin`"
+                ". Repeat the command to get that version and stay on it, or run `workctl update --unpin`. Until then, nothing is updated automatically"
             };
             notes.push(format!("{interrupted}{wait}"));
             return install.save(&settings);

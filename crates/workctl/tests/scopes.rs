@@ -171,6 +171,9 @@ fn add_refuses_scopes_that_do_not_name_files_of_the_repository() -> Result<()> {
         (r".GIT\config", ".git"),
         ("./.Git/", ".git"),
         ("vendor/lib/.gIt/config", ".git"),
+        ("src/{a}/**", "brace"),
+        ("src/{a", "brace"),
+        ("b}/**", "brace"),
     ] {
         // A good scope beside it must not hide the bad one.
         for scope in [bad.to_owned(), format!("notes/**, {bad} ,docs/**")] {
@@ -180,6 +183,10 @@ fn add_refuses_scopes_that_do_not_name_files_of_the_repository() -> Result<()> {
             ensure!(message.contains("such as `src/**`"), "{bad}: {message}");
         }
     }
+    // The comma inside the braces ends the scope, so this would become two wrong ones.
+    let message = refused(&repo, &add_args("T-1", "docs/**,src/{a,b}/**"))?;
+    ensure!(message.contains("scope `src/{a`"), "{message}");
+    ensure!(message.contains("list the paths separately"), "{message}");
     for empty in ["", "  ", ",", " , ,"] {
         let message = refused(&repo, &add_args("T-1", empty))?;
         ensure!(message.contains("at least one scope"), "{message}");
@@ -321,6 +328,26 @@ fn old_scopes_with_parent_segments_are_resolved_before_they_are_compared() -> Re
     for id in ["SAME", "ELSEWHERE"] {
         let message = refused(&fixture.repo(), &["claim", id, "--agent", id])?;
         ensure!(message.contains("src/../../other/**"), "{message}");
+    }
+    Ok(())
+}
+
+/// `add` once stored what is left of braces after splitting at commas. Such a task goes on.
+// @spec WCTL-SCOPE-002, WCTL-SCOPE-004
+#[test]
+fn old_scopes_with_braces_mean_what_they_did() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.add("OLD", "x")?;
+    fixture.add("SAME", "src/**")?;
+    fixture.store_old_scope("OLD", "src/{a")?;
+    fixture.claim("OLD")?;
+    let overlap = &fixture.explain("SAME")?["blockers"][0]["overlaps"][0];
+    ensure!(overlap["conflicting_scope"] == "src/{a", "{overlap}");
+    let claim = identity::of(&fixture.repo(), "OLD")?;
+    for (path, allowed) in [("src/{a", true), ("src/a", false)] {
+        let tree = fixture.stage_only("OLD", path)?;
+        let out = run(&tree, WORKCTL, &["verify-write", "--claim", &claim])?;
+        ensure!(out.status.success() == allowed, "{path}: {out:?}");
     }
     Ok(())
 }

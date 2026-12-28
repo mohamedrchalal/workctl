@@ -5,10 +5,11 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/program.rs"]
+mod program;
 
 use std::fs;
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 #[cfg(debug_assertions)]
 use std::time::Instant;
@@ -31,24 +32,6 @@ struct Shelf {
     root: PathBuf,
     /// Signs what is published from now on, and is the key that the copies trust.
     key: Option<KeyPair>,
-}
-
-/// Launches a program that this test has just written. On Unix it is "busy" for a moment if another
-/// test starts a program at the same time, because that one inherits the open file until it runs.
-fn launch<T>(mut start: impl FnMut() -> std::io::Result<T>) -> Result<T> {
-    for _ in 0..50 {
-        match start() {
-            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            result => return result.context("failed to launch a program"),
-        }
-    }
-    anyhow::bail!("the program stays busy")
-}
-
-fn output(command: &mut Command) -> Result<Output> {
-    launch(|| command.output())
 }
 
 /// Stops a program that a test started, whatever happens.
@@ -116,7 +99,7 @@ impl Shelf {
             fs::remove_dir_all(&bin)?;
         }
         fs::create_dir(&bin)?;
-        fs::copy(WORKCTL, self.bin("workctl"))?;
+        program::copy(WORKCTL.as_ref(), &self.bin("workctl"))?;
         self.set(&json!({}))
     }
 
@@ -138,12 +121,12 @@ impl Shelf {
 
     /// Makes the version that was installed before the copy under test.
     #[cfg(debug_assertions)]
-    fn older(&self, to: &PathBuf) -> Result<()> {
+    fn older(&self, to: &Path) -> Result<()> {
         self.compile("println!(\"workctl 0.0.1\");", to)
     }
 
     /// Compiles a program from the body of its `main`.
-    fn compile(&self, body: &str, to: &PathBuf) -> Result<()> {
+    fn compile(&self, body: &str, to: &Path) -> Result<()> {
         // Not beside the target: Windows compilers put a file for debuggers there too.
         let source = self.root.join("program.rs");
         let built = self.root.join(format!("program{EXE}"));
@@ -157,8 +140,7 @@ impl Shelf {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        fs::copy(&built, to)?;
-        Ok(())
+        program::copy(&built, to)
     }
 
     /// Publishes a small program that calls itself `named` as release `version`, the latest one.
@@ -214,14 +196,17 @@ impl Shelf {
     }
 
     fn run(&self, name: &str, args: &[&str]) -> Result<Output> {
-        output(self.command(name).args(args))
+        Ok(self.command(name).args(args).output()?)
     }
 
     /// Runs a command that a crash ends at `point`. Returns whether it got there.
     #[cfg(debug_assertions)]
     fn crash(&self, name: &str, args: &[&str], point: &str) -> Result<bool> {
         let mut command = self.command(name);
-        let out = output(command.args(args).env("WORKCTL_FIXTURE_FAULT", point))?;
+        let out = command
+            .args(args)
+            .env("WORKCTL_FIXTURE_FAULT", point)
+            .output()?;
         ensure!(
             matches!(out.status.code(), Some(0 | 86)),
             "{point}: {out:?}"
@@ -235,7 +220,10 @@ impl Shelf {
     fn insist(&self, args: &[&str], point: &str) -> Result<String> {
         for _ in 0..8 {
             let mut command = self.command(self.survivor()?);
-            let out = output(command.args(args).env("WORKCTL_FIXTURE_FAULT", point))?;
+            let out = command
+                .args(args)
+                .env("WORKCTL_FIXTURE_FAULT", point)
+                .output()?;
             ensure!(matches!(out.status.code(), Some(0 | 86)), "{out:?}");
             let shown = String::from_utf8(out.stdout)?;
             let said = ["is finished: ", "is back to ", "is now ", "Updated "];
@@ -315,6 +303,33 @@ impl Shelf {
         ensure!(found == expected, "{found:?}");
         Ok(())
     }
+}
+
+/// The tests of this file run at the same time, and each one starts copies that it has just made.
+#[cfg(unix)]
+#[test]
+fn a_new_copy_starts_while_other_tests_start_programs() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let shelf = Shelf::new()?;
+    let copy = shelf.bin("copy");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let _ = Command::new("true").status();
+                }
+            });
+        }
+        let result = (0..200).try_for_each(|_| -> Result<()> {
+            program::copy("/bin/sh".as_ref(), &copy)?;
+            let status = Command::new(&copy).args(["-c", "exit 0"]).status()?;
+            ensure!(status.success(), "{status}");
+            Ok(fs::remove_file(&copy)?)
+        });
+        done.store(true, Ordering::Relaxed);
+        result
+    })
 }
 
 // @spec WCTL-UPD-001, WCTL-UPD-002, WCTL-UPD-003
@@ -611,7 +626,7 @@ fn an_update_stopped_at_any_step_is_repaired_by_whichever_copy_is_left() -> Resu
             let case = format!("{point}, later {later}, repair stopped {stop_repair}");
             shelf.reset()?;
             if later {
-                fs::copy(&before, shelf.bin("workctl-previous"))?;
+                program::copy(&before, &shelf.bin("workctl-previous"))?;
             }
             ensure!(shelf.crash("workctl", &["update"], point)?, "{case}");
             let finished = point == "update-installed";
@@ -704,7 +719,7 @@ fn after_each_stop(
 ) -> Result<()> {
     let (installed, before) = (shelf.root.join("installed"), shelf.root.join("before"));
     if !before.exists() {
-        fs::copy(WORKCTL, &installed)?;
+        program::copy(WORKCTL.as_ref(), &installed)?;
         shelf.older(&before)?;
     }
     for point in STOPS {
@@ -817,29 +832,48 @@ fn a_command_that_chooses_no_version_leaves_the_interrupted_one_open() -> Result
     Ok(())
 }
 
+/// Repeats `update --rollback` until it says how it ended, as a person would. Before that, each run
+/// ends at `point`, if it gets there. Returns whether it went back.
+#[cfg(debug_assertions)]
+fn roll_back_once(shelf: &Shelf, point: &str) -> Result<bool> {
+    for _ in 0..8 {
+        let mut command = shelf.command(shelf.survivor()?);
+        command.args(["update", "--rollback"]);
+        let out = command.env("WORKCTL_FIXTURE_FAULT", point).output()?;
+        let shown = String::from_utf8_lossy(&out.stdout);
+        let error = String::from_utf8_lossy(&out.stderr);
+        if shown.contains(&format!("is back to {INSTALLED}")) {
+            return Ok(true);
+        }
+        let state = format!("nothing was rolled back, because `workctl` is {INSTALLED}");
+        if error.contains(&state) {
+            let state = format!("has not installed workctl 9.9.9. `workctl` is {INSTALLED}");
+            ensure!(shown.contains(&state), "{shown}");
+            return Ok(false);
+        }
+        ensure!(out.status.code() == Some(86), "{out:?}");
+    }
+    anyhow::bail!("the rollback never ends with stops at {point}")
+}
+
 /// A rollback after an interrupted update goes back exactly one version, or says why it does not.
+/// If it is interrupted before it has said either, the repeated one does not go further.
 // @spec WCTL-UPD-002, WCTL-UPD-006
 #[cfg(debug_assertions)]
 #[test]
 fn a_rollback_after_an_update_stopped_anywhere_never_goes_too_far() -> Result<()> {
     let shelf = Shelf::new()?;
     shelf.publish("9.9.9", "9.9.9")?;
+    let seconds = ["", "update-repair-step", "update-change-closed"];
     for args in [&["update"][..], &["update", "--to", "9.9.9"]] {
-        after_each_stop(&shelf, args, &[""], |_| {
-            let rollback = ["update", "--rollback"];
-            let out = shelf.run(shelf.survivor()?, &rollback)?;
-            let shown = String::from_utf8_lossy(&out.stdout);
-            ensure!(shelf.version("workctl")? == INSTALLED, "{out:?}");
-            let (previous, pin) = if out.status.success() {
+        after_each_stop(&shelf, args, &seconds, |second| {
+            let (previous, pin) = if roll_back_once(&shelf, second)? {
                 ("9.9.9", Some(INSTALLED))
             } else {
-                let error = String::from_utf8_lossy(&out.stderr);
-                let state = format!("nothing was rolled back, because `workctl` is {INSTALLED}");
-                ensure!(error.contains(&state), "{error}");
-                let state = format!("has not installed workctl 9.9.9. `workctl` is {INSTALLED}");
-                ensure!(shown.contains(&state), "{shown}");
                 ("0.0.1", None)
             };
+            let found = shelf.version("workctl")?;
+            ensure!(found == INSTALLED, "{found}");
             ensure!(shelf.version("workctl-previous")? == previous);
             ensure!(shelf.settings()?["pin"].as_str() == pin);
             Ok(())
@@ -901,7 +935,7 @@ fn an_automatic_update_leaves_an_interrupted_choice_to_the_user() -> Result<()> 
                 shelf.set(&settings)?;
                 let shown = shelf.ok_by(shelf.survivor()?, &["init", "--create-repo"])?;
                 let finished = format!("is finished: `workctl` is {version}");
-                let waits = "Automatic updates wait until that command is repeated";
+                let waits = "Repeat the command to get that version and stay on it";
                 let told = shown.contains(&finished) || shown.contains(waits);
                 ensure!(told != pinned, "{shown}");
             }
@@ -925,7 +959,7 @@ fn unpin_drops_an_interrupted_rollback_and_automatic_updates_go_on() -> Result<(
     ensure!(shelf.crash("workctl", &rollback, "update-previous-aside")?);
     let shown = shelf.ok_by("workctl", &["init", "--create-repo"])?;
     ensure!(
-        shown.contains("or until `workctl update --unpin`"),
+        shown.contains("or run `workctl update --unpin`. Until then"),
         "{shown}"
     );
     ensure!(shelf.version("workctl")? == INSTALLED);
@@ -979,10 +1013,10 @@ fn an_automatic_update_first_repairs_an_interrupted_one() -> Result<()> {
     for point in ["update-previous-aside", "update-current-kept", "all three"] {
         shelf.reset()?;
         if point == "all three" {
-            fs::copy(shelf.bin("workctl"), shelf.bin("workctl-previous"))?;
-            fs::copy(&before, shelf.bin("workctl-older"))?;
+            program::copy(&shelf.bin("workctl"), &shelf.bin("workctl-previous"))?;
+            program::copy(&before, &shelf.bin("workctl-older"))?;
         } else {
-            fs::copy(&before, shelf.bin("workctl-previous"))?;
+            program::copy(&before, &shelf.bin("workctl-previous"))?;
             ensure!(shelf.crash("workctl", &["update"], point)?, "{point}");
         }
 
@@ -1064,13 +1098,13 @@ fn a_replaced_copy_that_is_still_running_does_not_block_updates() -> Result<()> 
         &shelf.bin("workctl-previous"),
     )?;
     let mut dashboard = shelf.command("workctl-previous");
-    let running = Running(launch(|| dashboard.arg("wait").spawn())?);
+    let running = Running(dashboard.arg("wait").spawn()?);
     // Without fault points, in a release build, this is an update that nothing interrupts.
     let mut update = shelf.command("workctl");
     update
         .arg("update")
         .env("WORKCTL_FIXTURE_FAULT", "update-installed");
-    let out = output(&mut update)?;
+    let out = update.output()?;
     ensure!(
         shelf.bin("workctl-older").exists() == cfg!(debug_assertions),
         "{out:?}"
@@ -1117,7 +1151,7 @@ fn update_actions_at_the_same_time_do_not_share_files() -> Result<()> {
     for _ in 0..6 {
         let mut check = shelf.command("workctl");
         check.args(["update", "--check"]);
-        checks.push(std::thread::spawn(move || output(&mut check)));
+        checks.push(std::thread::spawn(move || check.output()));
     }
     shelf.ok(&["update"])?;
     for check in checks {
@@ -1149,7 +1183,7 @@ fn an_automatic_update_that_takes_too_long_leaves_the_installed_version() -> Res
     let mut init = shelf.command("workctl");
     init.args(["init", "--create-repo"])
         .env("WORKCTL_FIXTURE_UPDATE_SECS", "6");
-    let out = output(&mut init)?;
+    let out = init.output()?;
     let shown = String::from_utf8_lossy(&out.stderr);
     ensure!(out.status.success(), "{out:?}");
     ensure!(shown.contains("automatic update did not happen"), "{shown}");
@@ -1205,11 +1239,10 @@ fn the_time_limit_also_ends_what_the_github_cli_started() -> Result<()> {
     // ended by itself.
     let (stdout, stderr) = (shelf.root.join("stdout"), shelf.root.join("stderr"));
     let started = Instant::now();
-    let status = launch(|| {
-        init.stdout(fs::File::create(&stdout)?)
-            .stderr(fs::File::create(&stderr)?)
-            .status()
-    })?;
+    let status = init
+        .stdout(fs::File::create(&stdout)?)
+        .stderr(fs::File::create(&stderr)?)
+        .status()?;
     let took = started.elapsed();
     let shown = fs::read_to_string(&stderr)?;
     ensure!(status.success(), "{shown}");

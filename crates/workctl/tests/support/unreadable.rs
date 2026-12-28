@@ -2,6 +2,7 @@
 //! Unix. `git status` only warns about it and still succeeds.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
@@ -17,7 +18,7 @@ pub struct Unreadable {
 }
 
 impl Unreadable {
-    /// Returns `None` if this user can open every folder, as root can.
+    /// Returns `None` and says so if this user can open every folder, as root can.
     pub fn inside(parent: &Path) -> Result<Option<Self>> {
         let folder = parent.join("deep");
         let file = if cfg!(windows) {
@@ -31,8 +32,8 @@ impl Unreadable {
         fs::write(&file, WORK)?;
         let hidden = Self { folder, file };
         hidden.allow(false)?;
-        #[cfg(unix)]
-        if fs::read_dir(&hidden.folder).is_ok() {
+        if cfg!(unix) && fs::read_dir(&hidden.folder).is_ok() {
+            skipped("this user can open every folder, as root can");
             return Ok(None);
         }
         Ok(Some(hidden))
@@ -64,6 +65,15 @@ impl Unreadable {
         ensure!(found? == WORK, "work in {} changed", self.folder.display());
         Ok(())
     }
+}
+
+/// Says that the running test leaves something out, and why. A test that passes shows nothing that
+/// `eprintln!` prints, so this writes to standard error itself.
+pub fn skipped(why: &str) {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("a test");
+    let line = format!("SKIPPED in {name}: {why}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
 impl Drop for Unreadable {

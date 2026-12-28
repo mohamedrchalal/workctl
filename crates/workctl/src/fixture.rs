@@ -18,9 +18,15 @@ pub enum FaultPoint {
     LeaseInstalled,
     BeforeCommit,
     AfterCommit,
+    /// The change is on record in `update.json`, and no binary has been touched.
+    UpdateChangeRecorded,
     UpdatePreviousAside,
     UpdateCurrentKept,
     UpdateInstalled,
+    /// All steps of the swap are done, and the change is still on record.
+    UpdateSwapped,
+    /// The change is no longer on record.
+    UpdateChangeClosed,
     UpdateRepairStep,
 }
 
@@ -55,9 +61,12 @@ pub fn fault(point: FaultPoint) {
         FaultPoint::LeaseInstalled => "lease-installed",
         FaultPoint::BeforeCommit => "before-commit",
         FaultPoint::AfterCommit => "after-commit",
+        FaultPoint::UpdateChangeRecorded => "update-change-recorded",
         FaultPoint::UpdatePreviousAside => "update-previous-aside",
         FaultPoint::UpdateCurrentKept => "update-current-kept",
         FaultPoint::UpdateInstalled => "update-installed",
+        FaultPoint::UpdateSwapped => "update-swapped",
+        FaultPoint::UpdateChangeClosed => "update-change-closed",
         FaultPoint::UpdateRepairStep => "update-repair-step",
     };
     if std::env::var_os("WORKCTL_FIXTURE_FAULT").is_some_and(|wanted| wanted == name) {

@@ -516,7 +516,7 @@ mod tests {
     #[cfg(unix)]
     fn close(folder: &Path) -> Result<Closed> {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(folder, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000))?;
         Ok(Closed(folder.to_path_buf()))
     }
 

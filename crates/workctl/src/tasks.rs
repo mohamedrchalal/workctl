@@ -19,7 +19,7 @@ pub struct AddArgs {
     /// Short task title.
     #[arg(long)]
     title: String,
-    /// Comma-separated allowed scope globs.
+    /// Comma-separated allowed scope globs with `*`, `?` and `**`.
     #[arg(long)]
     scope: String,
     /// Comma-separated upstream task IDs that must be `done` first.
