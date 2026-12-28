@@ -146,6 +146,24 @@ impl Desk {
         Ok(())
     }
 
+    /// Makes every new checkout of this fixture start with one more commit. The hook folder is set
+    /// locally, so one that the person running the tests has configured is not used.
+    fn commit_on_checkout(&self, subject: &str) -> Result<()> {
+        let hooks = self.root.join("fixture-hooks");
+        fs::create_dir(&hooks)?;
+        let hook = hooks.join("post-checkout");
+        let script = format!("#!/bin/sh\ngit commit -q --allow-empty -m '{subject}'\n");
+        fs::write(&hook, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+        }
+        let place = hooks.to_string_lossy().into_owned();
+        git(&self.repo, &["config", "--local", "core.hooksPath", &place])?;
+        Ok(())
+    }
+
     /// Claims a task, commits one file and submits it.
     fn submit(&self, id: &str, file: &str) -> Result<()> {
         let doc = self.json(&["claim", id, "--agent", "ada", "--json"])?;
@@ -408,20 +426,80 @@ fn the_configured_target_decides_which_commits_are_foreign() -> Result<()> {
     Ok(())
 }
 
-/// Windows and macOS can open `task/APP-1` when asked for `task/app-1`. Linux keeps them apart, and
-/// the claim then gets a branch of its own.
-// @spec WCTL-LEASE-007
+/// Windows and macOS can open `Task/APP-1` when asked for `task/app-1`. Linux keeps them apart, and
+/// the claim then gets a branch of its own. Git itself says which of the two applies here.
+// @spec WCTL-LEASE-007, WCTL-READY-001
 #[test]
 fn a_branch_in_other_letter_case_is_never_adopted_silently() -> Result<()> {
+    for branch in ["task/APP-1", "Task/app-1", "TASK/APP-1"] {
+        let desk = Desk::new()?;
+        desk.add("APP-1", "a/**", "")?;
+        desk.commits(branch, "main", &numbered(1))?;
+        let asked = ["rev-parse", "--verify", "--quiet", "refs/heads/task/app-1"];
+        let same = git(&desk.repo, &asked).is_ok();
+        ensure!(same || !cfg!(windows), "{branch}: nothing is tested here");
+
+        let shown = desk.json(&["explain", "APP-1", "--json"])?;
+        ensure!(shown["claimable"] == !same, "{branch}: {shown:#}");
+        let queue = desk.ok(&["ready"])?;
+        ensure!(queue.contains("APP-1") != same, "{branch}: {queue}");
+        let out = desk.run(&["claim", "APP-1", "--agent", "ada"])?;
+        if same {
+            ensure!(recovery_codes(&shown) == ["unrecorded_branch"], "{shown:#}");
+            ensure!(refused(&out)?.contains("step 01"), "{branch}: {out:?}");
+            ensure!(!desk.tree("APP-1").exists());
+        } else {
+            ensure!(out.status.success(), "{branch}: {out:?}");
+            let main = git(&desk.repo, &["rev-parse", "main"])?;
+            ensure!(git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])? == main);
+        }
+    }
+    Ok(())
+}
+
+/// The first inspection finds nothing wrong here. Only the one inside the ledger transaction can
+/// notice the commit, which a hook of the fixture makes while Git creates the checkout.
+// @spec WCTL-LEASE-007, WCTL-LEASE-002
+#[test]
+fn a_commit_that_appears_during_the_claim_stops_it_and_is_listed() -> Result<()> {
     let desk = Desk::new()?;
     desk.add("APP-1", "a/**", "")?;
-    desk.commits("task/APP-1", "main", &numbered(1))?;
-    let out = desk.run(&["claim", "APP-1", "--agent", "ada"])?;
-    if out.status.success() {
-        let main = git(&desk.repo, &["rev-parse", "main"])?;
-        ensure!(git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])? == main);
-    } else {
-        ensure!(refused(&out)?.contains("step 01"), "{out:?}");
+    desk.add("APP-2", "b/**", "")?;
+    desk.commits("task/app-2", "main", &numbered(1))?;
+    desk.commit_on_checkout("late work")?;
+    let before = desk.ledger()?;
+
+    let plain = ["claim", "APP-1", "--agent", "ada"];
+    let adopt = ["claim", "APP-2", "--agent", "ada", "--adopt-branch"];
+    for (id, args, count, listed) in [
+        ("APP-1", &plain[..], "1 commit ", &["late work"][..]),
+        ("APP-2", &adopt[..], "2 commits ", &["late work", "step 01"]),
+    ] {
+        let errors = refused(&desk.run(args)?)?;
+        ensure!(
+            errors.contains(count) && errors.contains("while this command was running"),
+            "{id}: {errors}"
+        );
+        for subject in listed {
+            ensure!(errors.matches(subject).count() == 1, "{id}: {errors}");
+        }
+        // The message says that the checkout stays. The lease file in it does not.
+        ensure!(errors.contains(&format!("../wt-{}", id.to_lowercase())));
+        ensure!(desk.tree(id).join("base.txt").exists());
+        ensure!(!desk.tree(id).join(".worktree-lease.json").exists());
+        ensure!(desk.ledger()? == before, "{id}");
+    }
+
+    // Once they have been shown, the same rule as for any other foreign commit applies.
+    let errors = refused(&desk.run(&plain)?)?;
+    ensure!(errors.contains("late work"), "{errors}");
+    for (id, count) in [("APP-1", 1), ("APP-2", 2)] {
+        desk.ok(&["claim", id, "--agent", "ada", "--adopt-branch"])?;
+        let event = desk.claimed_event(id)?;
+        ensure!(
+            event["adopted_commits"].as_array().map(Vec::len) == Some(count),
+            "{event}"
+        );
     }
     Ok(())
 }

@@ -846,7 +846,7 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             agent.as_deref().unwrap_or("-")
         ),
         ReadinessBlocker::Recovery { code, detail, .. } if code == UNRECORDED_BRANCH => format!(
-            "task `{}` cannot be claimed yet: {detail}. Nothing was changed. If they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch",
+            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed. If they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch",
             eval.id
         ),
         ReadinessBlocker::Recovery { detail, .. } => format!(

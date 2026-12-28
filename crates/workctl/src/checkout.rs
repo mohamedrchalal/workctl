@@ -382,8 +382,8 @@ pub struct RepoLayout {
     /// Where the command runs. Without a target branch, new task branches start at its HEAD.
     start: PathBuf,
     worktrees: Vec<WorktreeEntry>,
-    /// Full names of the branches below `task/`.
-    task_branches: Vec<String>,
+    /// Full names of the branches below `task/`, without letter case.
+    task_branches: BTreeSet<String>,
     /// Rules in force, or why there are none that can be used.
     rules: Result<Rules, String>,
 }
@@ -568,13 +568,9 @@ impl RepoLayout {
         let Ok(rules) = &self.rules else {
             return Ok(None);
         };
-        // Most tasks have no branch yet, and this answers them without starting Git. Some file
-        // systems find a branch by a name in other letter case.
-        if !self
-            .task_branches
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&full))
-        {
+        // Most tasks have no branch yet, and this answers them without starting Git. It may only say
+        // no if Git would, so a name that might be the same is left to Git.
+        if !self.task_branches.contains(&fold_case(&full)) {
             return Ok(None);
         }
         let args = ["rev-parse", "--verify", "--quiet", &full];
@@ -826,12 +822,26 @@ impl RepoLayout {
     }
 }
 
-fn list_task_branches(cwd: &Path) -> Result<Vec<String>> {
+/// Lists the branches that Git may open when it is asked for one below `task/`. On Windows and
+/// macOS that includes `Task/app-1`. A pattern for `task/` would miss it, because Git compares
+/// patterns with letter case.
+// @spec WCTL-LEASE-007
+fn list_task_branches(cwd: &Path) -> Result<BTreeSet<String>> {
     let names = run_git(
         Some(cwd),
-        &["for-each-ref", "--format=%(refname)", "refs/heads/task/"],
+        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
     )?;
-    Ok(names.lines().map(str::to_owned).collect())
+    Ok(names
+        .lines()
+        .map(fold_case)
+        .filter(|name| name.starts_with("refs/heads/task/"))
+        .collect())
+}
+
+/// Makes names equal that a file system without letter case could take for the same one. Going
+/// through upper case also covers the few letters outside ASCII that have an ASCII counterpart.
+fn fold_case(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
 }
 
 /// Cuts a line short and escapes what could control a terminal. Quotes and backslashes are harmless.
@@ -1091,6 +1101,20 @@ mod tests {
         };
         assert_eq!(counts.describe(), "1 staged, 2 untracked");
         assert_eq!(ChangeCounts::default().describe(), "no changed files");
+    }
+
+    // @spec WCTL-LEASE-007
+    #[test]
+    fn names_that_a_file_system_could_confuse_fold_to_the_same_text() {
+        for name in [
+            "task/sk-1",
+            "Task/SK-1",
+            "TASK/s\u{212a}-1",
+            "ta\u{17f}k/sk-1",
+        ] {
+            assert_eq!(fold_case(name), "task/sk-1", "{name}");
+        }
+        assert_ne!(fold_case("task/sk-10"), "task/sk-1");
     }
 
     // @spec WCTL-LEASE-006

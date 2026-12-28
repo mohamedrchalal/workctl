@@ -9,11 +9,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
-use crate::checkout::{Checkout, CheckoutStatus, LEASE_FILE, LEASE_TEMP_FILE, RepoLayout};
+use crate::checkout::{
+    Checkout, CheckoutStatus, LEASE_FILE, LEASE_TEMP_FILE, RepoLayout, UnrecordedCommits,
+};
 use crate::db::{
     Grant, TaskRecord, commit_grant, evaluate_in_ledger, heartbeat_task, list_tasks,
     new_claim_secret, now_epoch_secs, open_ledger,
@@ -286,7 +288,7 @@ pub struct Transfer<'a> {
 }
 
 /// Installs the next lease file, then moves ownership in one ledger transaction.
-// @spec WCTL-LEASE-002, WCTL-REC-003, WCTL-REC-005
+// @spec WCTL-LEASE-002, WCTL-LEASE-007, WCTL-REC-003, WCTL-REC-005
 pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcome> {
     let fence = plan
         .task
@@ -313,6 +315,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
         detail: plan.detail,
     };
     let (layout, observed, adopted) = (plan.layout, plan.observed, plan.adopted);
+    let mut late = None;
     let committed = commit_grant(conn, grant, |task, all| {
         let now = layout.inspect(task, all);
         ensure!(
@@ -320,7 +323,18 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
             "the checkout for `{}` changed since it was inspected; inspect it again",
             task.id
         );
-        Ok(now.adopting(adopted))
+        let now = now.adopting(adopted);
+        late.clone_from(&now.unrecorded);
+        Ok(now)
+    });
+    // The first inspection did not see these commits, so the refusal is the first to show them.
+    let committed = committed.map_err(|error| match &late {
+        Some(found) => anyhow!(
+            "{error:#}\n{}\nThe branch changed while this command was running. The checkout at `{}` stays.",
+            name_commits(layout, plan.branch, found),
+            layout.display(plan.root)
+        ),
+        None => error,
     });
     match committed {
         Ok(lease_expires_at) => {
@@ -423,15 +437,21 @@ pub fn claim_task(
 // @spec WCTL-LEASE-007
 fn explain_refusal(layout: &RepoLayout, checkout: &Checkout, verdict: &TaskReadiness) -> String {
     let refusal = format_claim_rejection(verdict);
-    let Some(found) = &checkout.unrecorded else {
-        return refusal;
-    };
+    match &checkout.unrecorded {
+        Some(found) => format!(
+            "{refusal}\n{}",
+            name_commits(layout, &checkout.expected_branch, found)
+        ),
+        None => refusal,
+    }
+}
+
+fn name_commits(layout: &RepoLayout, branch: &str, found: &UnrecordedCommits) -> String {
     let list = layout
         .list_commits(found)
         .unwrap_or_else(|error| format!("  they cannot be listed: {error:#}"));
     format!(
-        "{refusal}\nBranch `{}` has {}, newest first:\n{list}",
-        checkout.expected_branch,
+        "Branch `{branch}` has {}, newest first:\n{list}",
         found.describe()
     )
 }
@@ -499,7 +519,6 @@ pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkout::UnrecordedCommits;
     use crate::db::{NewTaskSpec, add_task, fetch_task, init_schema};
     use crate::git::{run_git, write_text_file};
 
