@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -590,12 +590,9 @@ impl RepoLayout {
         if !self.task_branches.contains(&without_case(&full)) {
             return Ok(None);
         }
-        let args = ["rev-parse", "--verify", "--quiet", &full];
-        let output = git_output(Some(&self.start), &args)?;
-        if output.status.code() == Some(1) {
+        let Some(tip) = self.tip_in_any_case(&full)? else {
             return Ok(None);
-        }
-        let tip = checked_git_output(&output, &args)?;
+        };
         let base = rules.base();
         let found = run_git(
             Some(&self.start),
@@ -610,6 +607,29 @@ impl RepoLayout {
             },
             ids,
         }))
+    }
+
+    /// Returns the commit of a branch, also if only a branch in other letter case is there that would
+    /// share its file. Creating the branch would hide the commits of the other one.
+    // @spec WCTL-LEASE-007
+    fn tip_in_any_case(&self, full: &str) -> Result<Option<String>> {
+        let tip = find_commit(&self.common_dir, full)?;
+        if tip.is_some() || !branch_files_ignore_case(&self.common_dir)? {
+            return Ok(tip);
+        }
+        let stored = list_branches(&self.common_dir)?;
+        let mut similar = stored
+            .lines()
+            .filter(|name| without_case(name) == without_case(full));
+        let Some(name) = similar.next() else {
+            return Ok(None);
+        };
+        if let Some(other) = similar.next() {
+            bail!(
+                "`{name}` and `{other}` would be the same branch on this disk; rename one of them"
+            );
+        }
+        find_commit(&self.common_dir, name)
     }
 
     /// Lists the newest commits for a refusal. Subjects are other people's text, so they are cut
@@ -749,7 +769,7 @@ impl RepoLayout {
             let Some(held) = entry.branch_name() else {
                 continue;
             };
-            match same_branch(&self.start, held, &checkout.expected_branch) {
+            match same_branch(&self.common_dir, held, &checkout.expected_branch) {
                 Ok(true) => return self.held_elsewhere(checkout, path, entry, held),
                 Ok(false) => {}
                 Err(error) => {
@@ -888,37 +908,60 @@ fn without_case(name: &str) -> String {
     name.to_uppercase().to_lowercase()
 }
 
-/// Returns `true` if Git takes both names for one branch in this repository.
+/// Returns `true` if both names can lead to one branch in this repository.
 ///
-/// Where file names ignore letter case, Git opens `Task/app-1` when it is asked for `task/app-1`,
-/// but it lists the branch under one name only. Elsewhere, or once the branch is packed, the other
-/// name leads nowhere. Two branches that are both listed are two, even with the same commit.
+/// Git keeps a branch in a file of the same name. Where file names ignore letter case, `Task/app-1`
+/// and `task/app-1` share that file, and whoever writes one of them moves the other. That is so
+/// even while neither name leads to the other: `git gc` packs branches into a list that is compared
+/// with letter case, but the next write creates the file, which counts more than the list.
 // @spec WCTL-LEASE-007, WCTL-GC-003
-pub fn same_branch(cwd: &Path, left: &str, right: &str) -> Result<bool> {
+pub fn same_branch(common_dir: &Path, left: &str, right: &str) -> Result<bool> {
     if left == right {
         return Ok(true);
     }
     if without_case(left) != without_case(right) {
         return Ok(false);
     }
+    if branch_files_ignore_case(common_dir)? {
+        return Ok(true);
+    }
+    // One folder can differ from the rest. Two branches that are both listed are two, even with
+    // the same commit.
     let names = [left, right].map(|name| format!("refs/heads/{name}"));
-    let stored = list_branches(cwd)?;
+    let stored = list_branches(common_dir)?;
     if names
         .iter()
         .all(|name| stored.lines().any(|one| one == name))
     {
         return Ok(false);
     }
-    let mut tips = Vec::new();
-    for name in &names {
-        let args = ["rev-parse", "--verify", "--quiet", name.as_str()];
-        let output = git_output(Some(cwd), &args)?;
-        if output.status.code() == Some(1) {
-            return Ok(false);
-        }
-        tips.push(checked_git_output(&output, &args)?);
+    let [left, right] = names;
+    let tip = find_commit(common_dir, &left)?;
+    Ok(tip.is_some() && tip == find_commit(common_dir, &right)?)
+}
+
+/// Returns `true` if two branch names that differ only in letter case share a file. A Git directory
+/// always has a folder `refs`, so the disk itself can answer. `core.ignorecase` could be wrong.
+// @spec WCTL-LEASE-007
+fn branch_files_ignore_case(common_dir: &Path) -> Result<bool> {
+    // The newer reftable format keeps no file per branch, and this one only marks it.
+    if common_dir.join("refs/heads").is_file() {
+        return Ok(false);
     }
-    Ok(tips.first() == tips.last())
+    common_dir
+        .join("REFS")
+        .try_exists()
+        .context("Git's folder of branches cannot be read")
+}
+
+/// Returns the commit that Git opens for the full name of a branch, or `None` if there is none.
+fn find_commit(cwd: &Path, full: &str) -> Result<Option<String>> {
+    let args = ["rev-parse", "--verify", "--quiet", full];
+    let output = git_output(Some(cwd), &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked_git_output(&output, &args).map(Some)
 }
 
 /// Cuts a line short and escapes what could control a terminal. Quotes and backslashes are harmless.
@@ -1272,6 +1315,25 @@ mod tests {
             assert_eq!(without_case(name), "task/sk-1", "{name}");
         }
         assert_ne!(without_case("task/sk-10"), "task/sk-1");
+    }
+
+    /// A disk with letter case and a Git directory without one file per branch keep them apart.
+    // @spec WCTL-LEASE-007
+    #[test]
+    fn only_branches_in_files_of_their_own_can_be_mixed_up_by_the_disk() -> Result<()> {
+        let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
+        let name = format!("workctl-branch-files-{}-{stamp}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(dir.join("refs/heads"))?;
+        fs::write(dir.join("probe"), "")?;
+        let ignores = dir.join("PROBE").exists();
+        let files = branch_files_ignore_case(&dir);
+        fs::remove_dir(dir.join("refs/heads"))?;
+        fs::write(dir.join("refs/heads"), "this repository uses reftable\n")?;
+        let list = branch_files_ignore_case(&dir);
+        fs::remove_dir_all(&dir)?;
+        assert_eq!((files?, list?), (ignores, false));
+        Ok(())
     }
 
     // @spec WCTL-LEASE-006

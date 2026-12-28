@@ -396,7 +396,11 @@ pub fn claim_task(
     let branch = checkout.expected_branch.clone();
     let (layout, observed) = if checkout.status == CheckoutStatus::Absent {
         layout.note_checkout(id, &path)?;
-        provision_worktree(&root, &branch, &layout.rules()?.base(), &path)?;
+        // Git may list an adopted branch only in other letter case, and then creates this one. It
+        // has to start at the newest accepted commit.
+        let base = layout.rules()?.base();
+        let start = adopted.first().unwrap_or(&base);
+        provision_worktree(&root, &branch, start, &path)?;
         fault(FaultPoint::WorktreeProvisioned);
         let layout = layout.refreshed(&root)?;
         let created = layout.inspect(task, &tasks);

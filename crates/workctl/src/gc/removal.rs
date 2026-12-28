@@ -207,7 +207,7 @@ fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
     for entry in list_worktrees(&ctx.git_cwd)? {
         if let Some(held) = entry.branch_name()
             && entry.path != item.path
-            && same_branch(&ctx.git_cwd, held, &item.branch)?
+            && same_branch(&ctx.cleanup.common_dir, held, &item.branch)?
         {
             bail!("it is also checked out at {}", entry.path.display());
         }

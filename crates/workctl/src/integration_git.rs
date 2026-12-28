@@ -79,9 +79,9 @@ fn ancestor_at(root: Option<&Path>, older: &str, newer: &str) -> Result<bool> {
 /// Lists every path that differs between two commits, exactly as Git stores it. A rename counts as
 /// a removal and an addition.
 ///
-/// `diff-tree` ignores the settings that change what `git diff` shows. Replacement objects are off
-/// for every Git command here (`command::at`), because publication moves the branch to the real
-/// commit.
+/// `diff-tree` ignores the settings that change what `git diff` shows. Replacement objects and
+/// grafts are off for every Git command here (`command::at`), because publication moves the branch
+/// to the real commit.
 // @spec WCTL-INT-005
 pub fn changed_between(root: &Path, old: &str, new: &str) -> Result<Vec<String>> {
     let args = [

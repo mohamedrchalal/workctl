@@ -437,6 +437,35 @@ fn a_replacement_object_cannot_change_the_rules() -> Result<()> {
     Ok(())
 }
 
+/// A graft changes the parents that Git sees. A candidate without the newest work of the target would
+/// look like its descendant, and the publication would drop that work.
+// @spec WCTL-INT-001, WCTL-INT-003
+#[test]
+fn a_graft_cannot_make_a_candidate_contain_the_target() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "new\n"))?;
+    git(
+        &desk.repo,
+        &["commit", "-q", "--allow-empty", "-m", "newer work"],
+    )?;
+    let (main, source) = (desk.main()?, git(&desk.repo, &["rev-parse", "task/t-1"])?);
+    let grafts = desk.repo.join(".git/info/grafts");
+    write(&grafts, &format!("{source} {main}\n"))?;
+    let contains = ["merge-base", "--is-ancestor", "main", "task/t-1"];
+    ensure!(
+        git(&desk.repo, &contains).is_ok(),
+        "the graft changes nothing"
+    );
+    let claim = ["integrate", "claim", "T-1", "--agent", "rita"];
+    refused(
+        workctl(&desk.repo, &claim),
+        &["candidate does not contain current main"],
+    )?;
+    ensure!(desk.main()? == main);
+    Ok(())
+}
+
 /// A check runs the candidate's code, which must not act in the name of whoever started it.
 // @spec WCTL-CHECK-001, WCTL-LOCK-001
 #[test]
@@ -533,6 +562,31 @@ fn the_status_of_reviews_starts_with_what_is_open() -> Result<()> {
         "{open}"
     );
     ensure!(status(&["T-1"])?.contains(" | ended=20"));
+
+    // Nobody works on a review whose time is over, so the task waits like any other. A reopened one
+    // does not even wait, and its review does not end in the future.
+    desk.sql("UPDATE integration_leases SET expires_at = 1000 WHERE task_id = 'T-3'")?;
+    desk.review("T-2", "rita", None).err().context("too old")?;
+    let order = |shown: &str| -> Vec<String> {
+        let ids = shown.lines().filter_map(|line| line.get(..3));
+        ids.map(str::to_owned).collect()
+    };
+    let shown = status(&[])?;
+    ensure!(order(&shown) == ["T-2", "T-3", "T-1"], "{shown}");
+    ensure!(shown.contains("lease=expired") && shown.contains(" | ended=1970-01-01T00:16:40Z"));
+    desk.review("T-3", "rita", Some(&candidate))?;
+    ensure!(order(&status(&[])?) == ["T-3", "T-2", "T-1"]);
+    ok(workctl(
+        &desk.repo,
+        &["reopen", "T-3", "--force", "--reason", "more to do"],
+    ))?;
+    let shown = status(&[])?;
+    ensure!(order(&shown) == ["T-2", "T-1", "T-3"], "{shown}");
+    let reopened = status(&["T-3"])?;
+    ensure!(
+        reopened.contains("lease=stale") && reopened.trim_end().ends_with(" | ended=-"),
+        "{reopened}"
+    );
     ensure!(status(&["T-4"])?.contains("No integration review of T-4, which is ready"));
     refused(
         workctl(&desk.repo, &["integrate", "status", "T-9"]),

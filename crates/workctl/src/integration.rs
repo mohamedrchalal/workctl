@@ -933,16 +933,18 @@ fn status_query(conn: &Connection) -> Result<String> {
     let reviews = if table_exists(conn, "integration_leases")? {
         "integration_leases"
     } else {
-        "(SELECT NULL AS task_id, NULL AS phase, NULL AS expires_at)"
+        "(SELECT NULL AS task_id, NULL AS phase, NULL AS task_fence, NULL AS expires_at)"
     };
-    // First what somebody works on, then what waits for a reviewer, then what is over.
+    // First what somebody works on, then what waits for a reviewer, then what is over. A review that
+    // expired, or whose task was reopened or submitted again, keeps its phase, but nobody works on it.
     Ok(format!(
         "SELECT t.id AS id,t.state AS task_state,t.fence_token AS current_fence,l.*{absent},
-            strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch') AS ends
+            strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch') AS ends,
+            ifnull(l.phase IN ('claimed','checking','verified') AND t.state='in_review'
+                AND l.task_fence=t.fence_token AND l.expires_at>?2,0) AS open
         FROM tasks t LEFT JOIN {reviews} l ON l.task_id=t.id
         WHERE (t.state='in_review' OR l.task_id IS NOT NULL) AND t.id=ifnull(?1,t.id)
-        ORDER BY CASE WHEN l.phase IN ('claimed','checking','verified') THEN 0
-            WHEN t.state='in_review' THEN 1 ELSE 2 END, t.id"
+        ORDER BY CASE WHEN open THEN 0 WHEN t.state='in_review' THEN 1 ELSE 2 END, t.id"
     ))
 }
 
@@ -952,7 +954,7 @@ pub fn status(conn: &Connection, id: Option<&str>) -> Result<String> {
     let mut result = String::new();
     let now = now_epoch_secs()?;
     let mut stmt = conn.prepare(&status_query(conn)?)?;
-    let mut rows = stmt.query([id])?;
+    let mut rows = stmt.query(params![id, now])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get("id")?;
         let task_state: String = row.get("task_state")?;
@@ -981,6 +983,7 @@ pub fn status(conn: &Connection, id: Option<&str>) -> Result<String> {
             },
             describe_end(
                 row.get::<_, Option<String>>("ends")?.as_deref(),
+                row.get("open")?,
                 lease.expires_at.saturating_sub(now)
             )
         )?;
@@ -998,11 +1001,14 @@ pub fn status(conn: &Connection, id: Option<&str>) -> Result<String> {
     ))
 }
 
-/// Shows when a review ends or ended, for people. `expires_at` has the same time for programs.
-fn describe_end(ends: Option<&str>, remaining: i64) -> String {
+/// Shows when a review ends or ended, for people. `expires_at` has the same time for programs. A
+/// review that something else ended before its time has no known end.
+fn describe_end(ends: Option<&str>, open: bool, remaining: i64) -> String {
     let ends = ends.unwrap_or("-");
-    if remaining > 0 {
+    if open {
         format!("ends={ends} (in {} min)", remaining.saturating_add(59) / 60)
+    } else if remaining > 0 {
+        "ended=-".to_owned()
     } else {
         format!("ended={ends}")
     }

@@ -462,72 +462,151 @@ fn the_configured_target_decides_which_commits_are_foreign() -> Result<()> {
     Ok(())
 }
 
+/// Says whether two branch names that differ only in letter case share a file here, as on Windows
+/// and usually on macOS. A folder that Git always has answers it for the whole Git directory.
+fn case_is_ignored(desk: &Desk) -> Result<bool> {
+    let ignored = desk.repo.join(".git/REFS").exists();
+    ensure!(ignored || !cfg!(windows), "nothing is tested here");
+    Ok(ignored)
+}
+
+/// Moves every branch into one list, as Git also does by itself. Until something writes the branch
+/// again, its name leads to it only in the exact letter case.
+fn pack(desk: &Desk) -> Result<()> {
+    git(&desk.repo, &["pack-refs", "--all", "--prune"])?;
+    let asked = ["rev-parse", "--verify", "--quiet", "refs/heads/task/app-1"];
+    ensure!(git(&desk.repo, &asked).is_err(), "nothing is tested here");
+    Ok(())
+}
+
 /// Windows and macOS can open `Task/APP-1` when asked for `task/app-1`. Linux keeps them apart, and
-/// the claim then gets a branch of its own. Git itself says which of the two applies here.
+/// the claim then gets a branch of its own.
 // @spec WCTL-LEASE-007, WCTL-READY-001
 #[test]
 fn a_branch_in_other_letter_case_is_never_adopted_silently() -> Result<()> {
-    for branch in ["task/APP-1", "Task/app-1", "TASK/APP-1"] {
+    for (branch, packed) in [
+        ("task/APP-1", false),
+        ("Task/app-1", false),
+        ("TASK/APP-1", false),
+        ("task/APP-1", true),
+        ("Task/app-1", true),
+    ] {
         let desk = Desk::new()?;
+        let same = case_is_ignored(&desk)?;
         desk.add("APP-1", "a/**", "")?;
-        desk.commits(branch, "main", &numbered(1))?;
-        let asked = ["rev-parse", "--verify", "--quiet", "refs/heads/task/app-1"];
-        let same = git(&desk.repo, &asked).is_ok();
-        ensure!(same || !cfg!(windows), "{branch}: nothing is tested here");
+        desk.commits(branch, "main", &numbered(2))?;
+        let tip = git(&desk.repo, &["rev-parse", branch])?;
+        if packed {
+            pack(&desk)?;
+        }
 
         let shown = desk.json(&["explain", "APP-1", "--json"])?;
         ensure!(shown["claimable"] == !same, "{branch}: {shown:#}");
         let queue = desk.ok(&["ready"])?;
         ensure!(queue.contains("APP-1") != same, "{branch}: {queue}");
-        let out = desk.run(&["claim", "APP-1", "--agent", "ada"])?;
+        let plain = ["claim", "APP-1", "--agent", "ada"];
+        let out = desk.run(&plain)?;
+        let head = || git(&desk.tree("APP-1"), &["rev-parse", "HEAD"]);
         if same {
             ensure!(recovery_codes(&shown) == ["unrecorded_branch"], "{shown:#}");
             ensure!(refused(&out)?.contains("step 01"), "{branch}: {out:?}");
             ensure!(!desk.tree("APP-1").exists());
+
+            // Adopting it takes over all of its commits, whichever way Git stores them.
+            desk.ok(&[&plain[..], &["--adopt-branch"]].concat())?;
+            ensure!(head()? == tip, "{branch}: adopted without its commits");
+            let commits = desk.claimed_event("APP-1")?["adopted_commits"].clone();
+            ensure!(commits.as_array().is_some_and(|all| all.len() == 2));
         } else {
             ensure!(out.status.success(), "{branch}: {out:?}");
-            let main = git(&desk.repo, &["rev-parse", "main"])?;
-            ensure!(git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])? == main);
+            ensure!(head()? == git(&desk.repo, &["rev-parse", "main"])?);
         }
+        // Whoever made the branch still finds the work under its name.
+        ensure!(git(&desk.repo, &["rev-parse", branch])? == tip, "{branch}");
     }
     Ok(())
 }
 
-/// Without commits of its own the branch is no reason to stop, but two checkouts must not share it.
+/// Nobody can say which of the two the claim would hide or continue.
+// @spec WCTL-LEASE-007
+#[test]
+fn two_branches_that_the_disk_would_mix_up_stop_a_claim() -> Result<()> {
+    let desk = Desk::new()?;
+    if !case_is_ignored(&desk)? {
+        return Ok(());
+    }
+    desk.add("APP-1", "a/**", "")?;
+    for branch in ["Task/app-1", "task/APP-1"] {
+        desk.commits(branch, "main", &numbered(1))?;
+        pack(&desk)?;
+    }
+    for more in [&[][..], &["--adopt-branch"]] {
+        let args = [&["claim", "APP-1", "--agent", "ada"], more].concat();
+        let errors = refused(&desk.run(&args)?)?;
+        for branch in ["Task/app-1", "task/APP-1"] {
+            ensure!(errors.contains(branch), "{errors}");
+        }
+    }
+    ensure!(!desk.tree("APP-1").exists());
+    Ok(())
+}
+
+/// Two checkouts must not share a branch, with or without commits of its own. Git may store the
+/// branch in a list, where the other name does not lead to it until the claim creates its file.
 // @spec WCTL-LEASE-007, WCTL-REC-004
 #[test]
 fn a_branch_in_other_letter_case_is_found_in_another_checkout() -> Result<()> {
-    for branch in ["task/APP-1", "Task/app-1"] {
+    for (branch, packed, commits) in [
+        ("task/APP-1", false, 0),
+        ("Task/app-1", false, 0),
+        ("Task/app-1", false, 1),
+        ("task/APP-1", true, 0),
+        ("Task/app-1", true, 0),
+        ("Task/app-1", true, 1),
+    ] {
+        let case = format!("{branch}, packed: {packed}, commits: {commits}");
         let desk = Desk::new()?;
+        let same = case_is_ignored(&desk)?;
         desk.add("APP-1", "a/**", "")?;
-        let place = desk.tree("elsewhere");
-        let place = place.to_string_lossy();
+        let elsewhere = desk.tree("elsewhere");
+        let place = elsewhere.to_string_lossy();
         git(
             &desk.repo,
             &["worktree", "add", "-q", "-b", branch, &place, "main"],
         )?;
-        let asked = ["rev-parse", "--verify", "--quiet", "refs/heads/task/app-1"];
-        let same = git(&desk.repo, &asked).is_ok();
-        ensure!(same || !cfg!(windows), "{branch}: nothing is tested here");
+        for subject in numbered(commits) {
+            git(
+                &elsewhere,
+                &["commit", "-q", "--allow-empty", "-m", &subject],
+            )?;
+        }
+        let tip = git(&elsewhere, &["rev-parse", "HEAD"])?;
+        if packed {
+            pack(&desk)?;
+        }
 
         let shown = desk.json(&["explain", "APP-1", "--json"])?;
         let out = desk.run(&["claim", "APP-1", "--agent", "ada"])?;
         if same {
+            let codes = recovery_codes(&shown);
             ensure!(
-                recovery_codes(&shown) == ["branch_checked_out_elsewhere"],
-                "{shown:#}"
+                codes.contains(&"branch_checked_out_elsewhere"),
+                "{case}: {shown:#}"
             );
             let errors = refused(&out)?;
             ensure!(
                 errors.contains("wt-elsewhere") && errors.contains(branch),
-                "{errors}"
+                "{case}: {errors}"
             );
-            ensure!(!desk.tree("APP-1").exists());
+            refused(&desk.run(&["claim", "APP-1", "--agent", "ada", "--adopt-branch"])?)?;
+            ensure!(!desk.tree("APP-1").exists(), "{case}");
         } else {
             // The same commit does not make them the same branch.
-            ensure!(shown["claimable"] == true, "{shown:#}");
-            ensure!(out.status.success(), "{branch}: {out:?}");
+            ensure!(shown["claimable"] == true, "{case}: {shown:#}");
+            ensure!(out.status.success(), "{case}: {out:?}");
         }
+        let now = git(&elsewhere, &["rev-parse", "HEAD"])?;
+        ensure!(now == tip, "{case}: the claim moved the other checkout");
     }
     Ok(())
 }

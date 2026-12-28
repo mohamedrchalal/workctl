@@ -355,6 +355,42 @@ fn an_agent_that_no_longer_holds_the_task_cannot_commit_in_its_checkout() -> Res
     Ok(())
 }
 
+/// A commit contains only the staged commit of a submodule. Build output and changed files in it do
+/// not count, with and without `--staged`, which is the default.
+// @spec WCTL-SCOPE-002
+#[test]
+fn a_submodule_counts_only_with_its_staged_commit() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let sub = tree.join("sub");
+    fs::create_dir(&sub)?;
+    shop.git_in(&sub, &["init", "-q"])?;
+    shop.stage(&sub, "lib.txt", "one\n")?;
+    shop.git_in(&sub, &["commit", "-qm", "one"])?;
+    shop.git_in(&tree, &["-c", "advice.addEmbeddedRepo=false", "add", "sub"])?;
+    shop.git_in(&tree, &["commit", "-q", "--no-verify", "-m", "sub"])?;
+    // The settings of a repository must not hide a submodule either.
+    shop.git(&["config", "diff.ignoreSubmodules", "all"])?;
+    let unaffected = || -> Result<()> {
+        for more in [&[][..], &["--staged"]] {
+            let mut check = shop.command(&tree, WORKCTL)?;
+            check.arg("verify-write").args(more);
+            let out = check.env("WORKCTL_CLAIM", &claim).output()?;
+            ensure!(out.status.success(), "{}", shown(&out));
+        }
+        Ok(())
+    };
+    fs::write(sub.join("build.o"), "output\n")?;
+    unaffected()?;
+    fs::write(sub.join("lib.txt"), "two\n")?;
+    unaffected()?;
+    shop.git_in(&sub, &["commit", "-qam", "two"])?;
+    unaffected()?;
+    shop.git_in(&tree, &["add", "sub"])?;
+    shop.refused(&tree, Some(&claim), &[], &["`sub`"])?;
+    Ok(())
+}
+
 /// Files that only the target changed are not the holder's, so they do not count. A merge of
 /// anything else brings in work that nobody has reviewed.
 // @spec WCTL-HOOK-002, WCTL-SCOPE-002

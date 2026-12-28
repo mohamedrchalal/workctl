@@ -1146,6 +1146,41 @@ fn a_branch_that_a_paused_rebase_or_bisect_needs_is_kept() -> Result<()> {
     })
 }
 
+/// Once `task/t-1` is packed, Git lets somebody create `Task/t-1` beside it. On a disk without letter
+/// case, deleting the first one would take the file of the second one.
+// @spec WCTL-GC-003
+#[test]
+fn a_branch_in_other_letter_case_that_is_checked_out_is_kept() -> Result<()> {
+    temp_repo(true, |repo| {
+        finished(repo, "T-1")?;
+        ok(repo, "git", &["pack-refs", "--all", "--prune"])?;
+        let by_hand = repo.with_file_name("hand-t-1");
+        let path = by_hand.to_str().context("UTF-8 fixture path")?;
+        ok(
+            repo,
+            "git",
+            &["worktree", "add", "-b", "Task/t-1", path, "main"],
+        )?;
+        let shared = repo.join(".git/REFS").exists();
+        ensure!(shared || !cfg!(windows), "nothing is tested here");
+
+        let out = run(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        let report = String::from_utf8(out.stdout)?;
+        let found = entry(&report, "task/t-1");
+        ensure!(found[0].starts_with("REMOVED"), "{report}");
+        ensure!(out.status.success() != shared, "{report}");
+        if shared {
+            ensure!(
+                found[1].contains("branch was not deleted") && found[1].contains("hand-t-1"),
+                "{report}"
+            );
+        }
+        ensure!(branch_exists(repo, "Task/t-1")?);
+        ok(&by_hand, "git", &["rev-parse", "--verify", "HEAD"])?;
+        Ok(())
+    })
+}
+
 /// The removal waits for a running claim and then looks again.
 // @spec WCTL-GC-007
 #[test]
