@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirEntry, Metadata};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,15 +20,16 @@ use crate::git::complete_git_output;
 use crate::scope::{is_in_scope, matches_glob, normalize_path};
 
 /// Lists the ignored files that nobody declared disposable, sorted. Fails with the reason if the
-/// checkout must not be deleted whatever its files are.
+/// checkout must not be deleted whatever its files are. `git_dir` belongs to this checkout.
 // @spec WCTL-GC-005, WCTL-GC-006
-pub fn ignored_files(root: &Path, disposable: &[String]) -> Result<Vec<String>> {
+pub fn ignored_files(root: &Path, git_dir: &Path, disposable: &[String]) -> Result<Vec<String>> {
     let device = fs::symlink_metadata(root).context("cannot be read completely")?;
     let own = fs::symlink_metadata(root.join(".git")).context("cannot be read completely")?;
     ensure!(
         is_plain_folder(root) && own.is_file(),
         "is not an ordinary worktree folder"
     );
+    check_submodule_data(git_dir)?;
     let mut search = Search {
         device,
         index: Index::read(root)?,
@@ -43,7 +45,24 @@ pub fn ignored_files(root: &Path, disposable: &[String]) -> Result<Vec<String>> 
     Ok(search.found)
 }
 
-/// Returns `true` for a folder that is not a link, a junction or a place where a volume is mounted.
+/// Refuses a checkout that had a submodule. The repository of a submodule stays in the Git directory
+/// when the submodule is gone from the index. Git then refuses to remove the worktree, even if only
+/// the empty folder is left, so a preview must not promise it.
+// @spec WCTL-GC-001, WCTL-GC-006
+fn check_submodule_data(git_dir: &Path) -> Result<()> {
+    let modules = git_dir.join("modules");
+    match fs::symlink_metadata(&modules) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("cannot be read completely: its Git directory"),
+        Ok(_) => bail!(
+            "holds the repository of a submodule at `{}`",
+            modules.display()
+        ),
+    }
+}
+
+/// Returns `true` for a folder that is not a link. On Windows, junctions and mounted volumes are no
+/// plain folders either.
 pub fn is_plain_folder(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && leads_away(&meta, &meta).is_none())
 }
@@ -68,14 +87,35 @@ fn leads_away(meta: &Metadata, root: &Metadata) -> Option<&'static str> {
     (meta.is_dir() && meta.dev() != root.dev()).then_some("a mount point")
 }
 
-/// Tracked files, with `false` for those that Git was told not to compare. Letter case is ignored,
-/// because a folder on disk can be spelled differently from the index.
-struct Index(HashMap<String, bool>);
+/// Tracked files under the exact names that Git has for them.
+///
+/// Two of them can differ only in letter case, and only one may have a hidden change. A name on disk
+/// can also be spelled differently from the index, because Windows and macOS keep the old spelling
+/// of a renamed folder.
+struct Index {
+    files: HashMap<String, Tracked>,
+    /// The exact name for each lower-case form, or `None` if several have the same.
+    spellings: HashMap<String, Option<String>>,
+}
+
+struct Tracked {
+    /// `false` if Git was told not to compare the file.
+    compared: bool,
+    /// An entry on disk was already found for it.
+    found: bool,
+}
 
 impl Index {
     fn read(root: &Path) -> Result<Self> {
-        let mut files = HashMap::new();
-        for record in list_files(root, &["--cached", "--stage", "-v"])? {
+        Self::parse(&list_files(root, &["--cached", "--stage", "-v"])?)
+    }
+
+    fn parse(records: &[String]) -> Result<Self> {
+        let mut index = Self {
+            files: HashMap::new(),
+            spellings: HashMap::new(),
+        };
+        for record in records {
             // `<tag> <mode> <object> <stage>\t<path>`
             let (fields, path) = record
                 .split_once('\t')
@@ -88,10 +128,53 @@ impl Index {
                 "contains a submodule at `{path}`"
             );
             // Lower case stands for assume-unchanged and `S` for skip-worktree.
-            let compared = tag != "S" && !tag.chars().any(char::is_lowercase);
-            files.insert(path.to_lowercase(), compared);
+            index.add(path, tag != "S" && !tag.chars().any(char::is_lowercase));
         }
-        Ok(Self(files))
+        Ok(index)
+    }
+
+    fn add(&mut self, path: &str, compared: bool) {
+        // A file with a merge conflict has several records.
+        if let Some(known) = self.files.get_mut(path) {
+            known.compared &= compared;
+            return;
+        }
+        let file = Tracked {
+            compared,
+            found: false,
+        };
+        self.files.insert(path.to_owned(), file);
+        self.spellings
+            .entry(path.to_lowercase())
+            .and_modify(|name| *name = None)
+            .or_insert_with(|| Some(path.to_owned()));
+    }
+
+    /// Finds the tracked file for an entry on disk and says whether Git compares it. Returns `None`
+    /// if the entry is not tracked, and fails if that cannot be decided.
+    fn find(&mut self, path: &str) -> Result<Option<bool>> {
+        let name = if self.files.contains_key(path) {
+            path
+        } else {
+            match self.spellings.get(&path.to_lowercase()) {
+                None => return Ok(None),
+                Some(Some(name)) => name,
+                Some(None) => bail!(
+                    "contains `{path}`, which differs from several tracked files only in letter case"
+                ),
+            }
+        };
+        let Some(file) = self.files.get_mut(name) else {
+            return Ok(None);
+        };
+        // The search can meet the one that Git does not track first, so the second one is refused,
+        // whichever it is.
+        ensure!(
+            !file.found,
+            "contains more than one spelling of `{name}`, and Git tracks only one"
+        );
+        file.found = true;
+        Ok(Some(file.compared))
     }
 }
 
@@ -222,7 +305,7 @@ impl Search<'_> {
             }
             return Ok(());
         }
-        match self.index.0.get(&path.to_lowercase()) {
+        match self.index.find(&path)? {
             Some(true) => Ok(()),
             Some(false) => bail!(
                 "Git was told not to compare `{path}` (assume-unchanged or skip-worktree), so a change may be hidden"
@@ -269,8 +352,12 @@ mod tests {
         Ok((base, tree))
     }
 
+    fn git_dir(tree: &Path) -> PathBuf {
+        tree.with_file_name("repo").join(".git/worktrees/tree")
+    }
+
     fn reason(root: &Path) -> String {
-        ignored_files(root, &["**".to_owned()])
+        ignored_files(root, &git_dir(root), &["**".to_owned()])
             .err()
             .map(|error| format!("{error:#}"))
             .unwrap_or_default()
@@ -295,7 +382,7 @@ mod tests {
         fs::write(exclude, "/.worktree-lease.json\n")?;
         let listed = |globs: &[&str]| {
             let globs: Vec<String> = globs.iter().map(|glob| (*glob).to_owned()).collect();
-            ignored_files(&tree, &globs)
+            ignored_files(&tree, &git_dir(&tree), &globs)
         };
         let all = ["b.log", "logs/old/a.log", "target/debug/app.log"];
         assert_eq!(listed(&[])?, [&all[..], &["target/notes.txt"]].concat());
@@ -331,6 +418,77 @@ mod tests {
             &["update-index", "--add", "--cacheinfo", &link],
         )?;
         assert_eq!(reason(&tree), "contains a submodule at `vendor/lib`");
+
+        // Git also refuses after the submodule is gone, as long as it has its folder.
+        run_git(
+            Some(&tree),
+            &["update-index", "--force-remove", "vendor/lib"],
+        )?;
+        assert_eq!(reason(&tree), "");
+        let path = tree.to_str().context("UTF-8 fixture path")?;
+        fs::create_dir(git_dir(&tree).join("modules"))?;
+        assert!(run_git(Some(&base.join("repo")), &["worktree", "remove", path]).is_err());
+        let found = reason(&tree);
+        assert!(found.contains("repository of a submodule at"), "{found}");
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    /// A case-sensitive file system can hold all of these at once. The order in which the search
+    /// meets them must not matter.
+    // @spec WCTL-GC-002, WCTL-GC-006
+    #[test]
+    fn tracked_names_that_differ_only_in_letter_case_are_kept_apart() -> Result<()> {
+        let index = |tags: [(&str, &str); 2]| {
+            let record = |(tag, name): (&str, &str)| format!("{tag} 100644 0 0\t{name}");
+            Index::parse(&tags.map(record))
+        };
+        for tags in [
+            [("h", "Notes.txt"), ("H", "notes.txt")],
+            [("H", "notes.txt"), ("S", "Notes.txt")],
+        ] {
+            let mut both = index(tags)?;
+            assert_eq!(both.find("notes.txt")?, Some(true));
+            assert_eq!(both.find("Notes.txt")?, Some(false));
+            assert!(both.find("NOTES.txt").is_err());
+        }
+        // One file that is not tracked, next to one that is.
+        for (first, second) in [("README.md", "readme.md"), ("readme.md", "README.md")] {
+            let mut one = index([("H", "readme.md"), ("H", "src/lib.rs")])?;
+            assert_eq!(one.find(first)?, Some(true));
+            assert!(one.find(second).is_err());
+            // A renamed folder alone is no doubt.
+            assert_eq!(one.find("SRC/lib.rs")?, Some(true));
+            assert_eq!(one.find("other")?, None);
+        }
+        // Several records of one file, as during a merge conflict. One flag is enough.
+        let mut conflict = index([("h", "a"), ("M", "a")])?;
+        assert_eq!(conflict.find("a")?, Some(false));
+        Ok(())
+    }
+
+    /// Only the verdict is tested. Nothing is mounted or deleted.
+    // @spec WCTL-GC-006
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_on_another_device_is_a_mount_point() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = fs::symlink_metadata("/")?;
+        let mounted = ["/proc", "/dev"]
+            .iter()
+            .filter_map(|path| fs::symlink_metadata(path).ok())
+            .find(|meta| meta.is_dir() && meta.dev() != root.dev())
+            .context("neither /proc nor /dev is mounted here")?;
+        assert_eq!(leads_away(&mounted, &root), Some("a mount point"));
+        assert_eq!(leads_away(&mounted, &mounted), None);
+        assert_eq!(leads_away(&root, &root), None);
+        // Git removes a link as a link, whatever is behind it.
+        let (base, tree) = worktree("mounted")?;
+        let link = tree.join("link");
+        std::os::unix::fs::symlink(&base, &link)?;
+        assert_eq!(leads_away(&fs::symlink_metadata(&link)?, &mounted), None);
+        assert!(is_plain_folder(&tree) && !is_plain_folder(&link));
+        fs::remove_file(link)?;
         fs::remove_dir_all(base)?;
         Ok(())
     }

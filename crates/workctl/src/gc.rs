@@ -1,6 +1,7 @@
 //! Safe dry-run and apply garbage collection for merged `done` task worktrees.
 
 mod contents;
+mod ownership;
 mod removal;
 
 use std::collections::BTreeMap;
@@ -197,13 +198,27 @@ impl Cleanup {
         };
         Ok(EvalContext {
             cleanup: self,
-            git_cwd: select_git_cwd(&worktrees, &target.branch, &self.current_root),
+            git_cwd: self.select_git_cwd(&worktrees, &target.branch),
             worktrees,
             target,
             snapshot,
             disposable,
             rules_problem,
         })
+    }
+
+    /// Prefers the checkout of the target branch, because `git branch -d` compares with `HEAD`.
+    ///
+    /// Another repository can occupy the folder of a listed worktree. A command there would compare
+    /// and delete branches of the same name in that repository. The caller's own checkout is the one
+    /// that `common_dir` came from, and it is never removed.
+    // @spec WCTL-GC-003
+    fn select_git_cwd(&self, worktrees: &[WorktreeEntry], target: &str) -> PathBuf {
+        worktrees
+            .iter()
+            .filter(|entry| entry.branch_name() == Some(target))
+            .find(|entry| ownership::is_ours(&entry.path, &self.common_dir))
+            .map_or_else(|| self.current_root.clone(), |entry| entry.path.clone())
     }
 }
 
@@ -331,22 +346,6 @@ fn load_db_state(conn: &Connection) -> Result<DbSnapshot> {
     })
 }
 
-fn select_git_cwd(worktrees: &[WorktreeEntry], target: &str, fallback: &Path) -> PathBuf {
-    if let Some(main_wt) = worktrees
-        .iter()
-        .find(|wt| wt.branch_name() == Some(target) && wt.path.exists())
-    {
-        return main_wt.path.clone();
-    }
-    if let Some(primary) = worktrees
-        .iter()
-        .find(|wt| wt.role == WorktreeRole::Primary && wt.path.exists())
-    {
-        return primary.path.clone();
-    }
-    fallback.to_path_buf()
-}
-
 fn evaluate_worktrees(ctx: &EvalContext<'_>) -> GcReport {
     let mut report = GcReport::default();
     if let Some(problem) = &ctx.rules_problem {
@@ -373,9 +372,12 @@ fn classify_worktree(wt: &WorktreeEntry, ctx: &EvalContext<'_>) -> Result<Eligib
     let branch = check_worktree_structure(wt, ctx)?;
     let task = check_task_and_lease(branch, &ctx.snapshot)?;
     check_recorded_path(wt, task, ctx)?;
+    // Until this succeeds, Git commands in the folder may speak for another repository.
+    let git_dir = ownership::own_git_dir(&wt.path, &ctx.cleanup.common_dir)
+        .map_err(|error| format!("{error:#}"))?;
     let tip = check_git_clean_and_merged(&wt.path, ctx, branch)?;
-    let ignored_files =
-        contents::ignored_files(&wt.path, &ctx.disposable).map_err(|error| format!("{error:#}"))?;
+    let ignored_files = contents::ignored_files(&wt.path, &git_dir, &ctx.disposable)
+        .map_err(|error| format!("{error:#}"))?;
     if !ignored_files.is_empty() && !ctx.cleanup.include_ignored {
         return Err(Skip {
             reason: format!("contains {} ignored file(s)", ignored_files.len()),
@@ -467,11 +469,16 @@ fn check_recorded_path(
         let recorded = primary.path.join(recorded);
         contents::is_plain_folder(&recorded) && same_path(&recorded, &wt.path)
     });
-    if is_recorded {
-        Ok(())
-    } else {
-        Err(format!("not the checkout recorded for task {}", task.id))
+    if !is_recorded {
+        return Err(format!("not the checkout recorded for task {}", task.id));
     }
+    // After a folder was renamed by hand and repaired, two entries can name it. Only one of them
+    // describes what is there, and it may be the checkout of another task.
+    let same = |entry: &&WorktreeEntry| same_path(&entry.path, &wt.path);
+    if ctx.worktrees.iter().filter(same).count() > 1 {
+        return Err("Git lists more than one worktree at this path".to_owned());
+    }
+    Ok(())
 }
 
 /// Returns the branch commit if its work is committed and merged, or the reason to keep it.

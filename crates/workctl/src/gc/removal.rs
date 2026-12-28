@@ -42,11 +42,11 @@ fn remove_one(
 ) {
     let lock = LeaseLock::acquire(&cleanup.common_dir);
     let checked = match &lock {
-        Ok(_) => inspect_again(cleanup, conn, &item),
+        Ok(lock) => inspect_again(cleanup, conn, &item).map(|ctx| (lock, ctx)),
         Err(error) => Err(format!("{error:#}").into()),
     };
-    let ctx = match checked {
-        Ok(ctx) => ctx,
+    let (lock, ctx) = match checked {
+        Ok(checked) => checked,
         Err(skip) => {
             report.skipped.push(SkippedWorktree {
                 branch: Some(item.branch),
@@ -56,7 +56,7 @@ fn remove_one(
             return;
         }
     };
-    let (extent, mut problems) = remove_checkout(&ctx.git_cwd, &item);
+    let (extent, mut problems) = remove_checkout(lock, &ctx.git_cwd, &item);
     if extent == Extent::Gone
         && let Err(error) = delete_branch(&ctx, &item)
     {
@@ -112,46 +112,80 @@ fn inspect_again<'a>(
 enum Extent {
     Gone,
     Part,
+    /// Nothing but perhaps the lease file was deleted.
     Untouched,
+    Unknown,
 }
 
-/// Deletes the checkout and finds out what is left if Git reports a failure.
-///
-/// Git first checks whether it may delete a worktree, then deletes its files and always
-/// unregisters it, even if a file could not be deleted.
-fn remove_checkout(git_cwd: &Path, item: &EligibleWorktree) -> (Extent, Vec<String>) {
-    let Err(error) = delete_files(git_cwd, item) else {
+/// Deletes the checkout and finds out what is left if that fails. The lock keeps claims away from
+/// the checkout between its last inspection and its removal.
+// @spec WCTL-GC-003, WCTL-GC-007
+fn remove_checkout(
+    _held: &LeaseLock,
+    git_cwd: &Path,
+    item: &EligibleWorktree,
+) -> (Extent, Vec<String>) {
+    let mut lease_deleted = false;
+    let done = delete_lease_files(&item.path, &mut lease_deleted)
+        .and_then(|()| delete_files(git_cwd, item));
+    let Err(error) = done else {
         return (Extent::Gone, Vec::new());
     };
     let missing =
         fs::symlink_metadata(&item.path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
-    let registered = list_worktrees(git_cwd)
-        .is_ok_and(|worktrees| worktrees.iter().any(|entry| entry.path == item.path));
-    if missing {
-        let problem = format!("the checkout is gone, but Git reported: {error:#}");
-        (Extent::Gone, vec![problem])
-    } else if registered {
-        let problem = format!("the checkout was not removed: {error:#}");
-        (Extent::Untouched, vec![problem])
-    } else {
-        let problem = format!(
-            "the checkout may be removed only in part and Git no longer lists it; delete what is left and then the branch yourself: {error:#}"
-        );
-        (Extent::Part, vec![problem])
-    }
+    let listed = list_worktrees(git_cwd)
+        .map(|worktrees| worktrees.iter().any(|entry| entry.path == item.path));
+    let (extent, finding) = what_is_left(missing, listed, lease_deleted);
+    (extent, vec![format!("{finding}: {error:#}")])
 }
 
-fn delete_files(git_cwd: &Path, item: &EligibleWorktree) -> Result<()> {
+/// Explains a failed removal. `listed` says whether Git still lists the worktree.
+///
+/// Git first checks whether it may delete a worktree, then deletes its files and always
+/// unregisters it, even if a file could not be deleted.
+fn what_is_left(missing: bool, listed: Result<bool>, lease_deleted: bool) -> (Extent, String) {
+    if missing {
+        let finding = "the checkout is gone, but Git reported";
+        return (Extent::Gone, finding.to_owned());
+    }
+    let (extent, finding) = match listed {
+        Ok(true) if lease_deleted => (
+            Extent::Untouched,
+            "the checkout was not removed, only its lease file, which a done task does not need",
+        ),
+        Ok(true) => (Extent::Untouched, "the checkout was not removed"),
+        Ok(false) => (
+            Extent::Part,
+            "the checkout may be removed only in part and Git no longer lists it; delete what is left and then the branch yourself",
+        ),
+        Err(why) => {
+            let finding = format!(
+                "it is not known how much of the checkout was removed, because Git could not list its worktrees ({why:#}); look at what is left before you delete anything"
+            );
+            return (Extent::Unknown, finding);
+        }
+    };
+    (extent, finding.to_owned())
+}
+
+/// Deletes the files that `git worktree remove` would refuse as untracked. `deleted` also says so
+/// if the first one is gone and the second one cannot be deleted.
+fn delete_lease_files(checkout: &Path, deleted: &mut bool) -> Result<()> {
     for name in [LEASE_FILE, LEASE_TEMP_FILE] {
-        let lease_path = item.path.join(name);
+        let lease_path = checkout.join(name);
         match fs::remove_file(&lease_path) {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
+            Ok(()) => *deleted = true,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
                 return Err(error)
                     .with_context(|| format!("failed to remove {}", lease_path.display()));
             }
-            _ => {}
         }
     }
+    Ok(())
+}
+
+fn delete_files(git_cwd: &Path, item: &EligibleWorktree) -> Result<()> {
     let path = item
         .path
         .to_str()
@@ -191,8 +225,10 @@ fn record_event(
     if !item.ignored_files.is_empty() {
         payload["ignored_files"] = json!(item.ignored_files);
     }
-    if extent == Extent::Part {
-        payload["incomplete"] = json!(true);
+    match extent {
+        Extent::Part => payload["incomplete"] = json!(true),
+        Extent::Unknown => payload["unknown"] = json!(true),
+        Extent::Gone | Extent::Untouched => {}
     }
     if !problems.is_empty() {
         payload["problems"] = json!(problems);
@@ -281,6 +317,24 @@ mod tests {
                 cleanup,
             })
         }
+    }
+
+    /// The advice to delete something needs proof that Git gave the checkout up.
+    // @spec WCTL-GC-003
+    #[test]
+    fn a_failed_removal_says_only_what_is_known() {
+        let (extent, text) = what_is_left(false, Ok(false), true);
+        assert!(extent == Extent::Part && text.contains("delete what is left"));
+        let (extent, text) = what_is_left(false, Err(anyhow::anyhow!("no answer")), true);
+        assert_eq!(extent, Extent::Unknown);
+        assert!(text.contains("not known") && text.contains("no answer"));
+        assert!(!text.contains("delete what is left"), "{text}");
+        let (extent, text) = what_is_left(false, Ok(true), true);
+        assert!(extent == Extent::Untouched && text.contains("only its lease file"));
+        let (extent, text) = what_is_left(false, Ok(true), false);
+        assert!(extent == Extent::Untouched && !text.contains("lease file"));
+        let (extent, _) = what_is_left(true, Err(anyhow::anyhow!("no answer")), true);
+        assert_eq!(extent, Extent::Gone);
     }
 
     type Change = fn(&Fixture, &Path) -> Result<()>;

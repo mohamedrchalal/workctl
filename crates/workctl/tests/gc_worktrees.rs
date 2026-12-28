@@ -61,26 +61,30 @@ fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
 fn temp_repo(ignore_lease_file: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-gc")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
+    create_repo(&repo, ignore_lease_file)?;
+    let result = test(&repo);
+    let _cleanup = fs::remove_dir_all(&root);
+    result
+}
+
+fn create_repo(repo: &Path, ignore_lease_file: bool) -> Result<()> {
+    fs::create_dir(repo)?;
+    ok(repo, "git", &["init", "-b", "main"])?;
     for (key, val) in [
         ("user.name", "GC test"),
         ("user.email", "gc-tests@example.invalid"),
         ("commit.gpgsign", "false"),
     ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
+        ok(repo, "git", &["config", "--local", key, val])?;
     }
     if ignore_lease_file {
-        write_file(&repo, ".gitignore", ".worktree-lease.json\n")?;
+        write_file(repo, ".gitignore", ".worktree-lease.json\n")?;
     }
-    write_file(&repo, "base.txt", "base\n")?;
-    ok(&repo, "git", &["add", "."])?;
-    ok(&repo, "git", &["commit", "-m", "initial base"])?;
-    ok(&repo, WORKCTL, &["init"])?;
-
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    write_file(repo, "base.txt", "base\n")?;
+    ok(repo, "git", &["add", "."])?;
+    ok(repo, "git", &["commit", "-m", "initial base"])?;
+    ok(repo, WORKCTL, &["init"])?;
+    Ok(())
 }
 
 fn add_and_claim(repo: &Path, id: &str) -> Result<PathBuf> {
@@ -621,6 +625,105 @@ fn only_the_checkout_that_the_ledger_recorded_is_collected() -> Result<()> {
     })
 }
 
+const EVERY_WAY: [&[&str]; 4] = [
+    &["gc-worktrees"],
+    &["gc-worktrees", "--include-ignored"],
+    &["gc-worktrees", "--apply"],
+    &["gc-worktrees", "--apply", "--include-ignored"],
+];
+
+/// Two clones side by side use the same path for the same task ID. Git goes on listing the deleted
+/// checkout of the first one, because the second one has a `.git` there.
+// @spec WCTL-GC-001, WCTL-GC-004, WCTL-GC-006
+#[test]
+fn a_checkout_of_another_repository_at_the_recorded_path_is_kept() -> Result<()> {
+    temp_repo(true, |repo| {
+        let old = finished(repo, "T-1")?;
+        fs::remove_dir_all(&old)?;
+        let other = repo.with_file_name("other");
+        create_repo(&other, true)?;
+        let live = add_and_claim(&other, "T-1")?;
+        ensure!(live == old, "{} and {}", live.display(), old.display());
+        let list = ok(repo, "git", &["worktree", "list", "--porcelain"])?;
+        ensure!(
+            list.contains("wt-t-1") && !list.contains("prunable"),
+            "{list}"
+        );
+
+        for args in EVERY_WAY {
+            let out = ok(repo, WORKCTL, args)?;
+            ensure_kept(&out, "task/t-1", "reason=belongs to another repository")?;
+            ensure!(live.join(".worktree-lease.json").is_file(), "{args:?}");
+        }
+        // The agent there can go on.
+        let claim = identity::of(&other, "T-1")?;
+        ok(&live, WORKCTL, &["verify-write", "--claim", &claim])?;
+        ensure!(branch_exists(repo, "task/t-1")? && branch_exists(&other, "task/t-1")?);
+
+        // The same place can also hold a whole repository.
+        fs::remove_dir_all(&live)?;
+        create_repo(&live, true)?;
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure_kept(&out, "task/t-1", "reason=belongs to another repository")?;
+        ensure!(live.join("base.txt").is_file());
+        Ok(())
+    })
+}
+
+/// The folder was renamed by hand and repaired, so the entry of the finished task describes a
+/// checkout that belongs to a claimed one.
+// @spec WCTL-GC-002, WCTL-GC-004
+#[test]
+fn a_folder_that_two_entries_name_is_kept() -> Result<()> {
+    temp_repo(true, |repo| {
+        let old = finished(repo, "T-1")?;
+        let moved = add_and_claim(repo, "T-2")?;
+        fs::remove_dir_all(&old)?;
+        fs::rename(&moved, &old)?;
+        let path = old.to_str().context("UTF-8 fixture path")?;
+        ok(repo, "git", &["worktree", "repair", path])?;
+        for args in EVERY_WAY {
+            let out = ok(repo, WORKCTL, args)?;
+            ensure_kept(&out, "task/t-1", "more than one worktree at this path")?;
+            ensure_kept(&out, "task/t-2", "task T-2 is claimed")?;
+        }
+        ensure!(old.join(".worktree-lease.json").is_file() && old.join("base.txt").is_file());
+
+        // A copy names the Git directory of the original.
+        let copied = finished(repo, "T-3")?;
+        let file = fs::read(old.join(".git"))?;
+        fs::write(copied.join(".git"), file)?;
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure_kept(&out, "task/t-3", "not the checkout that Git registered")?;
+        ensure!(copied.join(".worktree-lease.json").is_file());
+        Ok(())
+    })
+}
+
+/// Branches are compared and deleted from the checkout of the target branch, if there is one.
+// @spec WCTL-GC-003
+#[test]
+fn a_foreign_checkout_of_the_target_branch_is_not_asked() -> Result<()> {
+    temp_repo(true, |repo| {
+        let tree = finished(repo, "T-1")?;
+        ok(repo, "git", &["switch", "-c", "elsewhere"])?;
+        let target = repo.with_file_name("target-tree");
+        let path = target.to_str().context("UTF-8 fixture path")?;
+        ok(repo, "git", &["worktree", "add", path, "main"])?;
+        fs::remove_dir_all(&target)?;
+        let other = repo.with_file_name("other");
+        create_repo(&other, true)?;
+        ok(&other, "git", &["branch", "task/t-1"])?;
+        ok(&other, "git", &["worktree", "add", "-b", "x", path])?;
+
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure!(entry(&out, "task/t-1")[0].starts_with("REMOVED"), "{out}");
+        ensure!(!tree.exists() && !branch_exists(repo, "task/t-1")?);
+        ensure!(branch_exists(&other, "task/t-1")? && target.join("base.txt").is_file());
+        Ok(())
+    })
+}
+
 // @spec WCTL-GC-006
 #[test]
 fn repositories_inside_a_checkout_are_found_in_disposable_folders_too() -> Result<()> {
@@ -640,12 +743,7 @@ fn repositories_inside_a_checkout_are_found_in_disposable_folders_too() -> Resul
             ok(repo, "git", &args)?;
             kept.push(put(&nested, "work.txt", "work of someone else\n")?);
         }
-        for args in [
-            &["gc-worktrees"][..],
-            &["gc-worktrees", "--include-ignored"],
-            &["gc-worktrees", "--apply"],
-            &["gc-worktrees", "--apply", "--include-ignored"],
-        ] {
+        for args in EVERY_WAY {
             let out = ok(repo, WORKCTL, args)?;
             for branch in ["task/t-1", "task/t-2", "task/t-3"] {
                 ensure_kept(&out, branch, "Git repository or worktree")?;
@@ -669,6 +767,46 @@ fn link_dir(target: &Path, link: &Path) -> Result<()> {
         .output()?;
     ensure!(out.status.success(), "{out:?}");
     Ok(())
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) -> Result<()> {
+    Ok(std::os::unix::fs::symlink(target, link)?)
+}
+
+/// Removes the link itself and nothing behind it.
+fn unlink_dir(link: &Path) -> Result<()> {
+    if cfg!(windows) {
+        fs::remove_dir(link)?;
+    } else {
+        fs::remove_file(link)?;
+    }
+    Ok(())
+}
+
+/// The recorded path leads to a checkout that was moved. Only the dry run is tested here, because
+/// no test may ask for a removal through a link.
+// @spec WCTL-GC-004
+#[test]
+fn a_link_at_the_recorded_path_is_not_the_recorded_checkout() -> Result<()> {
+    temp_repo(true, |repo| {
+        let tree = finished(repo, "T-1")?;
+        let moved = repo.with_file_name("moved");
+        let paths = [&tree, &moved].map(|path| path.to_str().unwrap_or_default());
+        ok(repo, "git", &["worktree", "move", paths[0], paths[1]])?;
+        link_dir(&moved, &tree)?;
+        ensure!(tree.join("t-1.txt").is_file(), "the link leads nowhere");
+        for args in [
+            &["gc-worktrees"][..],
+            &["gc-worktrees", "--include-ignored"],
+        ] {
+            let out = ok(repo, WORKCTL, args)?;
+            ensure_kept(&out, "task/t-1", "not the checkout recorded for task T-1")?;
+        }
+        unlink_dir(&tree)?;
+        ensure!(moved.join("t-1.txt").is_file());
+        Ok(())
+    })
 }
 
 /// Only the dry run is tested here. If a safeguard broke, `--apply` could delete what is behind the
@@ -695,7 +833,7 @@ fn a_junction_keeps_the_checkout_and_is_not_followed() -> Result<()> {
         }
         ensure!(fs::read(&file)? == b"precious\n");
         // Removes the link itself, so the cleanup of the fixture does not meet it.
-        fs::remove_dir(&link)?;
+        unlink_dir(&link)?;
         ensure!(fs::read(&file)? == b"precious\n");
         Ok(())
     })
@@ -749,6 +887,40 @@ fn a_change_that_git_was_told_to_overlook_keeps_the_checkout() -> Result<()> {
             let file = repo.with_file_name(tree).join("base.txt");
             ensure!(fs::read(file)? == b"local change\n");
         }
+        Ok(())
+    })
+}
+
+/// Two tracked names that differ only in letter case, and only one has a hidden change. The unit
+/// tests cover the comparison where the file system cannot hold both.
+// @spec WCTL-GC-002, WCTL-GC-006
+#[test]
+fn names_that_differ_only_in_letter_case_are_not_mixed_up() -> Result<()> {
+    temp_repo(true, |repo| {
+        write_file(repo, "Notes.txt", "one\n")?;
+        write_file(repo, "notes.txt", "two\n")?;
+        if fs::read(repo.join("Notes.txt"))? != b"one\n" {
+            return Ok(());
+        }
+        write_file(repo, "readme.md", "tracked\n")?;
+        ok(repo, "git", &["add", "."])?;
+        ok(repo, "git", &["commit", "-m", "similar names"])?;
+        for (id, name) in [("T-1", "Notes.txt"), ("T-2", "notes.txt")] {
+            let tree = finished(repo, id)?;
+            ok(&tree, "git", &["update-index", "--assume-unchanged", name])?;
+            write_file(&tree, name, "local change\n")?;
+        }
+        // With this setting Git takes the second file for the tracked one.
+        ok(repo, "git", &["config", "core.ignorecase", "true"])?;
+        let extra = finished(repo, "T-3")?;
+        write_file(&extra, "README.md", "not tracked\n")?;
+        ensure!(ok(&extra, "git", &["status", "--porcelain"])?.is_empty());
+
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure_kept(&out, "task/t-1", "`Notes.txt` (assume-unchanged")?;
+        ensure_kept(&out, "task/t-2", "`notes.txt` (assume-unchanged")?;
+        ensure_kept(&out, "task/t-3", "more than one spelling of `readme.md`")?;
+        ensure!(fs::read(extra.join("README.md"))? == b"not tracked\n");
         Ok(())
     })
 }
@@ -893,6 +1065,67 @@ fn removal_waits_for_the_lease_lock_and_then_looks_again() -> Result<()> {
         ensure!(out.status.success(), "{report}");
         ensure_kept(&report, "task/t-1", "contains 1 ignored file(s)")?;
         ensure!(fs::read(secret)? == b"KEY=1\n");
+        Ok(())
+    })
+}
+
+/// The branch is deleted after the files, so a lock that is held then was held during the removal.
+/// A hook of the fixture stops Git at that moment.
+// @spec WCTL-GC-007
+#[test]
+fn the_lease_lock_is_held_until_the_checkout_and_its_branch_are_gone() -> Result<()> {
+    use std::time::{Duration, Instant};
+    temp_repo(true, |repo| {
+        let tree = finished(repo, "T-1")?;
+        let hooks = repo.with_file_name("hooks");
+        let [reached, go] = ["reached", "go"].map(|name| repo.with_file_name(name));
+        let shown = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let script = format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = prepared ] || exit 0\n\
+             grep -q refs/heads/task/ || exit 0\n\
+             : > '{}'\n\
+             tries=0\n\
+             while [ ! -e '{}' ] && [ $tries -lt 300 ]; do sleep 0.1; tries=$((tries+1)); done\n",
+            shown(&reached),
+            shown(&go)
+        );
+        let hook = put(&hooks, "reference-transaction", &script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+        }
+        ensure!(hook.is_file());
+        ok(repo, "git", &["config", "core.hooksPath", &shown(&hooks)])?;
+
+        let child = command::at(Some(repo), WORKCTL)
+            .args(["gc-worktrees", "--apply"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let started = Instant::now();
+        while !reached.exists() && started.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let stopped = reached.exists();
+        let gone = !tree.exists();
+        let lock = File::options()
+            .write(true)
+            .open(repo.join(".git/workctl-lease.lock"))?;
+        let during = lock.try_lock();
+        // Lets the child end before anything can fail here.
+        fs::write(&go, "")?;
+        let report = String::from_utf8(child.wait_with_output()?.stdout)?;
+        ensure!(stopped && gone, "the hook did not run:\n{report}");
+        ensure!(
+            matches!(during, Err(fs::TryLockError::WouldBlock)),
+            "the lock was free during the removal: {during:?}"
+        );
+        ensure!(
+            entry(&report, "task/t-1")[0].starts_with("REMOVED"),
+            "{report}"
+        );
+        lock.try_lock()?;
         Ok(())
     })
 }
