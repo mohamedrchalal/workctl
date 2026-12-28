@@ -106,7 +106,7 @@ fn build_state(
     )
 }
 
-// @spec WCTL-DASH-004, WCTL-READY-001
+// @spec WCTL-DASH-004, WCTL-READY-001, WCTL-READY-004
 fn task_view(task: &TaskRecord, eval: Option<&TaskReadiness>, now: i64) -> Value {
     let claimable = eval.is_some_and(|e| e.claimable);
     let expired = eval.is_some_and(|e| e.expired);
@@ -126,7 +126,7 @@ fn task_view(task: &TaskRecord, eval: Option<&TaskReadiness>, now: i64) -> Value
         "branch":task.branch,"worktree_path":task.worktree_path,"summary":task.summary,
         "claimable":claimable,"expired":expired,"status":eval.map(|e| e.status),
         "lease_remaining_seconds":task.lease_expires_at.map(|expiry|expiry.saturating_sub(now)),
-        "blockers":blockers})
+        "blockers":blockers,"warnings":eval.map_or(&[][..], |e| &e.warnings)})
 }
 
 fn dashboard_blocker_json(id: &str, blocker: &ReadinessBlocker) -> Option<Value> {

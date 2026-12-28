@@ -440,3 +440,23 @@ fn an_unlocked_existing_build_lock_has_no_inferred_owner_or_file_changes() -> Re
     assert_eq!(crate::git::read_text_file(&path)?, sentinel);
     Ok(())
 }
+
+// @spec WCTL-READY-004, WCTL-DASH-004
+#[test]
+fn a_task_that_overlaps_unreviewed_work_carries_a_warning_and_stays_claimable() -> Result<()> {
+    let (_fixture, ctx) = context()?;
+    let conn = db::open_db(&ctx.common_dir)?;
+    db::init_schema(&conn)?;
+    seed(&conn, "T-1", "in_review", "a/**", &[], None)?;
+    seed(&conn, "T-2", "ready", "a/b/**", &[], None)?;
+    let state = data::state_at(&conn, NOW)?;
+    let (waiting, next) = (&state["tasks"][0], &state["tasks"][1]);
+    assert_eq!(waiting["warnings"], json!([]));
+    assert_eq!(next["warnings"][0]["kind"], "in_review_overlap");
+    assert_eq!(next["warnings"][0]["task_id"], "T-1");
+    assert_eq!(
+        (&next["claimable"], &next["blockers"]),
+        (&json!(true), &json!([]))
+    );
+    Ok(())
+}
