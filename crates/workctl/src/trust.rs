@@ -98,6 +98,25 @@ pub fn require(conn: &Connection, rules: &Rules) -> Result<()> {
     }
 }
 
+/// Says that verification will run nothing until somebody approves the list in force, or `None` if
+/// approval is not what is missing.
+///
+/// A merge can change the list, and then the next reviewer would find out only after preparing a
+/// candidate. The callers have done their own work already, so an error here is not theirs to report:
+/// the commands that need the rules do that. This only reads.
+// @spec WCTL-TRUST-001
+#[must_use]
+pub fn unapproved(conn: &Connection, root: &Path) -> Option<String> {
+    let rules = rules::load(Some(conn), root).ok()?;
+    let status = status(Some(conn), &rules.config.checks).ok()?;
+    (status == TrustStatus::Untrusted).then(|| {
+        format!(
+            "verification will run nothing until the operator approves the checks in `{CONFIG_FILE}` on `{}` with `workctl trust`",
+            rules.target.branch
+        )
+    })
+}
+
 /// Fingerprint that ties an approval to what the operator was shown.
 fn digest(root: &Path, commands: &[Vec<String>]) -> Result<String> {
     hash_bytes(

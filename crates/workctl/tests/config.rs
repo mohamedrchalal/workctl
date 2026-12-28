@@ -5,6 +5,9 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[cfg(unix)]
+#[path = "support/program.rs"]
+mod program;
 #[path = "support/review.rs"]
 mod review;
 #[path = "support/unreadable.rs"]
@@ -81,15 +84,16 @@ fn install_tool(dir: &Path, name: &str, label: &str) -> Result<()> {
 #[cfg(unix)]
 fn install_tool(dir: &Path, name: &str, label: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let file = dir.join(name);
+    let draft = dir.join("draft");
     write(
-        &file,
+        &draft,
         &format!(
             "#!/bin/sh\nprintf '%s %s cwd=%s target=[%s]\\n' '{label}' \"$2\" \"$PWD\" \"$CARGO_TARGET_DIR\" >> \"$1\"\n"
         ),
     )?;
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
-    Ok(())
+    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
+    program::copy(&draft, &dir.join(name))?;
+    Ok(fs::remove_file(draft)?)
 }
 
 /// Builds a `PATH` that can find Git and nothing from a Rust toolchain.
@@ -923,6 +927,76 @@ fn a_refusal_for_lack_of_trust_keeps_an_earlier_receipt() -> Result<()> {
     ensure!(shop.logged() == ran, "a command ran without trust");
     ensure!(shop.phase("CART-1")? == ("verified".to_owned(), 1));
     shop.at(T0).review("publish", "CART-1", "1")?;
+    Ok(())
+}
+
+/// A merge that changes the checks ends their approval. Everybody who comes across that is told,
+/// and nobody has to prepare another candidate to find out.
+// @spec WCTL-TRUST-001, WCTL-TRUST-003, WCTL-CFG-003
+#[test]
+fn changed_checks_are_announced_before_the_next_verification() -> Result<()> {
+    const APPROVE: &str = "`workctl trust`";
+    const CHANGED: &str = "note: the candidate changes the list of checks";
+    let lines = |text: &str, part: &str| text.lines().filter(|line| line.contains(part)).count();
+    let shop = Shop::with(GENERIC)?;
+    shop.land(&format!("{GENERIC}{}", shop.checks(&["old"])))?;
+    shop.trust()?;
+    let desk = shop.at(T0);
+    shop.add("RULES-1", "**", true)?;
+    shop.add("CART-1", "src/**", false)?;
+    let cart = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    let new = format!("{GENERIC}{}", shop.checks(&["new"]));
+    let rules = shop.submit("RULES-1", &[("workctl.toml", &new)])?;
+
+    // While the approval fits, nobody mentions it. The reviewer learns which list runs.
+    let claimed = desk.ok(&["integrate", "claim", "RULES-1", "--agent", "rita"])?;
+    ensure!(lines(&claimed, APPROVE) == 0, "{claimed}");
+    ensure!(lines(&desk.ok(&["summary"])?, APPROVE) == 0);
+    let verified = desk.dir(&rules).review("verify", "RULES-1", "1")?;
+    ensure!(lines(&verified, CHANGED) == 1, "{verified}");
+    let ran = shop.logged();
+    ensure!(ran.contains("tool old") && !ran.contains("tool new"));
+
+    let published = desk.review("publish", "RULES-1", "1")?;
+    let told: Vec<&str> = published.lines().collect();
+    ensure!(told.len() == 2, "{published}");
+    ensure!(told[0].starts_with("Published candidate for RULES-1"));
+    ensure!(
+        told[1].starts_with("note: ") && told[1].contains(APPROVE),
+        "{published}"
+    );
+    let summary = desk.ok(&["summary"])?;
+    ensure!(lines(&summary, APPROVE) == 1, "{summary}");
+    ensure!(lines(&summary, "checks | ") == 1, "{summary}");
+
+    // The next reviewer gets the review, its identity and the same line.
+    git(&cart, &["switch", "-q", "--detach"])?;
+    git(&cart, &["merge", "-q", "--no-edit", "develop"])?;
+    let reviewer = desk.dir(&cart);
+    let claim = [
+        &review("claim", "CART-1", "")[..5],
+        &["--candidate", "HEAD"],
+    ]
+    .concat();
+    let claimed = reviewer.ok(&claim)?;
+    ensure!(lines(&claimed, APPROVE) == 1, "{claimed}");
+    ensure!(lines(&claimed, "WORKCTL_REVIEW=") == 1, "{claimed}");
+    ensure!(shop.checks_status()? == "untrusted", "a line approved them");
+    ensure!(shop.logged() == ran, "a line ran a command");
+
+    shop.trust()?;
+    reviewer.review("release", "CART-1", "1")?;
+    let quiet = [
+        reviewer.ok(&claim)?,
+        reviewer.review("verify", "CART-1", "2")?,
+        reviewer.review("publish", "CART-1", "2")?,
+        reviewer.ok(&["summary"])?,
+    ]
+    .concat();
+    ensure!(
+        lines(&quiet, APPROVE) == 0 && lines(&quiet, CHANGED) == 0,
+        "{quiet}"
+    );
     Ok(())
 }
 

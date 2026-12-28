@@ -1,13 +1,16 @@
 //! Arguments and output of `workctl integrate` and `workctl mark-done`.
 
 use anyhow::{Context, Result};
+use rusqlite::Connection;
 
 use crate::config::show_command;
 use crate::db::{open_ledger, read_ledger};
+use crate::git::repo_root;
 use crate::integration::{self, ClaimedReview, Published, Reviewer};
 use crate::integration_identity::ReviewArg;
 use crate::output::{self, say};
 use crate::rules::note_unlanded_file;
+use crate::trust;
 
 #[derive(Debug, clap::Args)]
 pub struct MarkDoneArgs {
@@ -91,7 +94,7 @@ pub fn run(action: IntegrationCommand) -> Result<()> {
             let mut conn = open_ledger()?;
             note_unlanded_file(&conn)?;
             let review = integration::claim(&mut conn, &id, &agent, candidate.as_deref())?;
-            deliver_identity(&id, &agent, &review)
+            deliver_identity(&id, &agent, &review, unapproved_checks(&conn))
         }
         IntegrationCommand::Status { id } => {
             output::report(&integration::status(&read_ledger()?, id.as_deref())?)
@@ -117,15 +120,33 @@ pub fn run(action: IntegrationCommand) -> Result<()> {
             }
         }
         IntegrationCommand::Publish(o) => {
-            let published = integration::publish(&mut open_ledger()?, &o.id, o.caller())?;
-            say!("Published candidate for {}: {}", o.id, describe(&published))
+            let mut conn = open_ledger()?;
+            let published = integration::publish(&mut conn, &o.id, o.caller())?;
+            say!("Published candidate for {}: {}", o.id, describe(&published))?;
+            match unapproved_checks(&conn) {
+                Some(note) => say!("{note}"),
+                None => Ok(()),
+            }
         }
     }
 }
 
+/// Tells whoever claims or publishes that the next verification is going to be refused.
+// @spec WCTL-TRUST-001
+fn unapproved_checks(conn: &Connection) -> Option<String> {
+    let problem = trust::unapproved(conn, &repo_root().ok()?)?;
+    Some(format!("note: {problem}"))
+}
+
 /// Prints the only copy of the review identity, with what the review is about and what comes next.
-// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-010, WCTL-OUT-002
-fn deliver_identity(id: &str, agent: &str, review: &ClaimedReview) -> Result<()> {
+// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-010, WCTL-OUT-002, WCTL-TRUST-001
+fn deliver_identity(
+    id: &str,
+    agent: &str,
+    review: &ClaimedReview,
+    unapproved: Option<String>,
+) -> Result<()> {
+    let unapproved = unapproved.map_or_else(String::new, |note| format!("{note}\n"));
     let note = if review.self_review {
         "This is recorded as a self-review, because the agent has held the task.\n"
     } else {
@@ -138,7 +159,7 @@ fn deliver_identity(id: &str, agent: &str, review: &ClaimedReview) -> Result<()>
          candidate: {}\n\
          Your review identity, shown once. heartbeat, release, verify and publish need it:\n  \
          WORKCTL_REVIEW={}\n\
-         Next, in a clean checkout of the candidate and with the identity in the environment:\n  \
+         {unapproved}Next, in a clean checkout of the candidate and with the identity in the environment:\n  \
          workctl integrate verify {id} --agent {}\n",
         review.fence,
         review.source,

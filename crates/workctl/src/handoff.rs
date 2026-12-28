@@ -115,8 +115,9 @@ fn submission_pin(conn: &Connection, task: &TaskRecord) -> Result<Option<String>
 fn check_submission_tip(conn: &Connection, task: &TaskRecord, observed: &str) -> Result<()> {
     let pinned = submission_pin(conn, task)?.with_context(|| {
         format!(
-            "no submission pin for task {} at fence {}; retry review",
-            task.id, task.fence_token
+            "no submission pin for task {id} at fence {}; run `workctl integrate claim {id} --agent <NAME>` once, which records the commit",
+            task.fence_token,
+            id = task.id
         )
     })?;
     if pinned != observed {
@@ -684,8 +685,16 @@ mod tests {
             )?;
             tx.commit()?;
         }
-        observe_legacy_submission(&mut conn, "T-review", |_| Ok("first".into()))?;
         let task = fetch_task(&conn, "T-review")?.context("missing test task")?;
+        let unpinned = check_submission_tip(&conn, &task, "first")
+            .err()
+            .context("a submission without a pin was accepted")?
+            .to_string();
+        // The commit hook recognizes the beginning.
+        assert!(unpinned.starts_with("no submission pin"), "{unpinned}");
+        let way_out = "`workctl integrate claim T-review --agent <NAME>`";
+        assert!(unpinned.contains(way_out), "{unpinned}");
+        observe_legacy_submission(&mut conn, "T-review", |_| Ok("first".into()))?;
         assert!(check_submission_tip(&conn, &task, "changed").is_err());
         observe_legacy_submission(&mut conn, "T-review", |_| Ok("changed".into()))?;
         check_submission_tip(&conn, &task, "first")?;

@@ -576,11 +576,21 @@ mod tests {
         std::fs::remove_file(&artifact)?;
 
         let hook = hooks.join("reference-transaction");
-        write_text_file(&hook, "#!/bin/sh\ntest \"$1\" != prepared\n")?;
+        let script = "#!/bin/sh\ntest \"$1\" != prepared\n";
+        #[cfg(windows)]
+        write_text_file(&hook, script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+            // A program that another test starts meanwhile can inherit a file that this process has
+            // open, and Unix does not start a file that is open for writing. So `cp` writes the hook.
+            let draft = root.join(".git/draft");
+            write_text_file(&draft, script)?;
+            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
+            let copied = crate::command::at(None, "cp")
+                .args([&draft, &hook])
+                .status()?;
+            assert!(copied.success(), "{copied}");
         }
         assert!(publish().is_err());
         assert_eq!(git(&["rev-parse", "HEAD"])?, base);
