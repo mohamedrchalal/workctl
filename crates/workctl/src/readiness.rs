@@ -404,6 +404,18 @@ fn active_holder_for_task<'a>(
     })
 }
 
+/// Returns the review of `task` that somebody is working on at `now`.
+// @spec WCTL-INT-008
+pub fn find_live_review(
+    conn: &Connection,
+    task: &TaskRecord,
+    now: i64,
+) -> Result<Option<OpenIntegrationLease>> {
+    let open = load_open_integration_leases(conn)?;
+    let by_task = open.iter().map(|il| (il.task_id.as_str(), il)).collect();
+    Ok(live_integration_for_task(task, &by_task, now).cloned())
+}
+
 pub(crate) fn live_integration_for_task<'a>(
     task: &TaskRecord,
     open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,

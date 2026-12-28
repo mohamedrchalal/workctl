@@ -16,8 +16,8 @@ use crate::checkout::{Checkout, LEASE_FILE, Observations, validate_task_id};
 use crate::config::ClaimRules;
 use crate::fixture::{FaultPoint, fault};
 use crate::git::{
-    changed_files, current_branch, git_common_dir, merge_head, read_text_file, repo_root,
-    staged_against,
+    current_branch, git_common_dir, merge_head, read_text_file, repo_root, staged_against,
+    staged_files,
 };
 use crate::integration;
 use crate::integration_git::is_ancestor;
@@ -710,20 +710,15 @@ pub fn heartbeat_task(
     Ok(expires_at)
 }
 
-/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment. Only reads
-/// the ledger.
+/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment of what is
+/// staged on a branch. Only reads the ledger.
 // @spec WCTL-LEASE-001, WCTL-LEASE-004, WCTL-SCOPE-002, WCTL-HOTSPOT-001, WCTL-CFG-004
-pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Result<usize> {
+pub fn verify_write(conn: &Connection, claim: Option<&str>) -> Result<usize> {
     let branch = current_branch()?;
     let target = rules::target(Some(conn))?;
     if target.protects(&branch) {
         bail!(
             "direct commits or pushes to `{branch}` are forbidden; claim a task via `workctl claim <ID> --agent <name>`"
-        );
-    }
-    if branch == "HEAD" {
-        bail!(
-            "detached HEAD is not permitted for leased writes; work inside a claimed worktree branch"
         );
     }
 
@@ -738,10 +733,9 @@ pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Res
     let lease: WorktreeLease =
         serde_json::from_str(&raw_lease).context("invalid JSON in .worktree-lease.json")?;
 
-    let identity = ClaimIdentity::from_caller(claim)?;
-    let task = validate_active_lease(conn, &lease, &branch, &identity)?;
-    let mut files = changed_files(staged)?;
-    if staged && let Some(landed) = merged_from_target(&root, &target)? {
+    let task = validate_active_lease(conn, &lease, &branch, claim)?;
+    let mut files = staged_files()?;
+    if let Some(landed) = merged_from_target(&root, &target)? {
         // Whatever is the same there was changed by others, reviewed and published.
         let own: BTreeSet<String> = staged_against(&landed)?.into_iter().collect();
         files.retain(|file| own.contains(file));
@@ -770,7 +764,7 @@ fn validate_active_lease(
     conn: &Connection,
     lease: &WorktreeLease,
     current_branch_name: &str,
-    identity: &ClaimIdentity,
+    claim: Option<&str>,
 ) -> Result<TaskRecord> {
     let now = now_epoch_secs()?;
     let task = fetch_task(conn, &lease.task_id)?.with_context(|| {
@@ -780,14 +774,11 @@ fn validate_active_lease(
         )
     })?;
 
+    // Nobody has an identity for such a task, so asking for one would hide the reason.
     if task.state != "claimed" {
-        bail!(
-            "task `{}` is in state `{}`, not `claimed`",
-            task.id,
-            task.state
-        );
+        bail!("{}", explain_unclaimed(&task)?);
     }
-    check_identity(conn, &task, identity)?;
+    check_identity(conn, &task, &ClaimIdentity::from_caller(claim)?)?;
     if task.agent.as_deref() != Some(lease.agent.as_str()) {
         bail!(
             "lease agent mismatch for `{}`: lease=`{}`, db=`{}`",
@@ -823,17 +814,53 @@ fn validate_active_lease(
     Ok(task)
 }
 
+/// Says why nobody may commit to the branch of a task that is not claimed, and what to do instead.
+// @spec WCTL-HOOK-002
+fn explain_unclaimed(task: &TaskRecord) -> Result<String> {
+    let id = &task.id;
+    let next = next_step(task);
+    let state = format!("task `{id}` is in state `{}`, not `claimed`", task.state);
+    if task.state != "in_review" {
+        return Ok(format!("{state}; {next}"));
+    }
+    // `git switch` refuses to leave a merge, and `git checkout` forgets it.
+    let detach = if merge_head()?.is_some() {
+        "`git update-ref --no-deref HEAD HEAD`, which keeps the merge in progress"
+    } else {
+        "`git switch --detach`, which keeps your staged changes"
+    };
+    Ok(format!(
+        "{state}, and a commit here would change what was submitted\nTo prepare a merge candidate, leave the branch with {detach}. Commit there, then pin the result with `workctl integrate claim {id} --agent <NAME> --candidate HEAD`.\nTo change the submission itself, {next}."
+    ))
+}
+
+/// How somebody gets to work on a task that nobody holds.
+#[must_use]
+pub fn next_step(task: &TaskRecord) -> String {
+    let id = &task.id;
+    match task.state.as_str() {
+        "ready" => format!("claim it with `workctl claim {id} --agent <NAME>`"),
+        "done" => "add a new task for more work".to_owned(),
+        _ => format!("run `workctl reopen {id}` and claim the task again"),
+    }
+}
+
 fn validate_file_scopes(task: &TaskRecord, rules: &ClaimRules, files: &[String]) -> Result<()> {
     let found = violations(task, rules, files);
-    if !found.is_empty() {
-        let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
-        bail!(
-            "verify-write failed with {} violation(s):\n  - {}",
-            lines.len(),
-            lines.join("\n  - ")
-        );
+    if found.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
+    let hint = if merge_head()?.is_some() {
+        "\nThis commit completes a merge, and only files that are exactly as on the target branch are left out of the check. Take the target's version of a file that is not yours, or use `git merge --abort` if you merged another branch, whose work has to land on the target first."
+    } else {
+        ""
+    };
+    bail!(
+        "verify-write failed with {} violation(s):\n  - {}{hint}",
+        lines.len(),
+        lines.join("\n  - ")
+    );
 }
 
 pub(super) fn fetch_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {

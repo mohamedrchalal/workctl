@@ -3,20 +3,30 @@
 //! One clone has one hook folder, so the hook also runs for commits that have nothing to do with
 //! a task. Hook mode lets those pass. In a checkout that belongs to a task it checks as strictly
 //! as `verify-write` does by hand, and refuses whatever it cannot decide.
+//!
+//! An integrator prepares a merge candidate in the same checkout, on a detached HEAD. Such a commit
+//! moves no branch, and it lands only if a review pins it and finds its files in the task's scope.
 
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::Connection;
 
-use crate::checkout::{LEASE_FILE, LeaseFile, peek_lease_file};
-use crate::db::{open_db_readonly, read_ledger, table_exists, verify_write};
+use crate::checkout::{LEASE_FILE, LeaseFile, paused_branch_at, peek_lease_file, same_branch};
+use crate::db::{
+    TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger, table_exists,
+    verify_write,
+};
 use crate::gc::same_path;
-use crate::git::{git_common_dir, git_output, hash_bytes, repo_root, run_git};
+use crate::git::{git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git};
+use crate::handoff::reviewed_source;
+use crate::integration_git::is_ancestor;
+use crate::integration_identity::ReviewArg;
 use crate::lease::{IdentityArg, LeaseLock};
 use crate::output::say;
+use crate::readiness::find_live_review;
 
 /// First lines of a hook that workctl wrote. The digest of everything after them follows, so that a
 /// later version recognizes a hook that nobody has edited since, whatever it says.
@@ -27,11 +37,14 @@ const SHARED_LINE: &str = "if command -v workctl >/dev/null || [ -e .worktree-le
 
 #[derive(Debug, clap::Args)]
 pub struct VerifyWriteArgs {
-    /// Check staged files from the Git index.
-    #[arg(long, default_value_t = true)]
+    /// From earlier versions, where it was always on. Staged files are all that is ever checked.
+    #[arg(long, hide = true)]
+    #[expect(dead_code, reason = "older hooks and instructions still pass it")]
     staged: bool,
     #[command(flatten)]
     identity: IdentityArg,
+    #[command(flatten)]
+    review: ReviewArg,
     /// Run as a `pre-commit` hook: checkouts that belong to no task pass.
     #[arg(long, default_value_t = false)]
     hook: bool,
@@ -43,27 +56,104 @@ pub fn run(args: &VerifyWriteArgs) -> Result<()> {
         return check(args);
     }
     match task_checkout()? {
-        Some(place) => {
-            check(args).with_context(|| format!("commit refused in {place}{}", merge_hint()))
-        }
+        // The reason comes first, because that is what somebody has to act on.
+        Some(place) => check(args).map_err(|why| anyhow!("commit refused: {why:#}\n{place}")),
         None => Ok(()),
-    }
-}
-
-/// Explains to the holder of a task whose merge had a conflict which of the staged files count.
-fn merge_hint() -> &'static str {
-    if run_git(None, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok() {
-        "; this commit completes a merge, and only files that are exactly as on the target branch are left out of the check: take the target's version of a file that is not yours, or use `git merge --abort` if you merged another branch, whose work has to land on the target first"
-    } else {
-        ""
     }
 }
 
 // @spec WCTL-VER-003
 fn check(args: &VerifyWriteArgs) -> Result<()> {
     let conn = read_ledger()?;
-    let count = verify_write(&conn, args.staged, args.identity.claim.as_deref())?;
+    if checked_out_branch()?.is_none() {
+        let task = check_candidate(&conn, &args.review)?;
+        return say!(
+            "verify-write passed for a merge candidate of `{task}`; `workctl integrate verify` and `workctl integrate publish` compare it with the scope"
+        );
+    }
+    let count = verify_write(&conn, args.identity.claim.as_deref())?;
     say!("verify-write passed ({count} file(s) validated)")
+}
+
+/// Allows a commit on a detached HEAD if it can become the merge candidate of the task that this
+/// checkout belongs to, and returns that task.
+///
+/// The files are not compared with the scope here, because a candidate also has what landed on the
+/// target since. The review compares it with its base. So this only sees to it that nobody uses a
+/// detached HEAD to work on a task that is not submitted, or takes part in the review of another.
+/// Git does not say that a commit replaces the one before it (`--amend`). Whoever replaces the
+/// submission that way gets a commit without it, which `integrate claim` refuses.
+// @spec WCTL-HOOK-002, WCTL-INT-005, WCTL-INT-008
+fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
+    let root = repo_root()?;
+    let id = find_task(conn, &git_common_dir()?, &root, peek_lease_file(&root))?
+        .context("HEAD is detached, and this checkout belongs to no task; claim one first")?;
+    let task = fetch_task(conn, &id)?.with_context(|| format!("task `{id}` not found"))?;
+    if task.state != "in_review" {
+        bail!("{}", explain_detached(&task, &root)?);
+    }
+    if let Some(branch) = paused_branch_at(&root)?
+        && Some(&branch) == task.branch.as_ref()
+    {
+        bail!(
+            "a rebase or bisect of `{branch}` is in progress, and a rebase would replace what was submitted; end it with `git rebase --abort` or `git bisect reset`"
+        );
+    }
+    check_reviewer(conn, &task, caller)?;
+    let submission = reviewed_source(conn, &task)?;
+    let contained = is_ancestor(&submission, "HEAD")?
+        || match merge_head()? {
+            Some(merged) => is_ancestor(&submission, &merged)?,
+            None => false,
+        };
+    ensure!(
+        contained,
+        "HEAD is detached, and this commit does not contain {submission}, which was submitted for `{id}`; start with `git switch --detach {submission}` and merge the target branch into it"
+    );
+    Ok(id)
+}
+
+/// Says why a detached HEAD is no place for work on a task that is not in review.
+fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
+    let id = &task.id;
+    let back = if paused_branch_at(root)?.is_some() {
+        "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
+    } else {
+        let branch = task.branch.as_deref().unwrap_or("<BRANCH>");
+        format!("go back with `git switch {branch}`, which keeps your staged changes")
+    };
+    Ok(if task.state == "claimed" {
+        format!(
+            "HEAD is detached, but `{id}` is claimed by `{}`, so its commits belong on its branch\nIf you hold the claim, {back}.",
+            task.agent.as_deref().unwrap_or("-")
+        )
+    } else {
+        format!(
+            "HEAD is detached, and `{id}` is in state `{}`, so there is nothing to prepare a candidate for\nTo work on it, {back}. Then {}.",
+            task.state,
+            next_step(task)
+        )
+    })
+}
+
+/// Keeps everybody else out of a review while it is live. Before that, a candidate can be prepared
+/// by anybody, because the review pins it when it is claimed.
+// @spec WCTL-INT-008, WCTL-INT-009
+fn check_reviewer(conn: &Connection, task: &TaskRecord, caller: &ReviewArg) -> Result<()> {
+    let id = &task.id;
+    let Some(review) = find_live_review(conn, task, now_epoch_secs()?)? else {
+        return Ok(());
+    };
+    let proven = caller
+        .check(conn, id)
+        .with_context(|| format!("`{id}` is being reviewed by `{}`", review.agent))?;
+    ensure!(
+        proven,
+        "the review of `{id}` was claimed by an older version and has no identity; release it with `workctl integrate release {id} --agent {} --fence {}`, or let it expire",
+        review.agent,
+        review.fence
+    );
+    Ok(())
 }
 
 /// Describes the current checkout if it belongs to a task, whatever state the task is in. Creates
@@ -86,24 +176,34 @@ fn task_checkout() -> Result<Option<String>> {
             common_dir.display()
         );
     };
-    let recorded = recorded_task(&ledger, &common_dir, &root).with_context(undecided)?;
-    let task = match (recorded, lease) {
-        (Some(id), _) => id,
-        (None, LeaseFile::Present(lease)) => lease.task_id,
-        (None, LeaseFile::Unreadable) => {
-            return Ok(Some(format!(
-                "a checkout with a lease file (`{LEASE_FILE}`)"
-            )));
-        }
-        (None, LeaseFile::Missing) => return Ok(None),
-    };
-    Ok(Some(format!(
-        "the checkout of task `{task}` (`workctl recover {task}` shows who holds it and changes nothing)"
-    )))
+    let unreadable = lease == LeaseFile::Unreadable;
+    let task = find_task(&ledger, &common_dir, &root, lease).with_context(undecided)?;
+    Ok(match task {
+        Some(id) => Some(format!(
+            "This is the checkout of task `{id}`. `workctl recover {id}` shows who holds it and changes nothing."
+        )),
+        None if unreadable => Some(format!("This checkout has a lease file (`{LEASE_FILE}`).")),
+        None => None,
+    })
 }
 
 fn undecided() -> &'static str {
     "commit refused, because workctl cannot tell whether this checkout belongs to a task; if it does not, `git commit --no-verify` skips this check"
+}
+
+/// Finds the task that a checkout belongs to. What the ledger says counts more than the lease file,
+/// which everybody can edit.
+fn find_task(
+    ledger: &Connection,
+    common_dir: &Path,
+    root: &Path,
+    lease: LeaseFile,
+) -> Result<Option<String>> {
+    let recorded = recorded_task(ledger, common_dir, root)?;
+    Ok(recorded.or(match lease {
+        LeaseFile::Present(lease) => Some(lease.task_id),
+        LeaseFile::Missing | LeaseFile::Unreadable => None,
+    }))
 }
 
 /// Finds the task whose recorded checkout or branch is the current one.
@@ -116,10 +216,10 @@ fn recorded_task(ledger: &Connection, common_dir: &Path, root: &Path) -> Result<
     let mut stmt = ledger.prepare("SELECT id, branch, worktree_path FROM tasks ORDER BY id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let on_branch = row
-            .get::<_, Option<String>>(1)?
-            .zip(branch.as_deref())
-            .is_some_and(|(recorded, current)| same_branch(&recorded, current));
+        let on_branch = match (row.get::<_, Option<String>>(1)?, &branch) {
+            (Some(recorded), Some(current)) => same_branch(common_dir, &recorded, current)?,
+            _ => false,
+        };
         let at_path = row
             .get::<_, Option<String>>(2)?
             .filter(|path| !path.trim().is_empty())
@@ -135,15 +235,6 @@ fn recorded_task(ledger: &Connection, common_dir: &Path, root: &Path) -> Result<
 fn checked_out_branch() -> Result<Option<String>> {
     let name = run_git(None, &["branch", "--show-current"])?;
     Ok(Some(name).filter(|name| !name.is_empty()))
-}
-
-/// Git finds a branch by a name in other letter case where file names ignore case.
-fn same_branch(left: &str, right: &str) -> bool {
-    if cfg!(any(windows, target_os = "macos")) {
-        left.to_lowercase() == right.to_lowercase()
-    } else {
-        left == right
-    }
 }
 
 /// Asks the Git directory, because a commit can name one (`--git-dir`) that Git would not find from

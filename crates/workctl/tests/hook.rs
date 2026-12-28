@@ -42,6 +42,26 @@ fn shown(out: &Output) -> String {
     )
 }
 
+/// Makes a copy of workctl that can be started at once.
+fn copy_workctl(to: &Path) -> Result<()> {
+    copy_program(Path::new(WORKCTL), to)
+}
+
+/// Copies something that Git or a test starts.
+///
+/// Linux starts no file that a process has open for writing. Each program that another test starts
+/// has everything open that this process has open in that moment, until it really runs. So only
+/// `cp` ever opens the copy, and it has ended when this returns.
+fn copy_program(from: &Path, to: &Path) -> Result<()> {
+    if cfg!(unix) {
+        let out = command::at(None, "cp").args([from, to]).output()?;
+        ensure!(out.status.success(), "{}", shown(&out));
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 /// `PATH` without the folders that contain a workctl of the person who runs the tests.
 fn plain_path() -> Result<OsString> {
     let path = std::env::var_os("PATH").context("PATH is not set")?;
@@ -183,12 +203,16 @@ impl Shop {
         Ok(())
     }
 
-    /// Writes a hook of somebody else, one that Git runs.
+    /// Writes a hook of somebody else, one that Git runs. What [`copy_program`] says holds for
+    /// scripts too.
     fn own_hook(path: &Path, text: &str) -> Result<()> {
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        fs::write(path, text)?;
+        let draft = path.with_extension("draft");
+        fs::write(&draft, text)?;
+        copy_program(&draft, path)?;
+        fs::remove_file(&draft)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -356,7 +380,7 @@ fn an_agent_that_no_longer_holds_the_task_cannot_commit_in_its_checkout() -> Res
 }
 
 /// A commit contains only the staged commit of a submodule. Build output and changed files in it do
-/// not count, with and without `--staged`, which is the default.
+/// not count. `--staged` is from earlier versions and changes nothing.
 // @spec WCTL-SCOPE-002
 #[test]
 fn a_submodule_counts_only_with_its_staged_commit() -> Result<()> {
@@ -459,6 +483,312 @@ fn the_holder_of_a_task_can_merge_the_target_and_nothing_else() -> Result<()> {
     ensure!(rebase.status.success(), "{}", shown(&rebase));
     let changed = shop.git_in(&tree, &["diff", "--name-only", "main...task/app-1"])?;
     ensure!(changed == "a/x.txt", "{changed}");
+    Ok(())
+}
+
+/// Text that only a review of `APP-1` by `rita` knows.
+fn review_identity(shown: &str) -> Result<String> {
+    shown
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("WORKCTL_REVIEW="))
+        .map(str::to_owned)
+        .with_context(|| format!("no review identity: {shown}"))
+}
+
+impl Shop {
+    /// `APP-1` waits for a review, and `main` changed the same file since. Returns the task's
+    /// checkout and the submitted commit.
+    fn submitted() -> Result<(Self, PathBuf, String)> {
+        let (shop, tree) = Self::claimed()?;
+        let claim = identity::of(&shop.repo, "APP-1")?;
+        shop.stage(&tree, "a/x.txt", "task\n")?;
+        shop.passes(&tree, Some(&claim), &[])?;
+        shop.finish(&claim)?;
+        shop.write("a/x.txt", "others\n")?;
+        shop.write("b.txt", "others\n")?;
+        shop.passes(&shop.repo, PERSON, &["-a"])?;
+        let submission = shop.head(&tree)?;
+        Ok((shop, tree, submission))
+    }
+
+    fn finish(&self, claim: &str) -> Result<String> {
+        self.ok(&[
+            "finish",
+            "APP-1",
+            "--agent",
+            "ada",
+            "--claim",
+            claim,
+            "--summary",
+            "done",
+        ])
+    }
+
+    /// Starts a merge that stops at a conflict in `a/x.txt`, and resolves it.
+    fn merge_by_hand(&self, tree: &Path, revision: &str) -> Result<()> {
+        let mut merge = self.command(tree, "git")?;
+        let merge = merge.args(["merge", revision]).output()?;
+        ensure!(!merge.status.success(), "no conflict: {}", shown(&merge));
+        self.stage(tree, "a/x.txt", "both\n")
+    }
+
+    /// Commits in `tree` as a reviewer with this identity.
+    fn commit_as_reviewer(&self, tree: &Path, review: &str, args: &[&str]) -> Result<Output> {
+        let mut git = self.command(tree, "git")?;
+        git.args(["commit", "-m", "candidate"]).args(args);
+        Ok(git.env("WORKCTL_REVIEW", review).output()?)
+    }
+}
+
+/// Git runs the hook for a merge that had conflicts, for a fix and for a new message. None of them
+/// moves the submitted branch.
+// @spec WCTL-HOOK-002, WCTL-INT-001, WCTL-INT-005
+#[test]
+fn an_integrator_can_commit_a_candidate_before_and_during_the_review() -> Result<()> {
+    for target_first in [false, true] {
+        let (shop, tree, submission) = Shop::submitted()?;
+        if target_first {
+            shop.git_in(&tree, &["switch", "-q", "--detach", "main"])?;
+            shop.merge_by_hand(&tree, "task/app-1")?;
+        } else {
+            shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+            shop.merge_by_hand(&tree, "main")?;
+        }
+        // Nobody has claimed the review yet, because the candidate is pinned by the claim. The ledger
+        // knows whose checkout this is, also without the lease file.
+        fs::remove_file(tree.join(".worktree-lease.json"))?;
+        let shown = shop.passes(&tree, PERSON, &[])?;
+        let line = shown
+            .lines()
+            .find(|line| line.contains("`APP-1`"))
+            .with_context(|| format!("nothing about the scope: {shown}"))?;
+        for part in ["scope", "integrate verify", "integrate publish"] {
+            ensure!(line.contains(part), "`{part}` missing: {shown}");
+        }
+        shop.passes(&tree, PERSON, &["--amend", "-mbetter words"])?;
+        shop.stage(&tree, "a/x.txt", "both, and it works\n")?;
+        shop.passes(&tree, PERSON, &["--amend"])?;
+        shop.stage(&tree, "a/x.txt", "a commit of its own\n")?;
+        shop.passes(&tree, PERSON, &[])?;
+
+        let candidate = shop.head(&tree)?;
+        let claim = ["integrate", "claim", "APP-1", "--agent", "rita"];
+        let pinned = shop.ok(&[&claim[..], &["--candidate", &candidate]].concat())?;
+        let review = review_identity(&pinned)?;
+        shop.stage(&tree, "a/x.txt", "during the review\n")?;
+        shop.refused(&tree, PERSON, &[], &["`rita`", "WORKCTL_REVIEW"])?;
+        let wrong = "r1-00000000000000000000000000000000";
+        let out = shop.commit_as_reviewer(&tree, wrong, &[])?;
+        let text = self::shown(&out);
+        ensure!(
+            !out.status.success() && text.contains("does not belong"),
+            "{text}"
+        );
+        for args in [&[][..], &["--amend"]] {
+            let out = shop.commit_as_reviewer(&tree, &review, args)?;
+            ensure!(out.status.success(), "{}", self::shown(&out));
+        }
+        shop.git_in(&tree, &["merge-base", "--is-ancestor", "main", "HEAD"])?;
+        ensure!(shop.git(&["rev-parse", "task/app-1"])? == submission);
+
+        // Nobody can prove to hold a review that an older version claimed.
+        let ledger = rusqlite::Connection::open(shop.repo.join(".git/workctl.db"))?;
+        ledger.execute("UPDATE integration_leases SET review_token = NULL", [])?;
+        let out = shop.commit_as_reviewer(&tree, &review, &["--allow-empty"])?;
+        let text = self::shown(&out);
+        ensure!(
+            !out.status.success() && text.contains("integrate release APP-1"),
+            "{text}"
+        );
+
+        // An expired review has no holder any more.
+        shop.stage(&tree, "a/x.txt", "after the review\n")?;
+        let mut late = shop.command(&tree, "git")?;
+        late.args(["commit", "-qm", "late"])
+            .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
+        let late = late.output()?;
+        ensure!(late.status.success(), "{}", self::shown(&late));
+    }
+    Ok(())
+}
+
+/// The hook does not compare such a commit with the scope, so the review has to.
+// @spec WCTL-HOOK-002, WCTL-INT-005
+#[test]
+fn a_candidate_that_leaves_the_scope_is_refused_by_the_review() -> Result<()> {
+    let (shop, tree, _) = Shop::submitted()?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    shop.stage(&tree, "stray.txt", "outside\n")?;
+    shop.passes(&tree, PERSON, &[])?;
+    let candidate = shop.head(&tree)?;
+    let claim = ["integrate", "claim", "APP-1", "--agent", "rita"];
+    let pinned = shop.ok(&[&claim[..], &["--candidate", &candidate]].concat())?;
+    let out = shop
+        .command(&tree, WORKCTL)?
+        .args(["integrate", "verify", "APP-1", "--agent", "rita"])
+        .env("WORKCTL_REVIEW", review_identity(&pinned)?)
+        .output()?;
+    let text = shown(&out);
+    ensure!(
+        !out.status.success() && text.contains("`stray.txt`") && !text.contains("b.txt"),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// Detaching HEAD helps nobody who works on the task, whether they hold it or lost it.
+// @spec WCTL-HOOK-002, WCTL-LEASE-004
+#[test]
+fn a_detached_head_frees_nobody_from_the_lease_or_the_scope() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    shop.stage(&tree, "a/x.txt", "task\n")?;
+    shop.passes(&tree, holder, &[])?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.stage(&tree, "a/x.txt", "detached\n")?;
+    let back = ["is claimed by `ada`", "`git switch task/app-1`"];
+    shop.refused(&tree, holder, &[], &back)?;
+    shop.refused(&tree, PERSON, &["--amend"], &back)?;
+    let mut late = shop.command(&tree, "git")?;
+    late.args(["commit", "-qm", "late"])
+        .env("WORKCTL_CLAIM", &claim)
+        .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
+    ensure!(!late.output()?.status.success(), "an expired claim is one");
+
+    // The lease file names another task, which is in review. The ledger knows whose checkout it is.
+    let lease = tree.join(".worktree-lease.json");
+    let kept = fs::read_to_string(&lease)?;
+    let add = ["add", "APP-2", "--segment", "a", "--title", "T"];
+    shop.ok(&[&add[..], &["--scope", "c/**"]].concat())?;
+    shop.ok(&["claim", "APP-2", "--agent", "eve"])?;
+    let other = identity::of(&shop.repo, "APP-2")?;
+    let hers = shop.root.join("wt-app-2");
+    fs::create_dir(hers.join("c"))?;
+    shop.stage(&hers, "c/y.txt", "hers\n")?;
+    shop.passes(&hers, Some(&other), &[])?;
+    let submit = ["finish", "APP-2", "--agent", "eve", "--claim", &other];
+    shop.ok(&[&submit[..], &["--summary", "done"]].concat())?;
+    fs::write(&lease, kept.replace("APP-1", "APP-2"))?;
+    shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+    shop.git_in(&tree, &["switch", "-q", "--detach", "task/app-2"])?;
+    shop.refused(&tree, holder, &["--allow-empty"], &back)?;
+    fs::write(&lease, kept)?;
+
+    // What was made of the task before it was reopened, by whoever takes part.
+    shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    shop.finish(&claim)?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.ok(&["reopen", "APP-1", "--reason", "more to do"])?;
+    shop.stage(&tree, "a/x.txt", "reopened\n")?;
+    let parts = ["`ready`", "`git switch task/app-1`", "workctl claim APP-1"];
+    shop.refused(&tree, holder, &[], &parts)?;
+    shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+    shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    shop.ok(&["claim", "APP-1", "--agent", "bob"])?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    let theirs = ["is claimed by `bob`"];
+    shop.refused(&tree, holder, &["--allow-empty"], &theirs)?;
+    Ok(())
+}
+
+/// A candidate contains the submission as it was submitted. Anything else could not be reviewed.
+// @spec WCTL-HOOK-002, WCTL-INT-001
+#[test]
+fn a_detached_commit_without_the_submission_is_refused() -> Result<()> {
+    let (shop, tree, submission) = Shop::submitted()?;
+    let parts = [
+        "does not contain",
+        submission.as_str(),
+        "git switch --detach",
+    ];
+    shop.git_in(&tree, &["switch", "-q", "--detach", "main"])?;
+    shop.stage(&tree, "a/x.txt", "instead\n")?;
+    shop.refused(&tree, PERSON, &[], &parts)?;
+    shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+    // The files are the same as after a merge, but the history would not say where they come from.
+    let mut squash = shop.command(&tree, "git")?;
+    squash.args(["merge", "--squash", "task/app-1"]).output()?;
+    shop.stage(&tree, "a/x.txt", "both\n")?;
+    shop.refused(&tree, PERSON, &[], &parts)?;
+    shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+
+    // Git does not tell a hook that a commit replaces the submission. The review notices it.
+    shop.git_in(&tree, &["switch", "-q", "--detach", "task/app-1"])?;
+    shop.passes(&tree, PERSON, &["--amend", "-mreplaced"])?;
+    let claim = ["integrate", "claim", "APP-1", "--agent", "rita"];
+    let out = shop
+        .command(&tree, WORKCTL)?
+        .args([&claim[..], &["--candidate", "HEAD"]].concat())
+        .output()?;
+    let text = shown(&out);
+    ensure!(
+        !out.status.success() && text.contains("does not contain submitted task APP-1"),
+        "{text}"
+    );
+
+    // A rebase moves the submitted branch when it ends, also if it stopped after the submission.
+    shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    let mut rebase = shop.command(&tree, "git")?;
+    let rebase = rebase
+        .args(["rebase", "-q", "--exec", "false", "HEAD~1"])
+        .output()?;
+    ensure!(!rebase.status.success(), "{}", shown(&rebase));
+    ensure!(shop.head(&tree)? == submission);
+    let parts = ["`task/app-1`", "`git rebase --abort`"];
+    shop.refused(&tree, PERSON, &["--allow-empty"], &parts)?;
+    shop.git_in(&tree, &["rebase", "--abort"])?;
+
+    // By hand, the check is as strict where no task is.
+    shop.git(&["switch", "-q", "--detach"])?;
+    let out = shop
+        .command(&shop.repo, WORKCTL)?
+        .arg("verify-write")
+        .output()?;
+    ensure!(!out.status.success() && self::shown(&out).contains("no task"));
+
+    // The branch no longer names what was submitted.
+    shop.git_in(
+        &tree,
+        &["commit", "--allow-empty", "--no-verify", "-qm", "late"],
+    )?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.refused(&tree, PERSON, &["--allow-empty"], &["moved", "reopen"])?;
+    Ok(())
+}
+
+/// On the branch, the commit would change what was submitted. The advice must not do that either,
+/// and it must keep a merge that somebody has resolved.
+// @spec WCTL-HOOK-002
+#[test]
+fn a_refusal_on_a_submitted_branch_says_how_to_make_a_candidate() -> Result<()> {
+    let (shop, tree, submission) = Shop::submitted()?;
+    shop.stage(&tree, "a/x.txt", "fix\n")?;
+    let out = shop.commit(&tree, PERSON, &[])?;
+    let text = shown(&out);
+    let first = text.lines().next().unwrap_or_default();
+    ensure!(first.contains("`APP-1` is in state `in_review`"), "{text}");
+    for part in ["`git switch --detach`", "workctl reopen APP-1"] {
+        ensure!(text.contains(part), "`{part}` missing: {text}");
+    }
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.passes(&tree, PERSON, &[])?;
+
+    shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    let out = shop.commit(&tree, PERSON, &[])?;
+    let text = shown(&out);
+    ensure!(!out.status.success() && !text.contains("--abort"), "{text}");
+    let detach = "git update-ref --no-deref HEAD HEAD";
+    ensure!(text.contains(detach), "{text}");
+    let words: Vec<&str> = detach.split(' ').skip(1).collect();
+    shop.git_in(&tree, &words)?;
+    shop.passes(&tree, PERSON, &[])?;
+    let parents = shop.git_in(&tree, &["rev-parse", "HEAD^1", "HEAD^2"])?;
+    let target = shop.git(&["rev-parse", "main"])?;
+    ensure!(parents == format!("{submission}\n{target}"), "{parents}");
+    ensure!(shop.git(&["rev-parse", "task/app-1"])? == submission);
     Ok(())
 }
 
@@ -632,7 +962,7 @@ fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
     let place = shop.root.join("ada's copy");
     fs::create_dir(&place)?;
     let own = place.join(format!("workctl{EXE}"));
-    fs::copy(WORKCTL, &own)?;
+    copy_workctl(&own)?;
     let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
     // The hook of somebody else may go on after the line.
     let hook = format!("#!/bin/sh\n{}\necho went on\n", line_to_add(&shown)?);
@@ -732,7 +1062,7 @@ fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
     let hook = shared.join("pre-commit");
     Shop::own_hook(&hook, &text)?;
     let program = shop.root.join(format!("another{EXE}"));
-    fs::copy(WORKCTL, &program)?;
+    copy_workctl(&program)?;
     let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
     ensure!(shown.contains("already calls workctl"), "{shown}");
     ensure!(fs::read_to_string(&hook)? == text);
@@ -751,7 +1081,7 @@ fn a_linked_hook_stays_a_link() -> Result<()> {
     std::os::unix::fs::symlink(&shared, shop.hook())?;
     let text = fs::read_to_string(&shared)?;
     let program = shop.root.join("another");
-    fs::copy(WORKCTL, &program)?;
+    copy_workctl(&program)?;
     let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
     ensure!(shown.contains("already calls workctl"), "{shown}");
     ensure!(fs::symlink_metadata(shop.hook())?.is_symlink());
@@ -875,7 +1205,7 @@ fn the_hook_starts_its_own_copy_then_the_one_on_path_and_else_refuses_for_tasks(
     let place = shop.root.join("ada's $HOME `copy`");
     fs::create_dir(&place)?;
     let own = place.join(format!("workctl{EXE}"));
-    fs::copy(WORKCTL, &own)?;
+    copy_workctl(&own)?;
     let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
     ensure!(shown.contains("Updated the commit hook"), "{shown}");
     shop.stage(&tree, "a/x.txt", "one\n")?;
@@ -907,7 +1237,7 @@ fn the_hook_starts_its_own_copy_then_the_one_on_path_and_else_refuses_for_tasks(
 
     let on_path = shop.root.join("tools");
     fs::create_dir(&on_path)?;
-    fs::copy(WORKCTL, on_path.join(format!("workctl{EXE}")))?;
+    copy_workctl(&on_path.join(format!("workctl{EXE}")))?;
     let path = std::env::split_paths(&plain_path()?)
         .chain([on_path])
         .collect::<Vec<_>>();
