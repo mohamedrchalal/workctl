@@ -13,7 +13,7 @@ use rusqlite::Connection;
 
 use crate::checkout::{LEASE_FILE, LeaseFile, peek_lease_file};
 use crate::db::{open_db_readonly, open_ledger, table_exists, verify_write};
-use crate::gc::{list_worktrees, same_path};
+use crate::gc::same_path;
 use crate::git::{git_common_dir, git_output, hash_bytes, repo_root, run_git};
 use crate::lease::{IdentityArg, LeaseLock};
 use crate::output::say;
@@ -43,8 +43,20 @@ pub fn run(args: &VerifyWriteArgs) -> Result<()> {
         return check(args);
     }
     match task_checkout()? {
-        Some(place) => check(args).with_context(|| format!("commit refused in {place}")),
+        Some(place) => {
+            check(args).with_context(|| format!("commit refused in {place}{}", merge_hint()))
+        }
         None => Ok(()),
+    }
+}
+
+/// A way on for the holder of a task whose merge had a conflict. The files that the other side
+/// brings along are staged as well, and `verify-write` cannot tell them from the holder's.
+fn merge_hint() -> &'static str {
+    if run_git(None, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok() {
+        "; this commit completes a merge, so the files that others changed are checked too: if those are the ones refused, use `git merge --abort` and then `git rebase` onto the same branch"
+    } else {
+        ""
     }
 }
 
@@ -74,7 +86,7 @@ fn task_checkout() -> Result<Option<String>> {
             common_dir.display()
         );
     };
-    let recorded = recorded_task(&ledger, &root).with_context(undecided)?;
+    let recorded = recorded_task(&ledger, &common_dir, &root).with_context(undecided)?;
     let task = match (recorded, lease) {
         (Some(id), _) => id,
         (None, LeaseFile::Present(lease)) => lease.task_id,
@@ -95,12 +107,12 @@ fn undecided() -> &'static str {
 }
 
 /// Finds the task whose recorded checkout or branch is the current one.
-fn recorded_task(ledger: &Connection, root: &Path) -> Result<Option<String>> {
+fn recorded_task(ledger: &Connection, common_dir: &Path, root: &Path) -> Result<Option<String>> {
     if !table_exists(ledger, "tasks")? {
         return Ok(None);
     }
     let branch = checked_out_branch()?;
-    let primary = primary_root(root)?;
+    let primary = primary_root(common_dir)?;
     let mut stmt = ledger.prepare("SELECT id, branch, worktree_path FROM tasks ORDER BY id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -134,9 +146,15 @@ fn same_branch(left: &str, right: &str) -> bool {
     }
 }
 
-fn primary_root(root: &Path) -> Result<PathBuf> {
-    let first = list_worktrees(root)?.into_iter().next();
-    Ok(first.context("Git reported no primary worktree")?.path)
+/// Asks the Git directory, because a commit can name one (`--git-dir`) that Git would not find from
+/// the files that it commits. It is named here too: Git can be told not to look for one itself.
+fn primary_root(common_dir: &Path) -> Result<PathBuf> {
+    let git_dir = format!("--git-dir={}", common_dir.display());
+    let args = [git_dir.as_str(), "worktree", "list", "--porcelain", "-z"];
+    let listed = run_git(Some(common_dir), &args)?;
+    let first = listed.split('\0').next().unwrap_or_default();
+    let path = first.strip_prefix("worktree ");
+    Ok(path.context("Git reported no primary worktree")?.into())
 }
 
 /// The place where Git looks for this clone's `pre-commit` hook.
@@ -144,13 +162,19 @@ struct Place {
     file: PathBuf,
     /// The folder is in this clone's Git directory, so it belongs to nobody else.
     private: bool,
-    /// `core.hooksPath` as it is set, if it is relative. Git then looks in each checkout.
-    relative: Option<String>,
+    /// `core.hooksPath` if it is relative. Git then looks in each checkout.
+    relative: Option<Setting>,
+}
+
+struct Setting {
+    value: String,
+    /// Which configuration it comes from, in Git's words: `local`, `global` and so on.
+    scope: String,
 }
 
 impl Place {
-    fn find(common_dir: &Path, root: &Path) -> Result<Self> {
-        let primary = primary_root(root)?;
+    fn find(common_dir: &Path) -> Result<Self> {
+        let primary = primary_root(common_dir)?;
         let folder = run_git(
             Some(&primary),
             &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
@@ -158,15 +182,27 @@ impl Place {
         let folder = PathBuf::from(folder);
         let setting = git_output(
             Some(&primary),
-            &["config", "--type=path", "--get", "core.hooksPath"],
+            &[
+                "config",
+                "--type=path",
+                "--show-scope",
+                "--get",
+                "core.hooksPath",
+            ],
         )?;
-        let setting = String::from_utf8_lossy(&setting.stdout).trim().to_owned();
-        let given = Path::new(&setting);
-        let relative = !setting.is_empty() && !given.has_root() && !given.is_absolute();
+        let setting = String::from_utf8_lossy(&setting.stdout);
+        let relative = setting
+            .trim()
+            .split_once('\t')
+            .filter(|(_, value)| !Path::new(value).has_root() && !Path::new(value).is_absolute())
+            .map(|(scope, value)| Setting {
+                value: value.to_owned(),
+                scope: scope.to_owned(),
+            });
         Ok(Self {
             private: is_inside(&folder, common_dir),
             file: folder.join("pre-commit"),
-            relative: relative.then_some(setting),
+            relative,
         })
     }
 
@@ -301,7 +337,7 @@ fn quoted_program() -> Result<String> {
 pub fn install(common_dir: &Path, root: &Path) -> Result<()> {
     // Another `init` could write the hook between the look at it and the change.
     let _lock = LeaseLock::acquire(common_dir)?;
-    let place = Place::find(common_dir, root)?;
+    let place = Place::find(common_dir)?;
     let shown = place.file.display();
     let program = quoted_program()?;
     let state = place.state(root)?;
@@ -322,10 +358,27 @@ pub fn install(common_dir: &Path, root: &Path) -> Result<()> {
     }
     if let Some(setting) = &place.relative {
         say!(
-            "It does not run in task checkouts yet: core.hooksPath is `{setting}`, so Git looks for that folder in each checkout. `git config --unset core.hooksPath` makes them all use this one."
+            "It does not run in task checkouts yet: core.hooksPath is `{}`, so Git looks for that folder in each checkout. {}",
+            setting.value,
+            way_to_one_folder(&place, setting)
         )?;
     }
     Ok(())
+}
+
+/// Says how all checkouts get the folder in the Git directory. A setting that other repositories
+/// use too is overridden, not removed.
+fn way_to_one_folder(place: &Place, setting: &Setting) -> String {
+    let folder = place.file.parent().unwrap_or(&place.file).display();
+    match setting.scope.as_str() {
+        "local" => "`git config --unset core.hooksPath` makes them all use this one.".to_owned(),
+        scope @ ("global" | "system") => format!(
+            "The setting is in your {scope} configuration. `git config core.hooksPath \"{folder}\"` overrides it for this clone, so that all its checkouts use this one."
+        ),
+        scope => format!(
+            "The setting comes from the {scope} configuration. Remove it there, or set it to {folder}, so that all checkouts use this one."
+        ),
+    }
 }
 
 /// Says what to do about a hook that workctl must not change.
@@ -339,7 +392,10 @@ fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
             say!(
                 "The commit hook was not installed: {shown} exists already and is not workctl's, so it stays as it is."
             )?;
-            format!("{program} verify-write --hook || exit 1")
+            // Like the installed hook: this copy, or the one on PATH if it is gone.
+            format!(
+                "if [ -x {program} ]; then {program} verify-write --hook; else workctl verify-write --hook; fi || exit 1"
+            )
         } else {
             say!(
                 "The commit hook was not installed: Git looks for hooks in {}, outside this clone's Git directory. That folder may be tracked or shared with other repositories, so workctl writes nothing there.",
@@ -350,13 +406,19 @@ fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
         say!(
             "To check commits in task checkouts, add this line to {shown}, near the top, below a `#!` line if it has one. It is for a shell script:\n  {line}"
         )?;
+        if !place.private {
+            say!(
+                "It needs workctl on PATH. Without it, only commits in a checkout with a lease file are refused, and all others pass unchecked."
+            )?;
+        }
     }
     if file.exists() && file == place.file && !is_executable(&file) {
         say!("Git ignores {shown} until it is executable: `chmod +x` changes that.")?;
     }
     if let Some(setting) = &place.relative {
         say!(
-            "core.hooksPath is `{setting}`, so every checkout has its own copy of that folder. The hook works in a task checkout only if the folder is there."
+            "core.hooksPath is `{}`, so every checkout has its own copy of that folder. The hook works in a task checkout only if the folder is there.",
+            setting.value
         )?;
     }
     Ok(())
@@ -366,7 +428,7 @@ fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
 // @spec WCTL-HOOK-003
 pub fn note_unchecked(common_dir: &Path, root: &Path) -> Result<()> {
     // Hook settings that cannot be read are no reason for `init` to fail.
-    let active = Place::find(common_dir, root).and_then(|place| place.is_active(root));
+    let active = Place::find(common_dir).and_then(|place| place.is_active(root));
     if active.unwrap_or(false) {
         return Ok(());
     }

@@ -43,14 +43,9 @@ function Install-Workctl {
         if (-not (Test-Run 'gh' $arguments)) { throw "workctl installer: could not download $Asset" }
     }
 
-    # The PATH of the user or of the system (machine), as it is stored. Tests name a folder with two
-    # files instead of the registry.
+    # The PATH of the user or of the system (machine), as it is stored. The tests run a copy of this
+    # script that has other classes in place of the registry.
     function Get-StoredPath([string]$Owner) {
-        if ($env:WORKCTL_INSTALLER_PATHS) {
-            $file = Join-Path $env:WORKCTL_INSTALLER_PATHS $Owner
-            if (Test-Path -LiteralPath $file) { return [IO.File]::ReadAllText($file) }
-            return ''
-        }
         $key = if ($Owner -eq 'user') {
             [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
         } else {
@@ -63,10 +58,6 @@ function Install-Workctl {
     }
 
     function Set-StoredUserPath([string]$Value) {
-        if ($env:WORKCTL_INSTALLER_PATHS) {
-            [IO.File]::WriteAllText((Join-Path $env:WORKCTL_INSTALLER_PATHS 'user'), $Value)
-            return
-        }
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
         try {
             $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { 'ExpandString' }
@@ -80,7 +71,6 @@ function Install-Workctl {
     # The registry belongs to the account, whatever USERPROFILE says. With another home directory,
     # as in a test, the installation is not the account's and must not end up in its PATH.
     function Test-OwnHome {
-        if ($env:WORKCTL_INSTALLER_PATHS) { return $true }
         "$env:USERPROFILE".TrimEnd('\') -eq [Environment]::GetFolderPath('UserProfile').TrimEnd('\')
     }
 

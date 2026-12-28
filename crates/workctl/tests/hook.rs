@@ -357,6 +357,66 @@ fn an_agent_that_no_longer_holds_the_task_cannot_commit_in_its_checkout() -> Res
 
 // @spec WCTL-HOOK-002
 #[test]
+fn the_holder_of_a_task_can_rebase_where_a_merge_is_refused() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    shop.stage(&tree, "a/x.txt", "task\n")?;
+    shop.passes(&tree, holder, &[])?;
+    shop.write("a/x.txt", "others\n")?;
+    shop.write("b.txt", "others\n")?;
+    shop.passes(&shop.repo, PERSON, &["-a"])?;
+
+    let git = |args: &[&str]| -> Result<Output> {
+        let mut git = shop.command(&tree, "git")?;
+        Ok(git.args(args).env("WORKCTL_CLAIM", &claim).output()?)
+    };
+    let merge = git(&["merge", "main"])?;
+    ensure!(!merge.status.success(), "{}", shown(&merge));
+    shop.stage(&tree, "a/x.txt", "both\n")?;
+    let parts = ["b.txt", "git merge --abort", "git rebase"];
+    shop.refused(&tree, holder, &[], &parts)?;
+
+    shop.git_in(&tree, &["merge", "--abort"])?;
+    let rebase = git(&["rebase", "main"])?;
+    ensure!(!rebase.status.success(), "{}", shown(&rebase));
+    shop.stage(&tree, "a/x.txt", "both\n")?;
+    let rebase = git(&["rebase", "--continue"])?;
+    ensure!(rebase.status.success(), "{}", shown(&rebase));
+    let changed = shop.git_in(&tree, &["diff", "--name-only", "main...task/app-1"])?;
+    ensure!(changed == "a/x.txt", "{changed}");
+    Ok(())
+}
+
+// @spec WCTL-HOOK-002
+#[test]
+fn a_commit_that_names_its_git_directory_is_told_apart_too() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let files = shop.root.join("files elsewhere");
+    fs::create_dir(&files)?;
+    let from_there = |git_dir: &Path| -> Result<Output> {
+        let mut git = shop.command(&files, "git")?;
+        // The strictest setting: Git then uses only a Git directory that it is told.
+        git.args(["-c", "safe.bareRepository=explicit"])
+            .arg(format!("--git-dir={}", git_dir.display()))
+            .args(["--work-tree=.", "commit", "--allow-empty", "-qm", "far"]);
+        Ok(git.output()?)
+    };
+    let out = from_there(&shop.repo.join(".git"))?;
+    ensure!(
+        out.status.success() && shown(&out).is_empty(),
+        "{}",
+        shown(&out)
+    );
+
+    let own = shop.git_in(&tree, &["rev-parse", "--absolute-git-dir"])?;
+    let out = from_there(Path::new(&own))?;
+    ensure!(!out.status.success() && shown(&out).contains("`APP-1`"));
+    Ok(())
+}
+
+// @spec WCTL-HOOK-002
+#[test]
 fn a_clone_without_a_ledger_gets_none_from_a_commit() -> Result<()> {
     let shop = Shop::bare()?;
     let ledger = shop.repo.join(".git/workctl.db");
@@ -490,6 +550,49 @@ fn a_hook_of_somebody_else_stays_and_works_with_the_line_to_add() -> Result<()> 
     check_that_it_runs(&shop)
 }
 
+// @spec WCTL-HOOK-001
+#[test]
+fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
+    let shop = Shop::bare()?;
+    Shop::own_hook(&shop.hook(), "#!/bin/sh\n")?;
+    let place = shop.root.join("ada's copy");
+    fs::create_dir(&place)?;
+    let own = place.join(format!("workctl{EXE}"));
+    fs::copy(WORKCTL, &own)?;
+    let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    // The hook of somebody else may go on after the line.
+    let hook = format!("#!/bin/sh\n{}\necho went on\n", line_to_add(&shown)?);
+    Shop::own_hook(&shop.hook(), &hook)?;
+    check_that_it_runs(&shop)?;
+
+    let on_path = shop.root.join("tools");
+    fs::rename(&place, &on_path)?;
+    let path = std::env::split_paths(&plain_path()?)
+        .chain([on_path])
+        .collect::<Vec<_>>();
+    let path = std::env::join_paths(path)?;
+    let commit = |dir: &Path| -> Result<Output> {
+        let mut git = shop.command(dir, "git")?;
+        git.args(["commit", "--allow-empty", "-m", "work"]);
+        Ok(git.env("PATH", &path).output()?)
+    };
+    let person = commit(&shop.repo)?;
+    let text = self::shown(&person);
+    ensure!(
+        person.status.success() && text.contains("went on"),
+        "{text}"
+    );
+    let agent = commit(&shop.root.join("wt-app-1"))?;
+    let text = self::shown(&agent);
+    ensure!(
+        !agent.status.success() && text.contains("WORKCTL_CLAIM"),
+        "{text}"
+    );
+
+    // With no copy at all nothing was checked, so no commit is made.
+    shop.refused(&shop.repo, PERSON, &["--allow-empty"], &["workctl"])
+}
+
 /// Claims `APP-1` and sees that commits are checked there and nowhere else.
 fn check_that_it_runs(shop: &Shop) -> Result<()> {
     let add = [
@@ -511,6 +614,70 @@ fn check_that_it_runs(shop: &Shop) -> Result<()> {
     shop.passes(&tree, Some(&claim), &[])?;
     shop.stage(&shop.repo, "b.txt", "person\n")?;
     shop.passes(&shop.repo, PERSON, &[])?;
+    Ok(())
+}
+
+/// Makes `link` lead to a folder. Windows allows everybody to create junctions, but not links.
+fn link_folder(link: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link)?;
+    #[cfg(windows)]
+    {
+        let out = command::at(None, "cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()?;
+        ensure!(out.status.success(), "{}", shown(&out));
+    }
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
+    let shop = Shop::bare()?;
+    let hooks = shop.repo.join(".git/hooks");
+    let shared = shop.root.join("shared hooks");
+    fs::rename(&hooks, &shared)?;
+    link_folder(&hooks, &shared)?;
+    let count = || -> Result<usize> { Ok(fs::read_dir(&shared)?.count()) };
+    let before = count()?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("was not installed"), "{shown}");
+    line_to_add(&shown)?;
+    ensure!(count()? == before && !shared.join("pre-commit").exists());
+
+    // Not even if workctl wrote the hook there, for a clone that has the folder to itself.
+    let other = Shop::bare()?;
+    other.ok(&["init", "--hook"])?;
+    let text = fs::read_to_string(other.hook())?;
+    let hook = shared.join("pre-commit");
+    Shop::own_hook(&hook, &text)?;
+    let program = shop.root.join(format!("another{EXE}"));
+    fs::copy(WORKCTL, &program)?;
+    let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    ensure!(shown.contains("already calls workctl"), "{shown}");
+    ensure!(fs::read_to_string(&hook)? == text);
+    Ok(())
+}
+
+// Creating a link to a file needs a special right on Windows.
+// @spec WCTL-HOOK-001
+#[cfg(unix)]
+#[test]
+fn a_linked_hook_stays_a_link() -> Result<()> {
+    let shop = Shop::bare()?;
+    shop.ok(&["init", "--hook"])?;
+    let shared = shop.root.join("shared hook");
+    fs::rename(shop.hook(), &shared)?;
+    std::os::unix::fs::symlink(&shared, shop.hook())?;
+    let text = fs::read_to_string(&shared)?;
+    let program = shop.root.join("another");
+    fs::copy(WORKCTL, &program)?;
+    let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    ensure!(shown.contains("already calls workctl"), "{shown}");
+    ensure!(fs::symlink_metadata(shop.hook())?.is_symlink());
+    ensure!(fs::read_to_string(&shared)? == text);
     Ok(())
 }
 
@@ -540,6 +707,7 @@ fn a_hook_folder_that_others_share_is_not_written_to() -> Result<()> {
 
     shop.git(&["config", "core.hooksPath", &absolute])?;
     let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("It needs workctl on PATH"), "{shown}");
     let line = line_to_add(&shown)?;
     let hook = shared.join("pre-commit");
     Shop::own_hook(&hook, &format!("#!/bin/sh\n{line}\necho shared\n"))?;
@@ -575,6 +743,31 @@ fn a_configured_folder_inside_the_git_directory_is_used() -> Result<()> {
     shop.git(&["config", "--unset", "core.hooksPath"])?;
     ensure!(!shop.ok(&["init"])?.contains("not checked"));
     Ok(())
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn a_relative_folder_from_the_global_configuration_is_overridden_for_one_clone() -> Result<()> {
+    let shop = Shop::bare()?;
+    // This is the test's own file: `GIT_CONFIG_GLOBAL` names it.
+    let global = shop.root.join("gitconfig");
+    let mut text = fs::read_to_string(&global)?;
+    text.push_str("[core]\n\thooksPath = .git/hooks\n");
+    fs::write(&global, &text)?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(!shown.contains("--unset"), "{shown}");
+    let folder = shown
+        .split("`git config core.hooksPath \"")
+        .nth(1)
+        .and_then(|rest| rest.split_once("\"`"))
+        .with_context(|| format!("no way out: {shown}"))?
+        .0;
+    ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
+
+    shop.git(&["config", "core.hooksPath", folder])?;
+    ensure!(!shop.ok(&["init"])?.contains("not checked"));
+    ensure!(fs::read_to_string(&global)? == text);
+    check_that_it_runs(&shop)
 }
 
 // @spec WCTL-HOOK-001

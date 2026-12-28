@@ -1,8 +1,8 @@
 //! The installers, run against a release made of local files.
 //!
 //! Each run gets a home directory of its own. The Windows installer runs as a copy in which the
-//! names that lead to the registry are replaced, and gets a folder with two files instead. So the
-//! real `PATH` and profile stay out of reach even if the script is wrong.
+//! names that lead to the registry are replaced by classes that use a folder with a few files. So
+//! the real `PATH` and profile stay out of reach even if the script is wrong.
 
 #[path = "support/command.rs"]
 mod command;
@@ -318,20 +318,70 @@ mod windows {
         Bench::new(version, "windows-x86_64.exe", &fs::read(WORKCTL)?)
     }
 
+    /// Stands in for the registry: one file for each stored `PATH`, and a list of all changes.
+    const FAKES: &str = r"
+class FakeKey {
+    [string]$File
+    FakeKey([string]$File) { $this.File = $File }
+    [object] GetValue([string]$Name, [object]$Default, [string]$Options) {
+        if (-not [IO.File]::Exists($this.File)) { return $Default }
+        return [IO.File]::ReadAllText($this.File)
+    }
+    [string[]] GetValueNames() { return @('Path') | Where-Object { [IO.File]::Exists($this.File) } }
+    [string] GetValueKind([string]$Name) { return 'String' }
+    [void] SetValue([string]$Name, [string]$Value, [string]$Kind) {
+        [IO.File]::WriteAllText($this.File, $Value)
+        [FakeRegistry]::Changed($Name + ' as ' + $Kind)
+    }
+    [void] Close() {}
+}
+class FakeHive {
+    [string]$Owner
+    FakeHive([string]$Owner) { $this.Owner = $Owner }
+    [FakeKey] OpenSubKey([string]$Name) { return [FakeKey]::new('STORED\' + $this.Owner) }
+    [FakeKey] OpenSubKey([string]$Name, [bool]$Writable) { return $this.OpenSubKey($Name) }
+}
+class FakeRegistry {
+    static [FakeHive]$CurrentUser = [FakeHive]::new('user')
+    static [FakeHive]$LocalMachine = [FakeHive]::new('machine')
+    static [void] Changed([string]$What) { [IO.File]::AppendAllText('STORED\changes', $What + ';') }
+    static [void] SetVariable([string]$Name, [object]$Value, [string]$Owner) {
+        [FakeRegistry]::Changed('announced')
+    }
+}
+";
+
+    fn replace(script: &str, name: &str, other: &str) -> Result<String> {
+        ensure!(
+            script.contains(name),
+            "`{name}` is not in the installer any more"
+        );
+        Ok(script.replace(name, other))
+    }
+
     /// Copies the installer without its access to the registry. A variable that a script ignores
     /// protects nothing, and the real `PATH` belongs to the person who runs the tests.
-    fn without_registry(bench: &Bench) -> Result<PathBuf> {
+    fn without_registry(user: &User) -> Result<PathBuf> {
         let mut script = fs::read_to_string(installer("install.ps1"))?;
-        for name in [
-            "[Microsoft.Win32.Registry]",
-            "[Environment]::SetEnvironmentVariable",
+        for (name, fake) in [
+            ("[Microsoft.Win32.Registry]", "[FakeRegistry]"),
+            (
+                "[Environment]::SetEnvironmentVariable",
+                "[FakeRegistry]::SetVariable",
+            ),
         ] {
-            ensure!(
-                script.contains(name),
-                "`{name}` is not in the installer any more"
-            );
-            script = script.replace(name, "[Workctl.NotInTests]");
+            script = replace(&script, name, fake)?;
         }
+        if let Some(home) = &user.account {
+            // The variable and the account can spell the same folder differently.
+            let home = format!(r"'{}\'", home.to_string_lossy().to_ascii_uppercase());
+            script = replace(
+                &script,
+                "[Environment]::GetFolderPath('UserProfile')",
+                &home,
+            )?;
+        }
+        script.insert_str(0, &FAKES.replace("STORED", &user.stored.to_string_lossy()));
         let lower = script.to_lowercase();
         for way in [
             "win32",
@@ -341,13 +391,14 @@ mod windows {
             "setx",
             "reg.exe",
             "reg add",
+            "registry::",
         ] {
             ensure!(
                 !lower.contains(way),
                 "`{way}` could reach the real registry"
             );
         }
-        let copy = bench.root.join("install.ps1");
+        let copy = user.stored.join("install.ps1");
         fs::write(&copy, script)?;
         Ok(copy)
     }
@@ -367,6 +418,9 @@ mod windows {
         bench: &'a Bench,
         shell: &'a str,
         home: PathBuf,
+        /// The home directory of the account, which owns the stored `PATH`. `None` stands for the
+        /// real one of the person who runs the tests.
+        account: Option<PathBuf>,
         stored: PathBuf,
     }
 
@@ -377,6 +431,7 @@ mod windows {
             let user = Self {
                 bench,
                 shell,
+                account: Some(home.clone()),
                 home,
                 stored,
             };
@@ -392,6 +447,11 @@ mod windows {
             Ok(fs::read_to_string(self.stored.join("user"))?)
         }
 
+        /// Everything that was written to the registry, in order.
+        fn changes(&self) -> String {
+            fs::read_to_string(self.stored.join("changes")).unwrap_or_default()
+        }
+
         fn bin(&self) -> String {
             let bin = self.home.join(r".workctl\bin");
             bin.to_string_lossy().into_owned()
@@ -401,7 +461,7 @@ mod windows {
             // The documented way: the text of the script, not the file.
             let line = format!(
                 "Get-Content -Raw -LiteralPath '{}' | Invoke-Expression",
-                without_registry(self.bench)?.display()
+                without_registry(self)?.display()
             );
             Ok(command::at(Some(&self.bench.root), self.shell)
                 .args(["-NoProfile", "-NonInteractive", "-Command", &line])
@@ -409,7 +469,6 @@ mod windows {
                 .env("USERPROFILE", &self.home)
                 .env("LOCALAPPDATA", self.home.join("local"))
                 .env("APPDATA", self.home.join("roaming"))
-                .env("WORKCTL_INSTALLER_PATHS", &self.stored)
                 .env("WORKCTL_RELEASE_URL", self.bench.url())
                 .envs(envs.iter().copied())
                 .output()?)
@@ -434,6 +493,8 @@ mod windows {
             user.install(&[])?;
             let bin = user.bin();
             ensure!(user.user_path()? == format!("{bin};{rest}"));
+            let changes = user.changes();
+            ensure!(changes == "Path as String;announced;", "{changes}");
 
             let user = User::new(&bench, shell, "back")?;
             let again = r"%USERPROFILE%\.WORKCTL\bin\";
@@ -451,10 +512,13 @@ mod windows {
             user.store("user", &already)?;
             user.install(&[])?;
             ensure!(user.user_path()? == already);
+            ensure!(user.changes().is_empty(), "{}", user.changes());
 
             let user = User::new(&bench, shell, "empty")?;
             user.install(&[])?;
             ensure!(user.user_path()? == user.bin());
+            let changes = user.changes();
+            ensure!(changes == "Path as ExpandString;announced;", "{changes}");
 
             let user = User::new(&bench, shell, "untouched")?;
             user.store("user", rest)?;
@@ -465,6 +529,31 @@ mod windows {
             let refusal = self::shown(&out).replace(['\r', '\n'], "");
             ensure!(refusal.contains("exists already"), "{refusal}");
             ensure!(user.user_path()? == rest);
+        }
+        Ok(())
+    }
+
+    /// A substitute home directory does not change whose registry it is. This once put folders of
+    /// a test into the `PATH` of a person.
+    // @spec WCTL-SETUP-006
+    #[test]
+    fn an_installation_for_another_home_directory_leaves_the_path_of_the_account_alone()
+    -> Result<()> {
+        let bench = bench()?;
+        for shell in shells()? {
+            let other = bench.folder("home of the account")?;
+            for (name, account) in [("fake", None), ("other", Some(other))] {
+                let user = User {
+                    account,
+                    ..User::new(&bench, shell, name)?
+                };
+                user.store("user", r"C:\one")?;
+                let shown = user.install(&[])?;
+                ensure!(user.changes().is_empty(), "{}", user.changes());
+                ensure!(user.user_path()? == r"C:\one");
+                let advice = format!("Add {} to your PATH", user.bin());
+                ensure!(shown.contains(&advice), "{shown}");
+            }
         }
         Ok(())
     }
