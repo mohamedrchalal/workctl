@@ -1356,6 +1356,52 @@ fn a_paused_sequence_needs_recovery() -> Result<()> {
     Ok(())
 }
 
+/// Git keeps both in the same folder, and `git rebase --abort` does not end a `git am`.
+// @spec WCTL-REC-001, WCTL-REC-002
+#[test]
+fn stopped_patches_are_not_taken_for_a_rebase() -> Result<()> {
+    for operation in ["git am", "rebase"] {
+        let lab = Lab::new()?;
+        lab.add("DEMO-1", "demo/**")?;
+        lab.claim("DEMO-1", "agent-a", T0)?;
+        let tree = lab.tree("DEMO-1");
+        let commit = |text: &str| -> Result<String> {
+            write(&tree.join("demo/greeting.txt"), text.as_bytes())?;
+            git(&tree, &["add", "demo"])?;
+            git(&tree, &["commit", "-qm", text])
+        };
+        git(&tree, &["switch", "-qc", "side"])?;
+        commit("theirs")?;
+        let patches = lab.root.join("patches").to_string_lossy().into_owned();
+        let patch = git(&tree, &["format-patch", "-1", "-o", &patches])?;
+        git(&tree, &["switch", "-q", "task/demo-1"])?;
+        commit("ours")?;
+        let args = if operation == "rebase" {
+            ["rebase", "--apply", "side"]
+        } else {
+            ["am", "--quiet", &patch]
+        };
+        let run = |args: &[&str]| command::at(Some(&tree), "git").args(args).output();
+        let out = run(&args)?;
+        ensure!(!out.status.success(), "{out:?}");
+
+        let doc = lab.inspect("DEMO-1")?;
+        ensure!(doc["checkout"]["operation"] == operation, "{doc:#}");
+        if operation == "git am" {
+            let error = lab
+                .at(LATER)
+                .refused(&["claim", "DEMO-1", "--agent", "agent-b"])?;
+            ensure!(error.contains("a git am in progress"), "{error}");
+            let refused = run(&["rebase", "--abort"])?;
+            ensure!(!refused.status.success(), "{refused:?}");
+        }
+        let name = operation.trim_start_matches("git ");
+        git(&tree, &[name, "--abort"])?;
+        ensure!(lab.inspect("DEMO-1")?["checkout"]["operation"].is_null());
+    }
+    Ok(())
+}
+
 // @spec WCTL-REC-002
 #[test]
 fn reopened_work_with_leftovers_and_a_merge_in_progress_also_need_recovery() -> Result<()> {

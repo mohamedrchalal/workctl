@@ -8,14 +8,14 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations, RepoLayout,
+    AMBIGUOUS_BRANCH, ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations, RepoLayout,
 };
 use crate::db::{
     TaskRecord, describe_stale_fence, evaluate_in_ledger, last_holder, list_tasks, now_epoch_secs,
     open_ledger, read_ledger,
 };
 use crate::doctor::lease_file_standing;
-use crate::git::{git_common_dir, repo_root};
+use crate::git::{git_common_dir, repo_root, show_path};
 use crate::lease::{ClaimOutcome, LeaseLock, SCHEMA_VERSION, Transfer, print_outcome, transfer};
 use crate::output::{self, say};
 use crate::readiness::{
@@ -200,6 +200,13 @@ fn report_checkout(layout: &RepoLayout, task: &TaskRecord, checkout: &Checkout) 
     }
 }
 
+/// Whether the branches are what somebody has to repair. That says nothing about the checkout.
+fn has_ambiguous_branch(blockers: &[ReadinessBlocker]) -> bool {
+    blockers.iter().any(
+        |blocker| matches!(blocker, ReadinessBlocker::Recovery { code, .. } if code == AMBIGUOUS_BRANCH),
+    )
+}
+
 fn suggest(
     task: &TaskRecord,
     verdict: &TaskReadiness,
@@ -235,6 +242,13 @@ fn suggest(
             command: argv(&["workctl", "config"]),
         };
     }
+    if has_ambiguous_branch(&verdict.blockers) {
+        return SuggestedAction {
+            code: "separate_branches",
+            detail: "Follow the steps in the blocker, then inspect the task again.".to_owned(),
+            command: argv(&["workctl", "recover", id]),
+        };
+    }
     if let ([ReadinessBlocker::Recovery { .. }], Some(found)) =
         (verdict.blockers.as_slice(), &checkout.unrecorded)
     {
@@ -245,7 +259,7 @@ fn suggest(
             .map_or_else(String::new, |path| {
                 format!(
                     " and move or remove its checkout at `{}`, which is in the way as well",
-                    path.display()
+                    show_path(path)
                 )
             });
         return SuggestedAction {
@@ -422,7 +436,8 @@ pub fn format_text(report: &Inspection) -> Result<String> {
         .head
         .as_deref()
         .map_or_else(|| "-".to_owned(), |oid| oid.chars().take(12).collect());
-    if checkout.status == CheckoutStatus::Absent {
+    let none = checkout.observed_path.is_none() && has_ambiguous_branch(&report.blockers);
+    if checkout.status == CheckoutStatus::Absent || none {
         writeln!(out, "  checkout:   none")?;
     } else {
         writeln!(

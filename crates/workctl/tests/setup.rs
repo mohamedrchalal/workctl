@@ -139,6 +139,13 @@ fn init_shows_a_path_with_one_kind_of_separator() -> Result<()> {
     ] {
         ensure!(shown.contains(&message), "`{message}` missing: {shown}");
     }
+    // Nobody can open a folder as the lock file.
+    let lock = place.dir.join(".git/workctl-lease.lock");
+    fs::remove_file(&lock)?;
+    fs::create_dir(&lock)?;
+    for args in [&["init"][..], &["init", "--hook"]] {
+        place.refused(args, "/shop/.git/workctl-lease.lock")?;
+    }
     Ok(())
 }
 

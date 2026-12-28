@@ -116,7 +116,7 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
         // `git switch` would refuse in the middle of one.
         let start = match operation_at(&root)? {
             Some(name) if name != "bisect" => {
-                format!("end the {name} with `git {name} --abort`, start again")
+                format!("end the {name} with {}, start again", abort(name))
             }
             _ => "start".to_owned(),
         };
@@ -141,9 +141,9 @@ fn explain_unpinned(why: anyhow::Error, id: &str) -> anyhow::Error {
 
 /// Says why a detached HEAD is no place for work on a task that is not in review.
 ///
-/// `git switch` refuses to leave a merge, cherry-pick or revert. `--quit` would let it, and keep
-/// what is staged. But it forgets the other commits of a cherry-pick of several, and leaves those
-/// behind that were copied already.
+/// `git switch` refuses to leave a merge, `git am`, cherry-pick or revert. `--quit` would let it, and
+/// keep what is staged. But it forgets the other commits of a cherry-pick of several, and leaves
+/// those behind that were copied already.
 // @spec WCTL-HOOK-002
 fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
     let id = &task.id;
@@ -153,7 +153,8 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
             "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
         }
         Some(name) => format!(
-            "keep a copy of the files that you resolved, end the {name} with `git {name} --abort`, go back with `git switch {branch}` and repeat the {name} there"
+            "keep a copy of the files that you resolved, end the {name} with {}, go back with `git switch {branch}` and repeat the {name} there",
+            abort(name)
         ),
         None => format!("go back with `git switch {branch}`, which keeps your staged changes"),
     };
@@ -169,6 +170,12 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
             next_step(task)
         )
     })
+}
+
+/// The command that ends an operation. The name of `git am` starts with `git` already.
+fn abort(operation: &str) -> String {
+    let command = operation.strip_prefix("git ").unwrap_or(operation);
+    format!("`git {command} --abort`")
 }
 
 /// Keeps everybody else out of a review while it is live. Before that, a candidate can be prepared

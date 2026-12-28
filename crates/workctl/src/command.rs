@@ -89,6 +89,19 @@ mod tests {
         }
     }
 
+    // @spec WCTL-SELF-002
+    #[test]
+    fn letter_case_does_not_hide_a_session_variable() {
+        for (name, expected) in [
+            ("workctl_Claim", true),
+            ("Git_Dir", true),
+            ("GITHUB_ACTIONS", false),
+            ("PATH", false),
+        ] {
+            assert_eq!(names_session(OsStr::new(name)), expected, "{name}");
+        }
+    }
+
     /// A process cannot safely change its own environment, so this test starts itself again with
     /// variables that a claimed task, a review or a hook would set.
     // @spec WCTL-SELF-002

@@ -789,6 +789,19 @@ fn the_way_back_from_a_cherry_pick_or_revert_works() -> Result<()> {
         }
     }
 
+    // Git stores a stopped `git am` like a rebase, but `git rebase --abort` does not end it.
+    let patches = shop.root.join("patches").to_string_lossy().into_owned();
+    let patch = shop.git_in(&tree, &["format-patch", "-1", "-o", &patches, "HEAD~1"])?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    conflict(&["am", "-q", &patch])?;
+    let back = ["`git am --abort`", "`git switch task/app-1`"];
+    shop.refused(&tree, holder, &["--allow-empty"], &back)?;
+    conflict(&["rebase", "--abort"])?;
+    conflict(&["switch", "task/app-1"])?;
+    shop.git_in(&tree, &["am", "--abort"])?;
+    shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    ensure!(shop.head(&tree)? == start);
+
     // A rebase that started on a detached HEAD does not say to which branch it belongs.
     shop.git_in(&tree, &["switch", "-q", "--detach"])?;
     conflict(&["rebase", "-q", "--exec", "false", "HEAD~1"])?;
@@ -826,6 +839,15 @@ fn a_detached_commit_without_the_submission_is_refused() -> Result<()> {
     let end_first = [&parts[..], &["`git cherry-pick --abort`"]].concat();
     shop.refused(&tree, PERSON, &[], &end_first)?;
     shop.git_in(&tree, &["cherry-pick", "--abort"])?;
+    let patches = shop.root.join("patches").to_string_lossy().into_owned();
+    let patch = ["format-patch", "-1", "-o", &patches, "task/app-1"];
+    let patch = shop.git_in(&tree, &patch)?;
+    let mut mail = shop.command(&tree, "git")?;
+    let mail = mail.args(["am", "-q", &patch]).output()?;
+    ensure!(!mail.status.success(), "no conflict: {}", shown(&mail));
+    let end_first = [&parts[..], &["end the git am with `git am --abort`"]].concat();
+    shop.refused(&tree, PERSON, &["--allow-empty"], &end_first)?;
+    shop.git_in(&tree, &["am", "--abort"])?;
     shop.git_in(&tree, &["switch", "-q", "--detach", &submission])?;
     shop.merge_by_hand(&tree, "main")?;
     shop.passes(&tree, PERSON, &[])?;

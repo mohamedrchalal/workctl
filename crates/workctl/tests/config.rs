@@ -930,6 +930,34 @@ fn a_refusal_for_lack_of_trust_keeps_an_earlier_receipt() -> Result<()> {
     Ok(())
 }
 
+/// Somebody can stop the command at any time. The review is claimed by then, so nothing else may
+/// run before its identity is out. Git writes each call into the file that gets the output.
+// @spec WCTL-INT-008, WCTL-TRUST-001
+#[test]
+fn a_review_identity_is_printed_before_the_look_at_the_approval() -> Result<()> {
+    let shop = Shop::with(&format!("{GENERIC}checks = [[\"lint\", \"unit\"]]\n"))?;
+    shop.add("CART-1", "src/**", false)?;
+    let tree = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    let log = shop.root.join("output.log");
+    let output = fs::File::options().create(true).append(true).open(&log)?;
+    let status = command::at(Some(&tree), WORKCTL)
+        .args(["integrate", "claim", "CART-1", "--agent", "rita"])
+        .env("PATH", &shop.path)
+        .env("WORKCTL_FIXTURE_NOW", T0.to_string())
+        .env("GIT_TRACE", &log)
+        .stdout(output)
+        .status()?;
+    let shown = fs::read_to_string(&log)?;
+    ensure!(status.success(), "{shown}");
+    let (before, after) = shown.split_once("WORKCTL_REVIEW=").context("identity")?;
+    ensure!(before.contains("trace: "), "{shown}");
+    let (look, note) = after.split_once("\nnote: ").context("note")?;
+    ensure!(look.contains("trace: "), "{shown}");
+    ensure!(note.contains("`workctl trust`"), "{shown}");
+    ensure!(!note.contains("trace: "), "{shown}");
+    Ok(())
+}
+
 /// A merge that changes the checks ends their approval. Everybody who comes across that is told,
 /// and nobody has to prepare another candidate to find out.
 // @spec WCTL-TRUST-001, WCTL-TRUST-003, WCTL-CFG-003
@@ -981,6 +1009,11 @@ fn changed_checks_are_announced_before_the_next_verification() -> Result<()> {
     let claimed = reviewer.ok(&claim)?;
     ensure!(lines(&claimed, APPROVE) == 1, "{claimed}");
     ensure!(lines(&claimed, "WORKCTL_REVIEW=") == 1, "{claimed}");
+    let last = claimed.lines().last().unwrap_or_default();
+    ensure!(
+        last.starts_with("note: ") && last.contains(APPROVE),
+        "{claimed}"
+    );
     ensure!(shop.checks_status()? == "untrusted", "a line approved them");
     ensure!(shop.logged() == ran, "a line ran a command");
 

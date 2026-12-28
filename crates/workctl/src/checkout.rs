@@ -15,7 +15,9 @@ use serde::Serialize;
 use crate::command;
 use crate::db::TaskRecord;
 use crate::gc::{WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, same_path};
-use crate::git::{checked_git_output, complete_git_output, git_output, hash_bytes, run_git};
+use crate::git::{
+    checked_git_output, complete_git_output, git_output, hash_bytes, run_git, show_path,
+};
 use crate::lease::WorktreeLease;
 use crate::readiness::is_active_task_claim;
 use crate::rules::{self, Rules};
@@ -24,6 +26,9 @@ use crate::rules::{self, Rules};
 pub const LEASE_FILE: &str = ".worktree-lease.json";
 /// Partially written lease, renamed over [`LEASE_FILE`] once complete.
 pub const LEASE_TEMP_FILE: &str = ".worktree-lease.json.tmp";
+
+/// Code of the problem that several branches of a task are one to the disk.
+pub const AMBIGUOUS_BRANCH: &str = "ambiguous_branch";
 
 /// Longest accepted task ID. Keeps worktree paths usable on Windows.
 const MAX_ID_LEN: usize = 100;
@@ -464,7 +469,7 @@ impl RepoLayout {
                 unusable(format!(
                     "worktree_path `{}` leaves the file system from `{}`",
                     config.worktree_path,
-                    self.primary_root.display()
+                    show_path(&self.primary_root)
                 ))
             })
     }
@@ -511,7 +516,7 @@ impl RepoLayout {
         let note = self.note_path(&id.to_lowercase());
         fs::create_dir_all(self.common_dir.join("workctl-provision"))?;
         let text = path.to_str().context("worktree path is not valid UTF-8")?;
-        fs::write(&note, text).with_context(|| format!("failed to write {}", note.display()))
+        fs::write(&note, text).with_context(|| format!("failed to write {}", show_path(&note)))
     }
 
     /// Drops the note once the ledger records the checkout. A leftover note does no harm.
@@ -1000,7 +1005,7 @@ fn explain_mix_up(similar: &[(&str, &str)], full: &str) -> Problem {
         short_name(full)
     ));
     step("5. Look at the task again".to_owned());
-    Problem::new("ambiguous_branch", lines.join("\n"))
+    Problem::new(AMBIGUOUS_BRANCH, lines.join("\n"))
 }
 
 /// Makes names equal that a file system without letter case could take for the same one. Going
@@ -1267,15 +1272,20 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
     ))
 }
 
-/// Returns the merge, rebase, cherry-pick, revert or bisect that the checkout at `root` is in.
+/// Returns the merge, rebase, `git am`, cherry-pick, revert or bisect that the checkout at `root` is
+/// in.
 // @spec WCTL-HOOK-002
 pub fn operation_at(root: &Path) -> Result<Option<&'static str>> {
     let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
     Ok(operation_in_progress(Path::new(&git_dir)))
 }
 
+/// `git am` uses the same folder as `git rebase --apply`, and only a file in it tells them apart. The
+/// name has two words because messages say "a git am in progress".
+// @spec WCTL-REC-001
 fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     [
+        ("rebase-apply/applying", "git am"),
         ("rebase-merge", "rebase"),
         ("rebase-apply", "rebase"),
         ("MERGE_HEAD", "merge"),
@@ -1364,7 +1374,7 @@ fn read_note(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", show_path(path))),
     }
 }
 

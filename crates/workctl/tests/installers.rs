@@ -8,6 +8,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/program.rs"]
+mod program;
 
 use std::ffi::OsString;
 use std::fmt::Write;
@@ -82,14 +84,17 @@ impl Bench {
     }
 }
 
+/// Puts a script in place that can be started at once.
 fn script(path: &Path, text: &str) -> Result<()> {
-    fs::write(path, text)?;
+    let draft = path.with_extension("draft");
+    fs::write(&draft, text)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
     }
-    Ok(())
+    program::copy(&draft, path)?;
+    Ok(fs::remove_file(draft)?)
 }
 
 fn installer(name: &str) -> PathBuf {

@@ -58,7 +58,7 @@ Installing:
 
 ### Added
 
-- `workctl init --hook` installs a `pre-commit` hook that runs `verify-write` in task checkouts and lets all other commits pass. It never changes a hook that somebody else wrote. `git commit --no-verify` skips it, as any hook, and Git does not run it for a merge without conflicts. A refusal on a detached HEAD says how to get back to the task's branch, also in the middle of a merge, cherry-pick or revert.
+- `workctl init --hook` installs a `pre-commit` hook that runs `verify-write` in task checkouts and lets all other commits pass. It never changes a hook that somebody else wrote. `git commit --no-verify` skips it, as any hook, and Git does not run it for a merge without conflicts. A refusal on a detached HEAD says how to get back to the task's branch, also in the middle of a merge, `git am`, cherry-pick or revert.
 - An integrator can commit a merge candidate in the task's checkout, on a detached HEAD, while the hook is installed.
 - `claim`, `ready`, `explain`, `summary` and `doctor` warn about overlap with work that waits for a review. It blocks nothing.
 - Reviews by an agent who held the task are marked as self-reviews. The setting `self_review = false` refuses them. Agents are compared by the names they give.

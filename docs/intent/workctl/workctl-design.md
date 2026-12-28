@@ -21,7 +21,7 @@ A command that finds something it cannot vouch for refuses and says what it foun
 | --- | --- | --- |
 | `integrate verify`, `integrate publish`: a path outside the task's scope | `verify --allow-out-of-scope "<REASON>"` | `integration_verify_started`, `integration_verified`: `out_of_scope` |
 | `integrate verify`, `integrate publish`: a protected file without `--hotspot` | none | |
-| `finish`: uncommitted changes, or a merge, rebase, cherry-pick, revert or bisect in progress | `--allow-dirty` | `task_finished`: `uncommitted`, `operation` |
+| `finish`: uncommitted changes, or a merge, rebase, `git am`, cherry-pick, revert or bisect in progress | `--allow-dirty` | `task_finished`: `uncommitted`, `operation` |
 | `finish`: the commit is already in the target | `--allow-empty` | `task_finished`: `empty` |
 | `finish`: the checkout cannot be read, is another one than recorded, or was moved | none | |
 | `reopen`: someone else's live review | `--force --reason "<TEXT>"` | `task_reopened`: `forced`, `reviewer`, `review_fence` |
@@ -180,7 +180,7 @@ A holder whose lease expired without being taken over can still renew it, but re
 | Checkout | `finish` |
 | --- | --- |
 | Clean, or only lease files and ignored files | goes on |
-| Changes, or a merge, rebase, cherry-pick, revert or bisect in progress | refuses and lists them; `--allow-dirty` |
+| Changes, or a merge, rebase, `git am`, cherry-pick, revert or bisect in progress | refuses and lists them; `--allow-dirty` |
 | Removed with `git worktree remove` | goes on, because nothing is uncommitted |
 | Deleted, and Git still has it registered | goes on and says that a moved folder could hold changes |
 | Missing together with the folder that contained it | refuses, because a drive may not be connected |
@@ -236,7 +236,7 @@ SQLite can make its own update atomic. It cannot include Git or the filesystem i
 
 A first claim can also meet a `task/<id>` branch that workctl never recorded. If it has no commits that the target lacks, it is what an interrupted claim leaves behind, and the claim goes on. If it has, somebody made them, and they would become part of the submission. The evaluator then reports `unrecorded_branch`, and `--adopt-branch` accepts it. `--adopt-branch` does not accept uncommitted work: such a checkout must be committed or cleaned by hand first.
 
-On Windows and macOS, `Task/app-1` and `task/app-1` are one file in Git's directory and can still be two entries in its packed list. workctl asks the disk whether it tells the two apart and then treats them as one branch. If both exist with commits that would get lost, it stops with `ambiguous_branch`. The blocker's `detail` has the reason on its first line and the commands that keep the commits on the lines below, so that every surface shows both without rules of its own.
+On Windows and macOS, `Task/app-1` and `task/app-1` are one file in Git's directory and can still be two entries in its packed list. workctl asks the disk whether it tells the two apart and then treats them as one branch. If both exist with commits that would get lost, it stops with `ambiguous_branch`. The blocker's `detail` has the reason on its first line and the commands that keep the commits on the lines below, so that every surface shows both without rules of its own. Only the suggested action of `recover` has one, because its usual advice is about the checkout, and there the branches are the problem.
 
 When step 5 fails without a crash, the previous lease file is put back. When two operators present the same fence, the lock orders them. The second finds a newer fence and gets a stale-state error.
 

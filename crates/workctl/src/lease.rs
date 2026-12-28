@@ -21,7 +21,7 @@ use crate::db::{
     new_claim_secret, now_epoch_secs, open_ledger,
 };
 use crate::fixture::{FaultPoint, fault};
-use crate::git::{git_common_dir, provision_worktree, repo_root};
+use crate::git::{git_common_dir, provision_worktree, repo_root, show_path};
 use crate::output::{self, say};
 use crate::readiness::{
     ReadinessWarning, TaskReadiness, format_claim_rejection, format_warning_line,
@@ -179,7 +179,7 @@ pub struct LeaseLock {
 
 impl LeaseLock {
     /// Waits for the lock. The operating system releases it if the holder dies.
-    // @spec WCTL-LEASE-002, WCTL-REC-003
+    // @spec WCTL-LEASE-002, WCTL-REC-003, WCTL-OUT-003
     pub fn acquire(common_dir: &Path) -> Result<Self> {
         let path = common_dir.join("workctl-lease.lock");
         let file = OpenOptions::new()
@@ -188,7 +188,7 @@ impl LeaseLock {
             .write(true)
             .truncate(false)
             .open(&path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
+            .with_context(|| format!("failed to open {}", show_path(&path)))?;
         let started = Instant::now();
         loop {
             match file.try_lock() {
@@ -251,7 +251,7 @@ fn replace_file(root: &Path, bytes: &[u8], injectable: bool) -> Result<()> {
     let temp = root.join(LEASE_TEMP_FILE);
     match fs::remove_file(&temp) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| format!("failed to replace {}", temp.display()));
+            return Err(error).with_context(|| format!("failed to replace {}", show_path(&temp)));
         }
         _ => {}
     }
@@ -259,7 +259,7 @@ fn replace_file(root: &Path, bytes: &[u8], injectable: bool) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(&temp)
-        .with_context(|| format!("failed to create {}", temp.display()))?;
+        .with_context(|| format!("failed to create {}", show_path(&temp)))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -476,7 +476,7 @@ pub fn run_heartbeat(args: &HeartbeatArgs) -> Result<()> {
 }
 
 /// Prints the only copy of the claim identity, and the warnings.
-// @spec WCTL-LEASE-004, WCTL-OUT-002, WCTL-READY-004
+// @spec WCTL-LEASE-004, WCTL-OUT-002, WCTL-OUT-003, WCTL-READY-004
 pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool) -> Result<()> {
     let lease = &outcome.lease;
     let text = if json {
@@ -502,7 +502,7 @@ pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool)
             lease.agent,
             lease.fence_token,
             lease.branch,
-            outcome.worktree_path.display(),
+            show_path(&outcome.worktree_path),
             outcome.lease_expires_at,
             outcome.identity
         );

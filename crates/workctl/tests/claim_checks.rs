@@ -6,6 +6,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/program.rs"]
+mod program;
 #[path = "support/review.rs"]
 mod review;
 
@@ -151,14 +153,15 @@ impl Desk {
     fn commit_on_checkout(&self, subject: &str) -> Result<()> {
         let hooks = self.root.join("fixture-hooks");
         fs::create_dir(&hooks)?;
-        let hook = hooks.join("post-checkout");
+        let draft = hooks.join("draft");
         let script = format!("#!/bin/sh\ngit commit -q --allow-empty -m '{subject}'\n");
-        fs::write(&hook, script)?;
+        fs::write(&draft, script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
         }
+        program::copy(&draft, &hooks.join("post-checkout"))?;
         let place = hooks.to_string_lossy().into_owned();
         git(&self.repo, &["config", "--local", "core.hooksPath", &place])?;
         Ok(())
@@ -579,6 +582,21 @@ fn check_mix_up(shown: &str, branches: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+/// There is no checkout to fix here, so `recover` sends nobody to one.
+fn check_mix_up_advice(desk: &Desk) -> Result<()> {
+    let action = &desk.json(&["recover", "APP-1", "--json"])?["suggested_action"];
+    ensure!(
+        action["code"] == "separate_branches"
+            && action["command"] == json!(["workctl", "recover", "APP-1"]),
+        "{action:#}"
+    );
+    let shown = desk.ok(&["recover", "APP-1"])?;
+    ensure!(shown.contains("  checkout:   none\n"), "{shown}");
+    ensure!(!shown.contains("Fix the checkout"), "{shown}");
+    ensure!(shown.ends_with("  workctl recover APP-1\n"), "{shown}");
+    Ok(())
+}
+
 /// Nobody can say which of the two the claim would hide or continue. Whoever follows the advice
 /// loses neither, although Git can take one branch for the other when it renames or deletes them.
 // @spec WCTL-LEASE-007
@@ -627,6 +645,7 @@ fn two_branches_that_the_disk_would_mix_up_stop_a_claim() -> Result<()> {
             check_mix_up(&desk.ok(&args)?, &[(first, &precious), (second, &other)])
                 .with_context(|| format!("{case}: {look}"))?;
         }
+        check_mix_up_advice(&desk).with_context(|| case.clone())?;
         ensure!(!desk.tree("APP-1").exists(), "{case}");
 
         ensure!(advice.len() == 4, "{case}: {advice:?}");
@@ -923,6 +942,25 @@ fn adopting_a_branch_accepts_no_other_blocker() -> Result<()> {
     ensure!(errors.contains("unrecorded_branch"), "{errors}");
     ensure!(desk.ledger()? == before);
     ensure!(fs::read(tree.join("base.txt"))? == b"unfinished\n");
+    Ok(())
+}
+
+/// Older versions recorded paths with both kinds of separators, and such a checkout stays in use.
+// @spec WCTL-OUT-003
+#[cfg(windows)]
+#[test]
+fn a_checkout_recorded_with_mixed_separators_is_shown_with_one() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    desk.ok(&["claim", "APP-1", "--agent", "ada"])?;
+    let parent = desk.root.to_string_lossy().replace('\\', "/");
+    Connection::open(desk.repo.join(".git/workctl.db"))?.execute(
+        "UPDATE tasks SET worktree_path = ?1 WHERE id = 'APP-1'",
+        [format!("{parent}\\wt-app-1")],
+    )?;
+    let shown = desk.ok_at(LATER, &["claim", "APP-1", "--agent", "bob"])?;
+    let place = format!("worktree={parent}/wt-app-1,");
+    ensure!(shown.contains(&place), "`{place}` missing: {shown}");
     Ok(())
 }
 
