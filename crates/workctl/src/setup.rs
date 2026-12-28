@@ -1,4 +1,5 @@
-//! First-time setup: the repository, its first commit and the ignore rule for lease files.
+//! First-time setup: the repository, its first commit, the ignore rule for lease files and, if asked
+//! for, the commit hook.
 //!
 //! Nothing here stages, commits or edits a file that belongs to the user. A repository is created
 //! only after someone said yes, and the first commit is empty.
@@ -17,6 +18,7 @@ use crate::git::{
     checked_git_output, git_common_dir, git_output, in_repository, repo_root, run_git,
     run_git_with_input,
 };
+use crate::hook;
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
 use crate::rules;
@@ -36,14 +38,14 @@ pub struct InitArgs {
     /// nobody can answer.
     #[arg(long, default_value_t = false)]
     create_repo: bool,
-    /// Install a `pre-commit` hook that checks commits in task checkouts.
-    #[expect(dead_code, reason = "HARD-SETUP implements WCTL-HOOK-001 with it")]
-    #[arg(long, default_value_t = false, hide = true)]
+    /// Install a `pre-commit` hook that checks commits in task checkouts and lets all others pass.
+    #[arg(long, default_value_t = false)]
     hook: bool,
 }
 
 /// Runs `workctl init`.
 // @spec WCTL-CFG-004, WCTL-SETUP-001, WCTL-SETUP-002, WCTL-SETUP-003, WCTL-SETUP-004
+// @spec WCTL-HOOK-001, WCTL-HOOK-003
 pub fn run(args: &InitArgs) -> Result<()> {
     let target = args.target.as_deref();
     require_repository(target, args.create_repo)?;
@@ -66,14 +68,18 @@ pub fn run(args: &InitArgs) -> Result<()> {
     } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none() {
         note_missing_target(&root)?;
     }
-    Ok(())
+    if args.hook {
+        hook::install(&common_dir, &root)
+    } else {
+        hook::note_unchecked(&common_dir, &root)
+    }
 }
 
 /// Makes sure that the current directory is in a repository, and creates one if the user agrees.
 // @spec WCTL-SETUP-001
 fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
     if in_repository()? {
-        return Ok(());
+        return if create { require_top() } else { Ok(()) };
     }
     let branch = target.unwrap_or(DEFAULT_TARGET);
     check_branch_name(branch).map_err(|why| anyhow::anyhow!("--target {why}"))?;
@@ -101,6 +107,19 @@ fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
     Ok(())
 }
 
+/// Refuses to set up a surrounding repository for someone who asked for a new one here.
+// @spec WCTL-SETUP-008
+fn require_top() -> Result<()> {
+    // Empty at the top. Git resolves links and letter case itself.
+    let below = run_git(None, &["rev-parse", "--show-prefix"])?;
+    ensure!(
+        below.is_empty(),
+        "this folder is inside the Git repository `{}`, so no repository was created; `workctl init` without --create-repo sets up that one",
+        repo_root()?.display()
+    );
+    Ok(())
+}
+
 /// Returns `true` if no branch, tag or remote branch has a commit.
 fn has_no_commits(root: &Path) -> Result<bool> {
     Ok(run_git(Some(root), &["rev-list", "--max-count=1", "--all"])?.is_empty())
@@ -108,8 +127,8 @@ fn has_no_commits(root: &Path) -> Result<bool> {
 
 /// Gives a repository without any commit an empty first one, and returns the branch it is on.
 ///
-/// It is made from the empty tree, so staged and untracked files stay exactly as they are and no
-/// hook runs.
+/// It is made from the empty tree, so staged and untracked files stay exactly as they are. The hooks
+/// of `git commit` do not run. A `reference-transaction` hook does, as for every new branch.
 // @spec WCTL-SETUP-002
 fn first_commit(common_dir: &Path, root: &Path, target: Option<&str>) -> Result<Option<String>> {
     // Two agents can start at the same moment.

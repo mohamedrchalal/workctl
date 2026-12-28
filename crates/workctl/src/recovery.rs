@@ -235,6 +235,34 @@ fn suggest(
             command: argv(&["workctl", "config"]),
         };
     }
+    if let ([ReadinessBlocker::Recovery { .. }], Some(_)) =
+        (verdict.blockers.as_slice(), &checkout.unrecorded)
+    {
+        return SuggestedAction {
+            code: "adopt_branch",
+            detail: format!(
+                "Look at the commits on `{}` first. If they belong to this task, claim it with them. If not, rename the branch.",
+                checkout.expected_branch
+            ),
+            command: argv(&[
+                "workctl",
+                "claim",
+                id,
+                "--agent",
+                "<AGENT>",
+                "--adopt-branch",
+            ]),
+        };
+    }
+    if checkout.status == CheckoutStatus::Dirty && checkout.unrecorded.is_some() {
+        return SuggestedAction {
+            code: "fix_checkout",
+            detail:
+                "Commit or remove the changes by hand, then inspect it again. Its branch also has commits that nobody has accepted, so workctl will not hand it over."
+                    .to_owned(),
+            command: Vec::new(),
+        };
+    }
     if checkout.status == CheckoutStatus::Unsafe
         && verdict.status == ReadinessStatus::RecoveryRequired
     {
@@ -309,6 +337,8 @@ pub fn resume(conn: &mut Connection, request: ResumeRequest<'_>) -> Result<Claim
             root: checkout.verified_root()?,
             branch: &checkout.expected_branch,
             observed: &checkout,
+            adopted: &[],
+            warnings: verdict.warnings,
             event: "task_recovered",
             detail: serde_json::json!({
                 "previous_agent": previous_agent,
