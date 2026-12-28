@@ -24,7 +24,7 @@ Claiming and adding:
 
 - **`claim` refuses an expired or reopened task whose checkout has unfinished work.** It used to take it over silently.
 - **`claim` refuses an existing directory that is not the task's own worktree.** It used to accept any directory.
-- **`claim` refuses an existing `task/<id>` branch with commits that workctl has no record of.** `--adopt-branch` accepts them.
+- **`claim` refuses an existing `task/<id>` branch with commits that workctl has no record of.** `--adopt-branch` accepts them. Where the disk ignores letter case, as on Windows, it also refuses if two branches differ from that name at most in letter case, such as `Task/<id>` and `task/<id>`, and one would hide commits of the other. That blocker is `ambiguous_branch`, and the message lists the steps that keep every commit.
 - **`add` refuses scopes** that start with a slash or a drive, contain `..`, point into `.git`, or use braces. Such scopes on tasks added earlier keep working as far as they can be understood.
 - **Letter case no longer separates tasks.** `Docs/**` and `docs/**` overlap, and `Package.json` is protected if `package.json` is. The scope check of a commit still needs the exact spelling.
 - **Task IDs** may contain only letters, digits, `-`, `_` and single `.` characters, must start with a letter or digit, and may not differ only by case.
@@ -58,7 +58,7 @@ Installing:
 
 ### Added
 
-- `workctl init --hook` installs a `pre-commit` hook that runs `verify-write` in task checkouts and lets all other commits pass. It never changes a hook that somebody else wrote. `git commit --no-verify` skips it, as any hook.
+- `workctl init --hook` installs a `pre-commit` hook that runs `verify-write` in task checkouts and lets all other commits pass. It never changes a hook that somebody else wrote. `git commit --no-verify` skips it, as any hook, and Git does not run it for a merge without conflicts. A refusal on a detached HEAD says how to get back to the task's branch, also in the middle of a merge, cherry-pick or revert.
 - An integrator can commit a merge candidate in the task's checkout, on a detached HEAD, while the hook is installed.
 - `claim`, `ready`, `explain`, `summary` and `doctor` warn about overlap with work that waits for a review. It blocks nothing.
 - Reviews by an agent who held the task are marked as self-reviews. The setting `self_review = false` refuses them. Agents are compared by the names they give.
@@ -78,7 +78,7 @@ Installing:
 - A `generic` profile for repositories without Rust. Neither Cargo nor `just` needs to be installed.
 - `workctl init --target <BRANCH>` chooses the branch that work is published to.
 - `workctl config` shows the settings in force and their origin. `--check` validates a file before you commit it, and `--json` has a `schema_version`.
-- `workctl trust` reviews, approves and withdraws the checks that a repository supplies. They never run before that.
+- `workctl trust` reviews, approves and withdraws the checks that a repository supplies. They never run before that. A merge that changes them ends the approval, and `integrate publish`, `integrate claim` and `summary` then say so.
 - A `config` blocker in `ready --all`, `explain`, `recover` and the dashboard, a `config` line in `summary` and a `config` section in `doctor` when the configuration is unusable.
 
 ### Fixed
@@ -96,7 +96,7 @@ Installing:
 - Git's replacement objects and grafts no longer influence what workctl reads, so they cannot hide a change from a review.
 - Checks and builds that workctl starts no longer inherit the claim or review identity.
 - `add` with an ID that exists showed a database error. It now says that the task exists.
-- On Windows, `claim` printed checkout paths with both `/` and `\`. New checkouts are recorded with `/`.
+- On Windows, `claim` and `init` printed paths with both `/` and `\`. They now use `/`, and new checkouts are recorded that way.
 - `integrate heartbeat` and `integrate release` printed nothing. They now confirm what they did.
 - `scripts/workctl` was not executable after a clone on Linux or macOS.
 - `exec-build -- npm` and other `.cmd` or `.bat` tools could not be started on Windows without their ending.

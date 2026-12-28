@@ -4,18 +4,18 @@ This page says what has run where, which gaps the first review found, and what h
 
 ## Verdict
 
-**Not ready for a portable release.** workctl has never been compiled or run on macOS or on arm64. CI has never run on any system, so all evidence comes from one Windows machine and from a container on it. And the tests of a release build fail at the commit below.
+**Not ready for a portable release.** workctl has never been compiled or run on macOS or on arm64. CI has never run on any system, so all evidence comes from one Windows machine and from a container on it.
 
-| Platform | Evidence at `b2e2f1e`, on 2026-12-28 |
+| Platform | Evidence at `c76f74d`, on 2026-12-28 |
 |---|---|
-| Windows 11 x86_64, Git 2.51.1 | Debug build: 356 of 356 tests pass. Release build: 246 pass and 2 fail. Formatting, clippy, `spec-check` and the recovery demo pass |
-| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 355 of 355 tests pass. Release build: 245 pass and 2 fail. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Windows 11 x86_64, Git 2.51.1 | Debug build: 376 of 376 tests pass. Release build: 268 of 268. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 375 of 375 tests pass. Release build: 267 of 267. Formatting, clippy, `spec-check` and the recovery demo pass |
 | Linux on a machine of its own, other distributions, arm64 | None |
 | macOS | None |
 
-Both used Rust 1.100. A later commit has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
+Both used Rust 1.100. `c76f74d` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
 
-**The two failures** are `an_agent_that_no_longer_holds_the_task_cannot_commit_in_its_checkout` and `an_integrator_can_commit_a_candidate_before_and_during_the_review` in `tests/hook.rs`. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire. A release build ignores that variable on purpose, so the lease does not expire. The fault is in the tests, and both pass in a debug build. CI also runs the release tests, so it would fail.
+Until `c76f74d`, two tests in `tests/hook.rs` failed in a release build. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire, and a release build ignores that variable on purpose. Now they change the time in their own ledger, and both run completely in either build.
 
 A release build runs fewer tests, because many need the clock or the fault points. `claim_checks.rs`, `config.rs`, `handoff.rs` and `recovery.rs` are left out completely, and most of `update.rs` (G6).
 
@@ -23,7 +23,7 @@ A release build runs fewer tests, because many need the clock or the fault point
 
 Branch `milestone-2-portable-config` at `a9d7e99`, on 2026-12-21, on Windows only. Three things blocked a release then. G1 and G2 are fixed. The third was that workctl had run on no other system.
 
-Later, at `8a7dd4f` on Windows, 151 of 151 tests passed normally, behind a junction, under an 8.3 short name, in a Unicode temp folder and with `core.autocrlf=true`. These variations have not been repeated for `b2e2f1e`.
+Later, at `8a7dd4f` on Windows, 151 of 151 tests passed normally, behind a junction, under an 8.3 short name, in a Unicode temp folder and with `core.autocrlf=true`. These variations have not been repeated since.
 
 The runs below are from `a9d7e99`. They used Git 2.51.1, Rust 1.100, two build jobs, `--locked --offline`, and temporary repositories.
 
@@ -99,9 +99,9 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 **G4 (fixed). `exec-build -- npm …` cannot work on Windows.** `exec-build -- lint` failed with `program not found` while `exec-build -- lint.cmd` worked. A configured check finds the same tool by its bare name. `exec-build` starts the name directly (`git.rs`, `spawn_inherited_with_env`) and does not use the lookup in `checks.rs`.
 
-**G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs`, which came after `b2e2f1e`, starts both launchers with arguments that contain spaces, without an installed copy, and from outside a repository. It passed on Windows and in the Linux container at `91a6b1c`.
+**G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs` starts it with arguments that contain spaces, without an installed copy, from outside a repository, and in a checkout that Git cannot read. On Windows it does the same with `scripts/workctl.cmd` as well. On Linux it uses the script as Git checked it out, so a wrong mode would fail.
 
-**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `b2e2f1e` on Linux, 247 tests run instead of 355, and two of them fail for the reason given under [Verdict](#verdict). A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
+**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `c76f74d` on Linux, 267 tests run instead of 375, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
 
 **G7 (tested). Recovery while another program holds the lease file open.** On Windows, `recover --resume` stopped with `Access is denied`. The owner stayed the same, the work survived, and the same command succeeded once the file was closed. This is safe, and has a test now. A `heartbeat` was unaffected.
 
@@ -117,7 +117,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 ## Test plan
 
-"Done" means that it ran on the systems named, at `b2e2f1e` unless the row names another commit.
+"Done" means that it ran on the systems named, at `c76f74d`.
 
 | # | Priority | Test to add or run | Closes | Where | Passes when |
 |---|---|---|---|---|---|
@@ -127,9 +127,9 @@ The fix treats any message from Git during an inspection as an incomplete answer
 | 4 | P1, done on Windows and Linux | Release smoke test without fault points: claim, commit, finish, trust, verify, publish, recover inspection | G6 | macOS is left | `tests/release_smoke.rs` passes with `cargo test --release` |
 | 5 | P1, done on Windows | `recover --resume` while the lease file is held open without delete sharing | G7 | Windows | Fails without a change of owner; the repeat succeeds |
 | 6 | P2, open for `.cmd` arguments | Add tests for special characters in `.cmd` arguments. The log fixture and the protected names in another case are done | G8, G9, G10 | Windows | The suite passes with a Unicode temp folder |
-| 7 | P0, all but the release tests done | Compile, clippy, full tests, recovery demo and release tests on Linux | G3 | Fix the two tests in `tests/hook.rs`, then repeat, also on a hosted runner | 0 failures, and `a_linked_lease_file_is_never_followed` is listed as run |
+| 7 | P0, done in a local container | Compile, clippy, full tests, recovery demo and release tests on Linux | G3 | A hosted runner is left | 0 failures, and `a_linked_lease_file_is_never_followed` is listed as run |
 | 8 | P0 | The same on macOS, plus step 1 with composed and decomposed accents | G1, G3 | A Mac or a hosted runner | 0 failures |
-| 9 | P1, done on Windows and Linux at `91a6b1c` | Launcher test: arguments with spaces, exit code, missing binary | G5 | macOS is left | `tests/own_repository.rs` passes. On Unix it starts the launcher without `chmod` |
+| 9 | P1, done on Windows and Linux | Launcher test: arguments with spaces, exit code, missing binary, unreadable checkout | G5 | macOS is left | `tests/own_repository.rs` passes. On Unix it starts the launcher without `chmod` |
 | 10 | P1 | Full tests with Rust 1.89 and with the oldest Git to be supported | G13 | Linux is enough at first | 0 failures, and the README states both versions |
 | 11 | P2 | Unix only: check program without the executable bit, check ended by a signal, worktree path that is not UTF-8 | G11 | Linux | Clear refusal, no ownership change |
 
@@ -142,6 +142,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -j 2 -- -D warnings
 cargo test --locked --no-fail-fast -j 2
 cargo test --locked --release --no-fail-fast -j 2
+cargo run --locked -- spec-check
 cargo run --locked --example recovery_demo
 ```
 
