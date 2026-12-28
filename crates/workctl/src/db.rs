@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::config::DbConfig;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -78,11 +79,36 @@ pub fn now_epoch_secs() -> Result<i64> {
     i64::try_from(dur.as_secs()).context("epoch timestamp overflowed i64")
 }
 
+/// Returns the format number of a ledger. 0 means that it is new, or older than the number.
+fn ledger_format(conn: &Connection) -> Result<i64> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .context("the ledger's format number cannot be read")
+}
+
+/// Refuses a ledger that a newer version wrote. This version would miss the rules behind columns
+/// that it does not know.
+// @spec WCTL-VER-002
+fn check_format(conn: &Connection) -> Result<()> {
+    let found = ledger_format(conn)?;
+    ensure!(
+        found <= LEDGER_FORMAT,
+        "this repository's ledger has format {found}, but this copy of workctl supports format {LEDGER_FORMAT} at most; run `workctl update`"
+    );
+    Ok(())
+}
+
 /// Opens `<git-common-dir>/workctl.db` configured for WAL concurrency.
+///
+/// Nothing is written before the format is known, not even the journal mode. SQLite also copies the
+/// log into the ledger when the last connection closes, so that waits until the ledger is accepted.
+// @spec WCTL-VER-002
 pub fn open_db(git_common_dir: &Path) -> Result<Connection> {
     let db_path = git_common_dir.join("workctl.db");
     let conn = Connection::open(&db_path)
         .with_context(|| format!("failed to open {}", db_path.display()))?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    check_format(&conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA busy_timeout = 5000;
@@ -92,8 +118,9 @@ pub fn open_db(git_common_dir: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Opens `<git-common-dir>/workctl.db` in strictly read-only mode if it already exists.
-// @spec WCTL-GC-001
+/// Opens `<git-common-dir>/workctl.db` in strictly read-only mode if it already exists. An older
+/// ledger is read as it is.
+// @spec WCTL-GC-001, WCTL-VER-002, WCTL-VER-003
 pub fn open_db_readonly(git_common_dir: &Path) -> Result<Option<Connection>> {
     let db_path = git_common_dir.join("workctl.db");
     if !db_path.exists() {
@@ -106,15 +133,38 @@ pub fn open_db_readonly(git_common_dir: &Path) -> Result<Option<Connection>> {
          PRAGMA query_only = ON;",
     )
     .context("failed to configure SQLite read-only pragmas")?;
+    check_format(&conn)?;
     Ok(Some(conn))
 }
 
 /// Opens this clone's ledger for a command that may write, and creates or upgrades its tables.
 pub fn open_ledger() -> Result<Connection> {
     let conn = open_db(&git_common_dir()?)?;
-    init_schema(&conn)?;
-    integration::init_schema(&conn)?;
+    upgrade(&conn)?;
     Ok(conn)
+}
+
+/// Brings a new or older ledger to this version's format, completely or not at all.
+///
+/// A column can be new without a new format number, so a ledger with the current number is looked at
+/// as well. That takes no write lock unless something is missing.
+// @spec WCTL-VER-003
+fn upgrade(conn: &Connection) -> Result<()> {
+    if ledger_format(conn)? == LEDGER_FORMAT {
+        return create_tables(conn);
+    }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    // Another process may have upgraded the ledger while this one waited for the write lock.
+    check_format(&tx)?;
+    create_tables(&tx)?;
+    tx.pragma_update(None, "user_version", LEDGER_FORMAT)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn create_tables(conn: &Connection) -> Result<()> {
+    init_schema(conn)?;
+    integration::init_schema(conn)
 }
 
 /// Opens this clone's ledger for a command that only reads. The ledger must exist.
@@ -180,18 +230,28 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )
 }
 
-/// Upgrades a table written by an older version. Older binaries ignore the new columns.
-// @spec WCTL-LEASE-004, WCTL-CFG-006
+/// Upgrades a table written by an older version, in the caller's transaction if there is one.
+// @spec WCTL-LEASE-004, WCTL-CFG-006, WCTL-VER-003
 pub fn add_missing_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     if missing_columns(conn, table, columns)?.is_empty() {
         return Ok(());
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    // Another process may have upgraded the ledger while this one waited for the write lock.
-    for (name, kind) in missing_columns(&tx, table, columns)? {
-        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
+    if !conn.is_autocommit() {
+        return add_columns(conn, table, columns);
     }
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    check_format(&tx)?;
+    add_columns(&tx, table, columns)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Adds what is still missing. Another process may have added it while this one waited for the
+/// write lock.
+fn add_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    for (name, kind) in missing_columns(conn, table, columns)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
+    }
     Ok(())
 }
 
@@ -555,6 +615,21 @@ fn check_identity(conn: &Connection, task: &TaskRecord, identity: &ClaimIdentity
     identity.check(task, stored.as_deref())
 }
 
+/// Returns what stops the holder of an expired lease from going on, or nothing while the lease is
+/// live. Another task may have been claimed since it ran out, so only an answer from inside the
+/// transaction that acts on it counts.
+// @spec WCTL-LEASE-005, WCTL-HAND-003
+pub(super) fn blockers_since_expiry(
+    conn: &Connection,
+    task: &TaskRecord,
+    now: i64,
+) -> Result<Vec<ReadinessBlocker>> {
+    if is_active_task_claim(task, now) {
+        return Ok(Vec::new());
+    }
+    Ok(evaluate_in_ledger(conn, &task.id, None, now)?.blockers)
+}
+
 /// Extends a lease by the length it was claimed with, for the caller that holds it.
 // @spec WCTL-LEASE-004, WCTL-LEASE-005, WCTL-CFG-006
 pub fn heartbeat_task(
@@ -567,15 +642,11 @@ pub fn heartbeat_task(
     let now = now_epoch_secs()?;
     let task = held_task(&tx, "heartbeat", id, agent, identity)?;
     let expires_at = now + claim_rules(&tx, &task)?.lease_secs;
-    if !is_active_task_claim(&task, now) {
-        // Another task may have been claimed since this lease ran out.
-        let verdict = evaluate_in_ledger(&tx, id, None, now)?;
-        if let Some(blocker) = verdict.blockers.first() {
-            bail!(
-                "the lease on `{id}` expired and can no longer be renewed: {}",
-                format_blocker_line(blocker)
-            );
-        }
+    if let Some(blocker) = blockers_since_expiry(&tx, &task, now)?.first() {
+        bail!(
+            "the lease on `{id}` expired and can no longer be renewed: {}",
+            format_blocker_line(blocker)
+        );
     }
     tx.execute(
         "UPDATE tasks SET lease_expires_at = ?1, updated_at = ?2 WHERE id = ?3",
@@ -737,6 +808,11 @@ fn decode_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
     })
 }
 
+/// Appends to the history in the transaction of the change that it describes.
+///
+/// A command can run for a long time after it opened the ledger, such as a verification. If a newer
+/// version upgraded the ledger meanwhile, this fails and the transaction changes nothing.
+// @spec WCTL-VER-002
 pub(super) fn append_event(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -746,10 +822,77 @@ pub(super) fn append_event(
     payload: &str,
     now: i64,
 ) -> Result<()> {
+    check_format(tx)?;
     tx.execute(
         "INSERT INTO events (task_id, event_type, agent, fence_token, payload, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![task_id, event_type, agent, fence_token, payload, now],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = stmt.query_map([table], |row| row.get(0))?;
+        Ok(names.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // @spec WCTL-VER-003
+    #[test]
+    fn an_upgrade_that_fails_leaves_the_old_ledger() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        create_tables(&conn)?;
+        // The review table cannot be upgraded, because a view has its name.
+        conn.execute_batch(
+            "ALTER TABLE tasks DROP COLUMN claim_rules;
+             DROP TABLE integration_leases;
+             CREATE VIEW integration_leases AS SELECT id AS task_id FROM tasks;",
+        )?;
+        assert!(upgrade(&conn).is_err());
+        assert!(!columns(&conn, "tasks")?.contains(&"claim_rules".to_owned()));
+        assert_eq!(ledger_format(&conn)?, 0);
+
+        conn.execute_batch("DROP VIEW integration_leases")?;
+        upgrade(&conn)?;
+        assert!(columns(&conn, "tasks")?.contains(&"claim_rules".to_owned()));
+        assert_eq!(ledger_format(&conn)?, LEDGER_FORMAT);
+        Ok(())
+    }
+
+    // @spec WCTL-VER-003
+    #[test]
+    fn a_column_without_a_new_number_is_added_too() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        upgrade(&conn)?;
+        conn.execute_batch("ALTER TABLE integration_leases DROP COLUMN review_token")?;
+        upgrade(&conn)?;
+        assert!(columns(&conn, "integration_leases")?.contains(&"review_token".to_owned()));
+        Ok(())
+    }
+
+    // @spec WCTL-VER-002
+    #[test]
+    fn a_connection_from_before_an_upgrade_can_no_longer_write() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        upgrade(&conn)?;
+        let spec = |id: &str| NewTaskSpec {
+            id: id.to_owned(),
+            segment: "s".to_owned(),
+            title: "t".to_owned(),
+            scope_paths: vec!["a/**".to_owned()],
+            depends_on: Vec::new(),
+            allow_hotspot: false,
+        };
+        add_task(&mut conn, &spec("T-1"))?;
+        conn.pragma_update(None, "user_version", LEDGER_FORMAT + 1)?;
+        assert!(add_task(&mut conn, &spec("T-2")).is_err());
+        assert!(fetch_task(&conn, "T-2")?.is_none());
+        assert!(upgrade(&conn).is_err());
+        assert_eq!(ledger_format(&conn)?, LEDGER_FORMAT + 1);
+        Ok(())
+    }
 }

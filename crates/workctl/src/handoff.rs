@@ -1,12 +1,29 @@
 //! `finish` and `reopen`, and the commit that a submission is pinned to.
 
-use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
 
-use crate::db::{TaskRecord, append_event, fetch_task, held_task, now_epoch_secs, open_ledger};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::json;
+
+use crate::checkout::{ChangedFile, Checkout, CheckoutStatus, RepoLayout};
+use crate::db::{
+    TaskRecord, append_event, blockers_since_expiry, fetch_task, held_task, list_tasks,
+    now_epoch_secs, open_ledger,
+};
+use crate::git::{current_branch, repo_root, run_git};
+use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
 use crate::lease::{ClaimIdentity, IdentityArg};
 use crate::output::say;
+use crate::readiness::{
+    OpenIntegrationLease, format_blocker_line, live_integration_for_task,
+    load_open_integration_leases,
+};
+use crate::rules;
 
 #[derive(Debug, clap::Args)]
 pub struct FinishArgs {
@@ -21,12 +38,10 @@ pub struct FinishArgs {
     #[command(flatten)]
     identity: IdentityArg,
     /// Submit although the checkout has uncommitted changes. The event records what was left out.
-    #[expect(dead_code, reason = "HARD-LEDGER implements WCTL-HAND-001 with it")]
-    #[arg(long, default_value_t = false, hide = true)]
+    #[arg(long, default_value_t = false)]
     allow_dirty: bool,
     /// Submit although the target branch already contains the commit, for work that needs none.
-    #[expect(dead_code, reason = "HARD-LEDGER implements WCTL-HAND-002 with it")]
-    #[arg(long, default_value_t = false, hide = true)]
+    #[arg(long, default_value_t = false)]
     allow_empty: bool,
 }
 
@@ -38,10 +53,8 @@ pub struct ReopenArgs {
     #[arg(long, default_value = "")]
     reason: String,
     /// Reopen although someone else is reviewing the task. Needs a reason.
-    #[expect(dead_code, reason = "HARD-LEDGER implements WCTL-HAND-004 with it")]
-    #[arg(long, default_value_t = false, hide = true)]
+    #[arg(long, default_value_t = false)]
     force: bool,
-    #[expect(dead_code, reason = "HARD-LEDGER implements WCTL-HAND-004 with it")]
     #[command(flatten)]
     review: ReviewArg,
 }
@@ -49,20 +62,18 @@ pub struct ReopenArgs {
 /// Runs `workctl finish`.
 pub fn run_finish(args: &FinishArgs) -> Result<()> {
     let identity = args.identity.read()?;
-    finish_task(
-        &mut open_ledger()?,
-        &args.id,
-        &args.agent,
-        &identity,
-        &args.summary,
-    )?;
-    say!("Marked {} as in_review", args.id)
+    let left = finish_task(&mut open_ledger()?, args, &identity)?;
+    say!("Marked {} as in_review", args.id)?;
+    if let Some(left) = left {
+        say!("Not part of the submission:{}", left.describe()?)?;
+    }
+    Ok(())
 }
 
 /// Runs `workctl reopen`.
 pub fn run_reopen(args: &ReopenArgs) -> Result<()> {
     let (id, reason) = (&args.id, &args.reason);
-    reopen_task(&mut open_ledger()?, id, reason)?;
+    reopen_task(&mut open_ledger()?, args)?;
     if reason.trim().is_empty() {
         say!("Reopened {id} to ready")
     } else {
@@ -157,48 +168,289 @@ fn observe_legacy_submission(
     Ok(())
 }
 
-/// Transitions a claimed task to `in_review`, pinning the submitted branch and commit.
+/// Work in the task's checkout that the submitted commit does not contain.
+#[derive(Debug)]
+struct Unfinished {
+    place: String,
+    files: Vec<ChangedFile>,
+    operation: Option<&'static str>,
+}
+
+impl Unfinished {
+    /// Lists everything, one entry per line. Escaping keeps control characters in a file name from
+    /// reaching the terminal.
+    fn describe(&self) -> Result<String> {
+        let mut out = String::new();
+        for file in &self.files {
+            let kinds: Vec<&str> = file.changes.iter().map(|kind| kind.as_str()).collect();
+            write!(
+                out,
+                "\n  - {} ({})",
+                file.path.escape_debug(),
+                kinds.join(", ")
+            )?;
+        }
+        if let Some(operation) = self.operation {
+            write!(out, "\n  - a {operation} in progress")?;
+        }
+        Ok(out)
+    }
+}
+
+/// Inspects the task's checkout. Returns `None` if there is nothing that a commit could still add,
+/// and fails if nobody can say.
+// @spec WCTL-HAND-001
+fn unfinished_work(conn: &Connection, task: &TaskRecord) -> Result<Option<Unfinished>> {
+    let here = repo_root()?;
+    let layout = RepoLayout::discover(&here, conn)?;
+    let checkout = layout.inspect(task, &list_tasks(conn)?);
+    let known = match checkout.status {
+        CheckoutStatus::Absent | CheckoutStatus::Clean => return Ok(None),
+        CheckoutStatus::Dirty => true,
+        CheckoutStatus::Unsafe if was_removed(&checkout)? => return Ok(None),
+        CheckoutStatus::Unsafe => is_detached_for_now(&checkout)?,
+    };
+    ensure!(
+        known,
+        "cannot finish `{}`, because its checkout cannot be checked for uncommitted work: {}. No option skips this",
+        task.id,
+        checkout
+            .problem
+            .as_ref()
+            .map_or("unknown state", |problem| problem.detail.as_str())
+    );
+    Ok(Some(Unfinished {
+        place: checkout
+            .expected_path
+            .as_deref()
+            .map_or_else(String::new, |path| layout.display(path)),
+        files: checkout.files(),
+        operation: checkout.operation,
+    }))
+}
+
+/// Tells a deleted checkout, which Git may still have registered, from one that is out of reach.
+/// A missing parent folder can be a drive that is not connected, and a caller whose own checkout is
+/// on the task's branch moved the folder by hand.
+// @spec WCTL-HAND-001
+fn was_removed(checkout: &Checkout) -> Result<bool> {
+    let missing = checkout
+        .problem
+        .as_ref()
+        .is_some_and(|problem| problem.code == "missing_checkout");
+    let parent_exists = checkout
+        .expected_path
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(Path::is_dir);
+    Ok(missing && parent_exists && current_branch()? != checkout.expected_branch)
+}
+
+/// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
+/// branch, this is still the task's checkout, with an operation in progress.
+// @spec WCTL-HAND-001
+fn is_detached_for_now(checkout: &Checkout) -> Result<bool> {
+    let (Some("rebase" | "bisect"), Some(root)) =
+        (checkout.operation, checkout.observed_path.as_deref())
+    else {
+        return Ok(false);
+    };
+    if checkout
+        .problem
+        .as_ref()
+        .is_none_or(|problem| problem.code != "detached_head")
+    {
+        return Ok(false);
+    }
+    for (note, prefix) in [
+        ("rebase-merge/head-name", "refs/heads/"),
+        ("rebase-apply/head-name", "refs/heads/"),
+        ("BISECT_START", ""),
+    ] {
+        let args = ["rev-parse", "--path-format=absolute", "--git-path", note];
+        if let Ok(text) = fs::read_to_string(run_git(Some(root), &args)?) {
+            let branch = text.trim().strip_prefix(prefix);
+            return Ok(branch == Some(checkout.expected_branch.as_str()));
+        }
+    }
+    Ok(false)
+}
+
+/// Loads the task for its holder, who may finish it after the lease expired only if nothing is in
+/// the way now.
+// @spec WCTL-HAND-003, WCTL-LEASE-004, WCTL-LEASE-005
+fn finishable(
+    conn: &Connection,
+    args: &FinishArgs,
+    identity: &ClaimIdentity,
+    now: i64,
+) -> Result<TaskRecord> {
+    let id = &args.id;
+    let task = held_task(conn, "finish", id, &args.agent, identity)?;
+    let blockers = blockers_since_expiry(conn, &task, now)?;
+    if !blockers.is_empty() {
+        let lines: Vec<String> = blockers.iter().map(format_blocker_line).collect();
+        bail!(
+            "the lease on `{id}` expired and it can no longer be finished:\n  - {}\nThe task stays claimed. Try again when nothing blocks it, or run `workctl recover {id}` to see its state",
+            lines.join("\n  - ")
+        );
+    }
+    Ok(task)
+}
+
+/// Returns the target branch if it contains the commit already. Without a target branch there is
+/// nothing to compare with.
+// @spec WCTL-HAND-002
+fn landed_in(conn: &Connection, oid: &str) -> Result<Option<String>> {
+    let target = rules::target(Some(conn))?;
+    let Some(tip) = rules::target_tip(&repo_root()?, &target)? else {
+        return Ok(None);
+    };
+    Ok(is_ancestor(oid, &tip)?.then_some(target.branch))
+}
+
+/// Transitions a claimed task to `in_review`, pinning the submitted branch and commit. Returns the
+/// work that `--allow-dirty` left out of it.
+///
+/// The checkout is inspected before the transaction, because Git can take long and every other
+/// agent would wait. A file that is written after the inspection is therefore not noticed, as if it
+/// had been written after `finish`. A commit in between is noticed, and everything else is decided
+/// inside the transaction: who holds the task, what blocks it, and what the target branch contains.
 // @spec WCTL-INT-001, WCTL-INT-004, WCTL-LEASE-004
+// @spec WCTL-HAND-001, WCTL-HAND-002, WCTL-HAND-003
 fn finish_task(
     conn: &mut Connection,
-    id: &str,
-    agent: &str,
+    args: &FinishArgs,
     identity: &ClaimIdentity,
-    summary: &str,
-) -> Result<()> {
-    let now = now_epoch_secs()?;
+) -> Result<Option<Unfinished>> {
+    let id = &args.id;
+    // Somebody else's checkout is not inspected for a caller who does not hold the task.
+    let task = finishable(conn, args, identity, now_epoch_secs()?)?;
+    let inspected_oid = task_branch_oid(&task)?;
+    let unfinished = unfinished_work(conn, &task)?;
+    if let Some(left) = unfinished.as_ref().filter(|_| !args.allow_dirty) {
+        bail!(
+            "`{id}` has work in `{}` that is not committed:{}\nCommit it and finish again, or pass --allow-dirty to submit without it",
+            left.place,
+            left.describe()?
+        );
+    }
+
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = held_task(&tx, "finish", id, agent, identity)?;
+    let now = now_epoch_secs()?;
+    let task = finishable(&tx, args, identity, now)?;
     let submitted_oid = task_branch_oid(&task)?;
+    ensure!(
+        submitted_oid == inspected_oid,
+        "the branch of `{id}` moved while its checkout was being inspected; nothing was submitted, run the same command again"
+    );
+    let landed = landed_in(&tx, &submitted_oid)?;
+    if let Some(target) = landed.as_deref().filter(|_| !args.allow_empty) {
+        bail!(
+            "there is nothing to review in `{id}`: its commit {submitted_oid} is already in `{target}`. Commit your work to the task's branch, or pass --allow-empty if the task needs no commit"
+        );
+    }
+    let mut payload = json!({
+        "summary": args.summary,
+        "source_branch": task.branch,
+        "submitted_oid": submitted_oid,
+    });
+    if let Some(left) = &unfinished {
+        payload["uncommitted"] = json!(left.files);
+        if let Some(operation) = left.operation {
+            payload["operation"] = json!(operation);
+        }
+    }
+    if landed.is_some() {
+        payload["empty"] = json!(true);
+    }
     tx.execute(
         "UPDATE tasks SET state = 'in_review', summary = ?1, claim_token = NULL, updated_at = ?2
          WHERE id = ?3",
-        params![summary, now, id],
+        params![args.summary, now, id],
     )?;
     append_event(
         &tx,
         id,
         "task_finished",
-        Some(agent),
+        Some(&args.agent),
         Some(task.fence_token),
-        &serde_json::json!({ "summary": summary, "source_branch": task.branch, "submitted_oid": submitted_oid }).to_string(),
+        &payload.to_string(),
         now,
     )?;
     tx.commit()?;
-    Ok(())
+    Ok(unfinished)
+}
+
+/// Returns the review of `task` that somebody is working on at `now`.
+fn live_review(
+    conn: &Connection,
+    task: &TaskRecord,
+    now: i64,
+) -> Result<Option<OpenIntegrationLease>> {
+    let open = load_open_integration_leases(conn)?;
+    let by_task: BTreeMap<&str, &OpenIntegrationLease> = open
+        .iter()
+        .map(|lease| (lease.task_id.as_str(), lease))
+        .collect();
+    Ok(live_integration_for_task(task, &by_task, now).cloned())
+}
+
+/// Lets the reviewer reopen the task, or somebody who forces it and says why. Returns whether it
+/// was forced.
+// @spec WCTL-HAND-004
+fn take_from_reviewer(
+    conn: &Connection,
+    args: &ReopenArgs,
+    review: &OpenIntegrationLease,
+    now: i64,
+) -> Result<bool> {
+    let id = &args.id;
+    let why = match args.review.check(conn, id) {
+        Ok(true) => None,
+        Ok(false) => Some("the review was claimed by an older version and has no identity".into()),
+        Err(error) => Some(format!("{error:#}")),
+    };
+    if let Some(why) = &why {
+        let refusal = format!(
+            "`{id}` is being reviewed by `{}` for another {}s",
+            review.agent,
+            review.expires_at - now
+        );
+        ensure!(
+            args.force,
+            "{refusal}: {why}. To take the task away from its reviewer, pass --force and a --reason"
+        );
+        ensure!(
+            !args.reason.trim().is_empty(),
+            "{refusal}. --force needs a --reason that tells the reviewer why"
+        );
+    }
+    Ok(why.is_some())
 }
 
 /// Transitions an `in_review` or `blocked` task back to `ready` for a sanctioned re-claim.
-// @spec WCTL-LEASE-003
-fn reopen_task(conn: &mut Connection, id: &str, reason: &str) -> Result<()> {
-    let now = now_epoch_secs()?;
+// @spec WCTL-LEASE-003, WCTL-HAND-004
+fn reopen_task(conn: &mut Connection, args: &ReopenArgs) -> Result<()> {
+    let id = &args.id;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // A review can expire while this waits for the write lock.
+    let now = now_epoch_secs()?;
     let task = fetch_task(&tx, id)?.with_context(|| format!("task `{id}` not found"))?;
     if task.state != "in_review" && task.state != "blocked" {
         bail!(
             "cannot reopen `{id}`: expected state=`in_review` or `blocked`, found state=`{}`",
             task.state
         );
+    }
+    let mut payload = json!({
+        "previous_state": task.state,
+        "reason": args.reason,
+    });
+    if let Some(review) = live_review(&tx, &task, now)? {
+        payload["forced"] = json!(take_from_reviewer(&tx, args, &review, now)?);
+        payload["review_fence"] = json!(review.fence);
+        payload["reviewer"] = json!(review.agent);
     }
     tx.execute(
         "UPDATE tasks
@@ -212,11 +464,7 @@ fn reopen_task(conn: &mut Connection, id: &str, reason: &str) -> Result<()> {
         "task_reopened",
         task.agent.as_deref(),
         Some(task.fence_token),
-        &serde_json::json!({
-            "previous_state": task.state,
-            "reason": reason,
-        })
-        .to_string(),
+        &payload.to_string(),
         now,
     )?;
     tx.commit()?;
@@ -225,11 +473,24 @@ fn reopen_task(conn: &mut Connection, id: &str, reason: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
     use crate::checkout::Checkout;
     use crate::config::ClaimRules;
     use crate::db::{Grant, NewTaskSpec, add_task, commit_grant, get_task_context, init_schema};
     use crate::lease::WorktreeLease;
+
+    #[derive(Debug, clap::Parser)]
+    struct Reopen {
+        #[command(flatten)]
+        args: ReopenArgs,
+    }
+
+    fn reopen_task(conn: &mut Connection, id: &str, reason: &str) -> Result<()> {
+        let line = ["reopen", id, "--reason", reason];
+        super::reopen_task(conn, &Reopen::try_parse_from(line)?.args)
+    }
 
     fn open_test_db() -> Result<Connection> {
         let conn = Connection::open_in_memory()?;
