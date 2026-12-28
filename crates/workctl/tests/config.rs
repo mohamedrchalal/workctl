@@ -761,7 +761,7 @@ fn a_broken_file_stops_new_ownership_with_one_answer_and_strands_nobody() -> Res
     Ok(())
 }
 
-// @spec WCTL-CFG-003, WCTL-CFG-007, WCTL-TRUST-001, WCTL-TRUST-003
+// @spec WCTL-CFG-003, WCTL-CFG-007, WCTL-TRUST-001, WCTL-TRUST-003, WCTL-INT-005
 #[test]
 fn a_task_branch_cannot_change_its_own_rules() -> Result<()> {
     let shop = Shop::new()?;
@@ -791,17 +791,20 @@ fn a_task_branch_cannot_change_its_own_rules() -> Result<()> {
     let renewed = holder.ok(&["heartbeat", "SNEAK-1", "--agent", "ada"])?;
     ensure!(!renewed.contains(&(T0 + 999 * 60).to_string()), "{renewed}");
     shop.finish("SNEAK-1", &identity)?;
-    // Even its verification runs the target's commands.
+    // The review compares the commit with the target's rules, so nothing of it is even checked.
     shop.review_claim("SNEAK-1")?;
-    shop.at(T0).dir(&tree).review("verify", "SNEAK-1", "1")?;
-    ensure!(shop.logged().contains("tool old") && !shop.logged().contains("tool new"));
+    shop.at(T0).dir(&tree).refused(
+        &review("verify", "SNEAK-1", "1"),
+        &["`package.json`", "`workctl.toml`"],
+    )?;
+    ensure!(shop.logged().is_empty(), "{}", shop.logged());
     shop.at(T0).review("release", "SNEAK-1", "1")?;
 
     // An allowed change is reviewed under the old rules. The new ones start once it lands.
     let tree = shop.submit("RULES-1", &[("workctl.toml", &lax)])?;
     shop.review_claim("RULES-1")?;
     shop.at(T0).dir(&tree).review("verify", "RULES-1", "1")?;
-    ensure!(!shop.logged().contains("tool new"), "{}", shop.logged());
+    ensure!(shop.logged().contains("tool old") && !shop.logged().contains("tool new"));
     shop.at(T0).review("publish", "RULES-1", "1")?;
     let doc = shop.at(T0).json(&["config", "--json"])?;
     ensure!(doc["settings"]["lease_minutes"]["value"] == 999);

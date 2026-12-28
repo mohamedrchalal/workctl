@@ -37,6 +37,9 @@ pub struct ExplainArgs {
     json: bool,
 }
 
+/// Code of the `recovery` blocker for commits on a branch that the ledger never recorded.
+pub const UNRECORDED_BRANCH: &str = "unrecorded_branch";
+
 /// Open integration lease row observed from `integration_leases`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenIntegrationLease {
@@ -162,6 +165,21 @@ pub enum ReadinessBlocker {
     Config { code: String, detail: String },
 }
 
+/// Something to know before working on a task. It never decides whether the task can be claimed.
+// @spec WCTL-READY-004
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReadinessWarning {
+    /// Another task that waits for a review changes the same files. It holds no lease, so whichever
+    /// lands second may have to be merged by hand.
+    InReviewOverlap {
+        task_id: String,
+        agent: Option<String>,
+        overlaps: Vec<ScopeOverlap>,
+        detail: String,
+    },
+}
+
 /// Complete read-only readiness evaluation for one task at a single observation epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskReadiness {
@@ -183,6 +201,7 @@ pub struct TaskReadiness {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub blockers: Vec<ReadinessBlocker>,
+    pub warnings: Vec<ReadinessWarning>,
 }
 
 /// Deterministic JSON envelope emitted by `workctl ready [--all] --json`.
@@ -420,6 +439,7 @@ fn evaluate_one(
     if eligible_state {
         blockers.extend(checkout.and_then(build_config_blocker));
         blockers.extend(checkout.and_then(build_recovery_blocker));
+        blockers.extend(checkout.and_then(build_branch_blocker));
     }
     if eligible_state || task.state == "blocked" {
         append_dependency_blockers(task, by_id, &mut blockers);
@@ -451,6 +471,62 @@ fn evaluate_one(
         branch: task.branch.clone(),
         worktree_path: task.worktree_path.clone(),
         blockers,
+        warnings: find_review_overlaps(task, by_id, open_by_task, now),
+    }
+}
+
+/// Finds tasks that wait for a review and change the same files as `task`. A live review is a
+/// blocker instead, and a task that depends on the one in review starts after it anyway.
+// @spec WCTL-READY-004
+fn find_review_overlaps(
+    task: &TaskRecord,
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    open_by_task: &BTreeMap<&str, &OpenIntegrationLease>,
+    now: i64,
+) -> Vec<ReadinessWarning> {
+    if !matches!(task.state.as_str(), "ready" | "claimed") {
+        return Vec::new();
+    }
+    by_id
+        .values()
+        .filter(|other| other.state == "in_review" && other.id != task.id)
+        .filter(|other| live_integration_for_task(other, open_by_task, now).is_none())
+        .filter_map(|other| {
+            let pairs = find_all_scope_overlaps(&task.scope_paths, &other.scope_paths);
+            (!pairs.is_empty() && !depends_on(task, &other.id, by_id))
+                .then(|| build_review_warning(other, to_overlaps(pairs)))
+        })
+        .collect()
+}
+
+/// Returns `true` if `task` waits for `wanted`, directly or through other tasks.
+fn depends_on(task: &TaskRecord, wanted: &str, by_id: &BTreeMap<&str, &TaskRecord>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut open: Vec<&str> = task.depends_on.iter().map(String::as_str).collect();
+    while let Some(id) = open.pop() {
+        if id == wanted {
+            return true;
+        }
+        if seen.insert(id)
+            && let Some(next) = by_id.get(id)
+        {
+            open.extend(next.depends_on.iter().map(String::as_str));
+        }
+    }
+    false
+}
+
+fn build_review_warning(other: &TaskRecord, overlaps: Vec<ScopeOverlap>) -> ReadinessWarning {
+    ReadinessWarning::InReviewOverlap {
+        task_id: other.id.clone(),
+        agent: other.agent.clone(),
+        detail: format!(
+            "scope overlap with {}, which waits for a review (agent={}): {}",
+            other.id,
+            other.agent.as_deref().unwrap_or("-"),
+            format_overlap_pairs(&overlaps)
+        ),
+        overlaps,
     }
 }
 
@@ -479,6 +555,22 @@ fn build_recovery_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
         resumable: checkout.resumable(),
         changes: checkout.changes,
         detail: problem.detail.clone(),
+    })
+}
+
+/// Reports commits that a claim would silently make part of the submission.
+// @spec WCTL-LEASE-007
+fn build_branch_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
+    let found = checkout.unrecorded.as_ref()?;
+    Some(ReadinessBlocker::Recovery {
+        code: UNRECORDED_BRANCH.to_owned(),
+        resumable: false,
+        changes: checkout.changes,
+        detail: format!(
+            "the ledger has no record of branch `{}`, which has {}",
+            checkout.expected_branch,
+            found.describe()
+        ),
     })
 }
 
@@ -635,18 +727,22 @@ fn append_lease_conflict_blockers(
     }
 }
 
-fn build_scope_blocker(
-    holder: &ActiveHolder<'_>,
-    ttl: i64,
-    pairs: Vec<(String, String)>,
-) -> ReadinessBlocker {
-    let overlaps: Vec<ScopeOverlap> = pairs
+fn to_overlaps(pairs: Vec<(String, String)>) -> Vec<ScopeOverlap> {
+    pairs
         .into_iter()
         .map(|(task_scope, conflicting_scope)| ScopeOverlap {
             task_scope,
             conflicting_scope,
         })
-        .collect();
+        .collect()
+}
+
+fn build_scope_blocker(
+    holder: &ActiveHolder<'_>,
+    ttl: i64,
+    pairs: Vec<(String, String)>,
+) -> ReadinessBlocker {
+    let overlaps = to_overlaps(pairs);
     let pairs_desc = format_overlap_pairs(&overlaps);
     let agent = holder.agent.unwrap_or("-");
     let lease_label = holder.lease_kind.as_str();
@@ -749,6 +845,10 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             lease_kind.as_str(),
             agent.as_deref().unwrap_or("-")
         ),
+        ReadinessBlocker::Recovery { code, detail, .. } if code == UNRECORDED_BRANCH => format!(
+            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed. If they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch",
+            eval.id
+        ),
         ReadinessBlocker::Recovery { detail, .. } => format!(
             "task `{}` needs recovery: {detail}. Nothing was changed. Inspect it with `workctl recover {}`",
             eval.id, eval.id
@@ -788,6 +888,7 @@ pub fn format_ready_text(tasks: &[TaskReadiness], include_all: bool) -> Result<S
             writeln!(out, "  blocker {}", format_blocker_line(blocker))
                 .context("failed to format blocker row")?;
         }
+        write_warning_rows(&mut out, eval)?;
     }
     Ok(out)
 }
@@ -816,8 +917,17 @@ fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
             eval.scope_paths.join(",")
         )
         .context("failed to format ready row")?;
+        write_warning_rows(&mut out, eval)?;
     }
     Ok(out)
+}
+
+fn write_warning_rows(out: &mut String, eval: &TaskReadiness) -> Result<()> {
+    for warning in &eval.warnings {
+        writeln!(out, "  warning {}", format_warning_line(warning))
+            .context("failed to format warning row")?;
+    }
+    Ok(())
 }
 
 /// Formats a single-task readiness explanation for `workctl explain <ID>` / `workctl ready --task <ID>`.
@@ -868,7 +978,30 @@ pub fn format_explain_text(eval: &TaskReadiness) -> Result<String> {
             writeln!(out, "  - {}", format_blocker_line(blocker))?;
         }
     }
+    if !eval.warnings.is_empty() {
+        writeln!(out, "Warnings ({}):", eval.warnings.len())?;
+        for warning in &eval.warnings {
+            writeln!(out, "  - {}", format_warning_line(warning))?;
+        }
+    }
     Ok(out)
+}
+
+/// Formats one warning for text output.
+// @spec WCTL-READY-004
+#[must_use]
+pub fn format_warning_line(warning: &ReadinessWarning) -> String {
+    let ReadinessWarning::InReviewOverlap {
+        task_id,
+        agent,
+        overlaps,
+        ..
+    } = warning;
+    format!(
+        "[in_review_overlap] {task_id} (agent={}) waits for a review: {}",
+        agent.as_deref().unwrap_or("-"),
+        format_overlap_pairs(overlaps)
+    )
 }
 
 /// Formats one blocker for text output.

@@ -1,18 +1,19 @@
 //! Safe dry-run and apply garbage collection for merged `done` task worktrees.
 
+mod contents;
+mod ownership;
+mod removal;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, TransactionBehavior};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::Connection;
 
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
-use crate::db::{
-    TaskRecord, append_event, list_tasks, now_epoch_secs, open_db_readonly, open_ledger,
-    table_exists,
-};
+use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, table_exists};
 use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
 use crate::integration;
 use crate::output;
@@ -23,15 +24,28 @@ pub struct GcArgs {
     /// Remove eligible worktrees, delete merged local branches, and append `worktree_gc` events.
     #[arg(long, default_value_t = false)]
     apply: bool,
-    /// Also collect checkouts that contain ignored files, which are deleted with them.
-    #[expect(dead_code, reason = "HARD-GC implements WCTL-GC-005 with it")]
-    #[arg(long, default_value_t = false, hide = true)]
+    /// Also collect checkouts that contain ignored files, which are deleted with them. Run it
+    /// without `--apply` first to see which files these are.
+    // @spec WCTL-GC-005
+    #[arg(long, default_value_t = false)]
     include_ignored: bool,
 }
 
 /// Runs `workctl gc-worktrees`.
 pub fn run(args: &GcArgs) -> Result<()> {
-    output::report(&format_gc_report(&run_gc_worktrees(args.apply)?))
+    let cleanup = Cleanup {
+        common_dir: git_common_dir()?,
+        current_root: repo_root()?,
+        include_ignored: args.include_ignored,
+    };
+    let report = run_gc_worktrees(&cleanup, args.apply)?;
+    output::report(&format_gc_report(&report))?;
+    let unfinished = report.unfinished();
+    ensure!(
+        unfinished == 0,
+        "{unfinished} checkout(s) could not be cleaned up completely; the report says what is left"
+    );
+    Ok(())
 }
 
 /// Whether a worktree is the primary checkout or a linked worktree.
@@ -70,30 +84,73 @@ impl WorktreeEntry {
 
 /// Worktree that satisfies every GC safety invariant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EligibleWorktree {
-    pub task_id: String,
-    pub fence_token: i64,
-    pub branch: String,
+struct EligibleWorktree {
+    task_id: String,
+    fence_token: i64,
+    branch: String,
     /// Commit of the branch that was found merged.
-    pub tip: String,
-    pub path: PathBuf,
+    tip: String,
+    path: PathBuf,
+    /// Files that Git ignores and nobody declared disposable. They are deleted with the checkout.
+    ignored_files: Vec<String>,
+}
+
+/// Why a worktree is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Skip {
+    reason: String,
+    /// Ignored files, if they are the reason.
+    ignored_files: Vec<String>,
+}
+
+impl From<String> for Skip {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            ignored_files: Vec::new(),
+        }
+    }
 }
 
 /// Worktree skipped by GC safety checks, with its exact skip reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkippedWorktree {
-    pub branch: Option<String>,
-    pub path: PathBuf,
-    pub reason: String,
+struct SkippedWorktree {
+    branch: Option<String>,
+    path: PathBuf,
+    skip: Skip,
+}
+
+/// Worktree that is gone, with anything that went wrong afterwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemovedWorktree {
+    worktree: EligibleWorktree,
+    problem: Option<String>,
+}
+
+/// Worktree that could not be removed, or only in part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FailedWorktree {
+    worktree: EligibleWorktree,
+    problem: String,
 }
 
 /// Structured result of `workctl gc-worktrees [--apply]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GcReport {
-    pub applied: bool,
-    pub eligible: Vec<EligibleWorktree>,
-    pub removed: Vec<EligibleWorktree>,
-    pub skipped: Vec<SkippedWorktree>,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GcReport {
+    applied: bool,
+    eligible: Vec<EligibleWorktree>,
+    removed: Vec<RemovedWorktree>,
+    failed: Vec<FailedWorktree>,
+    skipped: Vec<SkippedWorktree>,
+    notes: Vec<String>,
+}
+
+impl GcReport {
+    /// Counts the checkouts that need a person now.
+    fn unfinished(&self) -> usize {
+        let partly = self.removed.iter().filter(|item| item.problem.is_some());
+        self.failed.len() + partly.count()
+    }
 }
 
 struct DbSnapshot {
@@ -101,93 +158,110 @@ struct DbSnapshot {
     open_leases: BTreeMap<String, (String, String)>,
 }
 
-struct EvalContext {
+/// One request for cleanup. It holds nothing that can change while it runs.
+struct Cleanup {
+    common_dir: PathBuf,
     current_root: PathBuf,
+    include_ignored: bool,
+}
+
+/// Everything that decides about a worktree, read at one moment.
+struct EvalContext<'a> {
+    cleanup: &'a Cleanup,
+    worktrees: Vec<WorktreeEntry>,
     git_cwd: PathBuf,
     target: Target,
     snapshot: DbSnapshot,
+    /// Globs of ignored files that can be produced again.
+    disposable: Vec<String>,
+    /// Why no glob is known.
+    rules_problem: Option<String>,
+}
+
+impl Cleanup {
+    /// Reads Git, the ledger and the rules again.
+    // @spec WCTL-GC-005, WCTL-GC-007
+    fn observe(&self, ledger: Option<&Connection>) -> Result<EvalContext<'_>> {
+        let worktrees = list_worktrees(&self.current_root)?;
+        let target = rules::target(ledger)?;
+        rules::target_tip(&self.current_root, &target)?;
+        let snapshot = match ledger {
+            Some(conn) => load_db_state(conn)?,
+            None => DbSnapshot {
+                tasks_by_branch: BTreeMap::new(),
+                open_leases: BTreeMap::new(),
+            },
+        };
+        let (disposable, rules_problem) = match rules::load(ledger, &self.current_root) {
+            Ok(rules) => (rules.config.disposable_files, None),
+            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+        };
+        Ok(EvalContext {
+            cleanup: self,
+            git_cwd: self.select_git_cwd(&worktrees, &target.branch),
+            worktrees,
+            target,
+            snapshot,
+            disposable,
+            rules_problem,
+        })
+    }
+
+    /// Prefers the checkout of the target branch, because `git branch -d` compares with `HEAD`.
+    ///
+    /// Another repository can occupy the folder of a listed worktree. A command there would compare
+    /// and delete branches of the same name in that repository. The caller's own checkout is the one
+    /// that `common_dir` came from, and it is never removed.
+    // @spec WCTL-GC-003
+    fn select_git_cwd(&self, worktrees: &[WorktreeEntry], target: &str) -> PathBuf {
+        worktrees
+            .iter()
+            .filter(|entry| entry.branch_name() == Some(target))
+            .find(|entry| ownership::is_ours(&entry.path, &self.common_dir))
+            .map_or_else(|| self.current_root.clone(), |entry| entry.path.clone())
+    }
 }
 
 /// Evaluates worktrees in dry-run mode or removes eligible merged `done` worktrees with `--apply`.
 // @spec WCTL-GC-001, WCTL-GC-002, WCTL-GC-003
-fn run_gc_worktrees(apply: bool) -> Result<GcReport> {
-    let common_dir = git_common_dir()?;
-    let current_root = repo_root()?;
-    let worktrees = list_worktrees(&current_root)?;
-
-    let mut rw_conn = if apply { Some(open_ledger()?) } else { None };
-
-    let preview = if apply {
-        None
-    } else {
-        open_db_readonly(&common_dir)?
-    };
-    let ledger = rw_conn.as_ref().or(preview.as_ref());
-    let target = rules::target(ledger)?;
-    rules::target_tip(&current_root, &target)?;
-    let snapshot = match ledger {
-        Some(conn) => load_db_state(conn)?,
-        None => DbSnapshot {
-            tasks_by_branch: BTreeMap::new(),
-            open_leases: BTreeMap::new(),
-        },
-    };
-    let git_cwd = select_git_cwd(&worktrees, &target.branch, &current_root);
-
-    let ctx = EvalContext {
-        current_root,
-        git_cwd,
-        target,
-        snapshot,
-    };
-
-    let (eligible, skipped) = evaluate_worktrees(&worktrees, &ctx)?;
-    if !apply {
-        return Ok(GcReport {
-            applied: false,
-            eligible,
-            removed: Vec::new(),
-            skipped,
-        });
+fn run_gc_worktrees(cleanup: &Cleanup, apply: bool) -> Result<GcReport> {
+    if apply {
+        let mut conn = open_ledger()?;
+        let mut report = evaluate_worktrees(&cleanup.observe(Some(&conn))?);
+        removal::apply(cleanup, &mut conn, &mut report);
+        return Ok(report);
     }
-
-    let conn = rw_conn
-        .as_mut()
-        .context("missing read-write workctl database connection")?;
-    let removed = apply_removals(conn, &ctx, eligible)?;
-    Ok(GcReport {
-        applied: true,
-        eligible: Vec::new(),
-        removed,
-        skipped,
-    })
+    let preview = open_db_readonly(&cleanup.common_dir)?;
+    Ok(evaluate_worktrees(&cleanup.observe(preview.as_ref())?))
 }
 
 /// Formats a [`GcReport`] for human- and script-readable CLI output.
-// @spec WCTL-GC-001, WCTL-GC-003
+// @spec WCTL-GC-001, WCTL-GC-003, WCTL-GC-005
 #[must_use]
 fn format_gc_report(report: &GcReport) -> String {
     let mut out = String::new();
-    if report.applied {
-        for item in &report.removed {
-            let _ = writeln!(
-                out,
-                "REMOVED  | task={} | branch={} | path={}",
-                item.task_id,
-                item.branch,
-                item.path.display()
-            );
+    for note in &report.notes {
+        let _ = writeln!(out, "note: {}", one_line(note));
+    }
+    for item in &report.eligible {
+        let _ = writeln!(out, "ELIGIBLE | {}", describe(item));
+        list_ignored(&mut out, &item.ignored_files);
+    }
+    for item in &report.removed {
+        let _ = writeln!(out, "REMOVED  | {}", describe(&item.worktree));
+        if let Some(problem) = &item.problem {
+            let _ = writeln!(out, "  problem | {}", one_line(problem));
         }
-    } else {
-        for item in &report.eligible {
-            let _ = writeln!(
-                out,
-                "ELIGIBLE | task={} | branch={} | path={}",
-                item.task_id,
-                item.branch,
-                item.path.display()
-            );
-        }
+        list_ignored(&mut out, &item.worktree.ignored_files);
+    }
+    for item in &report.failed {
+        let place = describe(&item.worktree);
+        let _ = writeln!(
+            out,
+            "FAILED   | {place} | reason={}",
+            one_line(&item.problem)
+        );
+        list_ignored(&mut out, &item.worktree.ignored_files);
     }
     for item in &report.skipped {
         let _ = writeln!(
@@ -195,25 +269,63 @@ fn format_gc_report(report: &GcReport) -> String {
             "SKIPPED  | branch={} | path={} | reason={}",
             item.branch.as_deref().unwrap_or("-"),
             item.path.display(),
-            item.reason
+            one_line(&item.skip.reason)
         );
+        list_ignored(&mut out, &item.skip.ignored_files);
     }
+    let skipped = report.skipped.len();
     if report.applied {
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "GC complete: {} removed, {} skipped",
-            report.removed.len(),
-            report.skipped.len()
+            "GC complete: {} removed, {skipped} skipped",
+            report.removed.len()
         );
+        if !report.failed.is_empty() {
+            let _ = write!(out, ", {} failed", report.failed.len());
+        }
+        out.push('\n');
     } else {
         let _ = writeln!(
             out,
-            "Dry-run complete: {} eligible, {} skipped (re-run with --apply to remove eligible worktrees)",
-            report.eligible.len(),
-            report.skipped.len()
+            "Dry-run complete: {} eligible, {skipped} skipped (re-run with --apply to remove eligible worktrees)",
+            report.eligible.len()
         );
     }
     out
+}
+
+fn describe(item: &EligibleWorktree) -> String {
+    format!(
+        "task={} | branch={} | path={}",
+        item.task_id,
+        item.branch,
+        item.path.display()
+    )
+}
+
+/// Lists every file by name, because a number does not tell anybody what they would lose.
+fn list_ignored(out: &mut String, files: &[String]) {
+    for file in files {
+        let _ = writeln!(out, "  ignored | {}", visible(file));
+    }
+}
+
+/// Escapes control characters. A line break in a name must not look like another line of the report.
+fn visible(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+/// Puts a message, such as several lines from Git, on one line.
+fn one_line(message: &str) -> String {
+    visible(&message.lines().collect::<Vec<_>>().join("; "))
 }
 
 fn load_db_state(conn: &Connection) -> Result<DbSnapshot> {
@@ -234,71 +346,58 @@ fn load_db_state(conn: &Connection) -> Result<DbSnapshot> {
     })
 }
 
-fn select_git_cwd(worktrees: &[WorktreeEntry], target: &str, fallback: &Path) -> PathBuf {
-    if let Some(main_wt) = worktrees
-        .iter()
-        .find(|wt| wt.branch_name() == Some(target) && wt.path.exists())
-    {
-        return main_wt.path.clone();
+fn evaluate_worktrees(ctx: &EvalContext<'_>) -> GcReport {
+    let mut report = GcReport::default();
+    if let Some(problem) = &ctx.rules_problem {
+        report.notes.push(format!(
+            "no ignored file counts as disposable, because the rules cannot be read: {problem}"
+        ));
     }
-    if let Some(primary) = worktrees
-        .iter()
-        .find(|wt| wt.role == WorktreeRole::Primary && wt.path.exists())
-    {
-        return primary.path.clone();
-    }
-    fallback.to_path_buf()
-}
-
-fn evaluate_worktrees(
-    worktrees: &[WorktreeEntry],
-    ctx: &EvalContext,
-) -> Result<(Vec<EligibleWorktree>, Vec<SkippedWorktree>)> {
-    let mut eligible = Vec::new();
-    let mut skipped = Vec::new();
-    for wt in worktrees {
-        match classify_worktree(wt, ctx)? {
-            Ok(item) => eligible.push(item),
-            Err(reason) => skipped.push(SkippedWorktree {
+    for wt in &ctx.worktrees {
+        match classify_worktree(wt, ctx) {
+            Ok(item) => report.eligible.push(item),
+            Err(skip) => report.skipped.push(SkippedWorktree {
                 branch: wt.branch_name().map(ToOwned::to_owned),
                 path: wt.path.clone(),
-                reason,
+                skip,
             }),
         }
     }
-    Ok((eligible, skipped))
+    report
 }
 
+/// Applies every check to one worktree. Whatever cannot be determined is a reason to keep it.
 // @spec WCTL-GC-002
-fn classify_worktree(
-    wt: &WorktreeEntry,
-    ctx: &EvalContext,
-) -> Result<std::result::Result<EligibleWorktree, String>> {
-    let branch = match check_worktree_structure(wt, ctx) {
-        Ok(branch) => branch,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    let task = match check_task_and_lease(branch, &ctx.snapshot) {
-        Ok(task) => task,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    let tip = match check_git_clean_and_merged(&wt.path, ctx, branch)? {
-        Ok(tip) => tip,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    Ok(Ok(EligibleWorktree {
+fn classify_worktree(wt: &WorktreeEntry, ctx: &EvalContext<'_>) -> Result<EligibleWorktree, Skip> {
+    let branch = check_worktree_structure(wt, ctx)?;
+    let task = check_task_and_lease(branch, &ctx.snapshot)?;
+    check_recorded_path(wt, task, ctx)?;
+    // Until this succeeds, Git commands in the folder may speak for another repository.
+    let git_dir = ownership::own_git_dir(&wt.path, &ctx.cleanup.common_dir)
+        .map_err(|error| format!("{error:#}"))?;
+    let tip = check_git_clean_and_merged(&wt.path, ctx, branch)?;
+    let ignored_files = contents::ignored_files(&wt.path, &git_dir, &ctx.disposable)
+        .map_err(|error| format!("{error:#}"))?;
+    if !ignored_files.is_empty() && !ctx.cleanup.include_ignored {
+        return Err(Skip {
+            reason: format!("contains {} ignored file(s)", ignored_files.len()),
+            ignored_files,
+        });
+    }
+    Ok(EligibleWorktree {
         task_id: task.id.clone(),
         fence_token: task.fence_token,
         branch: branch.to_owned(),
         tip,
         path: wt.path.clone(),
-    }))
+        ignored_files,
+    })
 }
 
 fn check_worktree_structure<'a>(
     wt: &'a WorktreeEntry,
-    ctx: &EvalContext,
-) -> std::result::Result<&'a str, String> {
+    ctx: &EvalContext<'_>,
+) -> Result<&'a str, String> {
     if wt.role == WorktreeRole::Primary {
         return Err("primary worktree".to_owned());
     }
@@ -308,7 +407,7 @@ fn check_worktree_structure<'a>(
     if wt.is_prunable || !wt.path.exists() {
         return Err("worktree path missing or prunable".to_owned());
     }
-    if same_path(&wt.path, &ctx.current_root) {
+    if same_path(&wt.path, &ctx.cleanup.current_root) {
         return Err("active current worktree".to_owned());
     }
     check_branch_eligibility(&wt.head, &ctx.target)
@@ -317,7 +416,7 @@ fn check_worktree_structure<'a>(
 fn check_branch_eligibility<'a>(
     head: &'a WorktreeHead,
     target: &Target,
-) -> std::result::Result<&'a str, String> {
+) -> Result<&'a str, String> {
     let branch = match head {
         WorktreeHead::Bare => return Err("bare worktree".to_owned()),
         WorktreeHead::Detached => return Err("detached HEAD".to_owned()),
@@ -335,7 +434,7 @@ fn check_branch_eligibility<'a>(
 fn check_task_and_lease<'a>(
     branch: &str,
     snapshot: &'a DbSnapshot,
-) -> std::result::Result<&'a TaskRecord, String> {
+) -> Result<&'a TaskRecord, String> {
     let Some(task) = snapshot.tasks_by_branch.get(branch) else {
         return Err(format!("unregistered task branch ({branch})"));
     };
@@ -351,120 +450,63 @@ fn check_task_and_lease<'a>(
     Ok(task)
 }
 
+/// Accepts only the checkout that workctl made. Anybody can add a worktree for a task branch.
+// @spec WCTL-GC-004
+fn check_recorded_path(
+    wt: &WorktreeEntry,
+    task: &TaskRecord,
+    ctx: &EvalContext<'_>,
+) -> Result<(), String> {
+    let recorded = task
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty());
+    let primary = ctx.worktrees.first();
+    let is_recorded = recorded.zip(primary).is_some_and(|(recorded, primary)| {
+        // Older ledgers hold paths relative to the primary checkout. A link at the recorded place
+        // may lead to a checkout that somebody else made.
+        let recorded = primary.path.join(recorded);
+        contents::is_plain_folder(&recorded) && same_path(&recorded, &wt.path)
+    });
+    if !is_recorded {
+        return Err(format!("not the checkout recorded for task {}", task.id));
+    }
+    // After a folder was renamed by hand and repaired, two entries can name it. Only one of them
+    // describes what is there, and it may be the checkout of another task.
+    let same = |entry: &&WorktreeEntry| same_path(&entry.path, &wt.path);
+    if ctx.worktrees.iter().filter(same).count() > 1 {
+        return Err("Git lists more than one worktree at this path".to_owned());
+    }
+    Ok(())
+}
+
 /// Returns the branch commit if its work is committed and merged, or the reason to keep it.
 fn check_git_clean_and_merged(
     wt_path: &Path,
-    ctx: &EvalContext,
+    ctx: &EvalContext<'_>,
     branch: &str,
-) -> Result<std::result::Result<String, String>> {
+) -> Result<String, String> {
     match is_worktree_clean_except_lease(wt_path) {
         Ok(true) => {}
         Ok(false) => {
-            return Ok(Err(
-                "dirty working tree (uncommitted or untracked changes)".to_owned()
-            ));
+            return Err("dirty working tree (uncommitted or untracked changes)".to_owned());
         }
         Err(error) => {
-            return Ok(Err(format!("working tree cannot be inspected: {error:#}")));
+            return Err(format!("working tree cannot be inspected: {error:#}"));
         }
     }
-    let tip = run_git(
-        Some(&ctx.git_cwd),
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("refs/heads/{branch}^{{commit}}"),
-        ],
-    )?;
-    if !is_merged(&ctx.git_cwd, &tip, &ctx.target.full_ref())? {
-        return Ok(Err(format!(
+    let unknown = |error| format!("branch {branch} cannot be compared: {error:#}");
+    let revision = format!("refs/heads/{branch}^{{commit}}");
+    let tip =
+        run_git(Some(&ctx.git_cwd), &["rev-parse", "--verify", &revision]).map_err(unknown)?;
+    if !is_merged(&ctx.git_cwd, &tip, &ctx.target.full_ref()).map_err(unknown)? {
+        return Err(format!(
             "branch {branch} is not merged into {}",
             ctx.target.branch
-        )));
+        ));
     }
-    Ok(Ok(tip))
-}
-
-// @spec WCTL-GC-003
-fn apply_removals(
-    conn: &mut Connection,
-    ctx: &EvalContext,
-    eligible: Vec<EligibleWorktree>,
-) -> Result<Vec<EligibleWorktree>> {
-    let mut removed = Vec::new();
-    for item in eligible {
-        remove_single_worktree(conn, ctx, &item)?;
-        removed.push(item);
-    }
-    if !removed.is_empty() {
-        run_git(Some(&ctx.git_cwd), &["worktree", "prune"])?;
-    }
-    Ok(removed)
-}
-
-fn remove_single_worktree(
-    conn: &mut Connection,
-    ctx: &EvalContext,
-    item: &EligibleWorktree,
-) -> Result<()> {
-    let git_cwd = ctx.git_cwd.as_path();
-    for name in [LEASE_FILE, LEASE_TEMP_FILE] {
-        let lease_path = item.path.join(name);
-        if lease_path.exists() {
-            fs::remove_file(&lease_path)
-                .with_context(|| format!("failed to remove {}", lease_path.display()))?;
-        }
-    }
-    let wt_str = item
-        .path
-        .to_str()
-        .context("eligible worktree path is not valid UTF-8")?;
-    run_git(Some(git_cwd), &["worktree", "remove", wt_str])?;
-    let checked_out = run_git(Some(git_cwd), &["branch", "--show-current"])?;
-    if checked_out == ctx.target.branch {
-        run_git(Some(git_cwd), &["branch", "-d", &item.branch])?;
-    } else {
-        // `git branch -d` compares with HEAD, which is not the target here. Deleting the exact
-        // commit that was found merged refuses a branch that has moved since.
-        let branch_ref = format!("refs/heads/{}", item.branch);
-        run_git(Some(git_cwd), &["update-ref", "-d", &branch_ref, &item.tip])?;
-    }
-    record_worktree_gc_event(
-        conn,
-        &item.task_id,
-        item.fence_token,
-        &item.path,
-        &item.branch,
-    )?;
-    Ok(())
-}
-
-/// Appends an auditable `worktree_gc` event inside a `BEGIN IMMEDIATE` transaction.
-// @spec WCTL-GC-003
-fn record_worktree_gc_event(
-    conn: &mut Connection,
-    task_id: &str,
-    fence_token: i64,
-    worktree_path: &Path,
-    branch: &str,
-) -> Result<()> {
-    let now = now_epoch_secs()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    append_event(
-        &tx,
-        task_id,
-        "worktree_gc",
-        None,
-        Some(fence_token),
-        &serde_json::json!({
-            "worktree_path": worktree_path.to_string_lossy(),
-            "branch": branch,
-        })
-        .to_string(),
-        now,
-    )?;
-    tx.commit()?;
-    Ok(())
+    Ok(tip)
 }
 
 pub(crate) fn list_worktrees(root: &Path) -> Result<Vec<WorktreeEntry>> {
@@ -598,6 +640,17 @@ mod tests {
         assert!(parsed[2].is_locked);
         assert!(parsed[3].is_prunable);
         Ok(())
+    }
+
+    // @spec WCTL-GC-005
+    #[test]
+    fn a_name_or_message_cannot_add_a_line_to_the_report() {
+        assert_eq!(visible("a\nREMOVED  | x"), "a\\nREMOVED  | x");
+        assert_eq!(visible("caf\u{e9} b"), "caf\u{e9} b");
+        assert_eq!(
+            one_line("error: one\r\nerror: two\n"),
+            "error: one; error: two"
+        );
     }
 
     // @spec WCTL-GC-002

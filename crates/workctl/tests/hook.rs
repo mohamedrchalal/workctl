@@ -1,0 +1,808 @@
+//! The commit hook: which commits it checks, and what installing it leaves alone.
+//!
+//! Every repository, hook folder and copy of workctl here is in the test's own temporary directory.
+
+#[path = "support/command.rs"]
+mod command;
+#[path = "support/folder.rs"]
+mod folder;
+#[path = "support/identity.rs"]
+mod identity;
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use anyhow::{Context, Result, ensure};
+
+const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
+const EXE: &str = std::env::consts::EXE_SUFFIX;
+/// Fixture clock of every command that does not set another one.
+const NOW: i64 = 1_800_000_000;
+const PERSON: Option<&str> = None;
+
+/// A repository with one task, `APP-1`, whose scope is `a/**`.
+struct Shop {
+    root: PathBuf,
+    repo: PathBuf,
+}
+
+impl Drop for Shop {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn shown(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// `PATH` without the folders that contain a workctl of the person who runs the tests.
+fn plain_path() -> Result<OsString> {
+    let path = std::env::var_os("PATH").context("PATH is not set")?;
+    let clean = std::env::split_paths(&path)
+        .filter(|dir| !dir.join("workctl").exists() && !dir.join(format!("workctl{EXE}")).exists());
+    Ok(std::env::join_paths(clean)?)
+}
+
+impl Shop {
+    /// A repository without a ledger.
+    fn bare() -> Result<Self> {
+        let root = folder::create("workctl hook")?;
+        let shop = Self {
+            repo: root.join("shop"),
+            root,
+        };
+        fs::create_dir(&shop.repo)?;
+        fs::write(
+            shop.root.join("gitconfig"),
+            "[user]\n\tname = Hook test\n\temail = hook@example.invalid\n",
+        )?;
+        shop.git(&["init", "-q", "-b", "main"])?;
+        fs::create_dir(shop.repo.join("a"))?;
+        shop.write("a/x.txt", "base\n")?;
+        shop.write("b.txt", "base\n")?;
+        shop.git(&["add", "."])?;
+        shop.git(&["commit", "-qm", "base"])?;
+        Ok(shop)
+    }
+
+    /// The same with the hook, and `APP-1` claimed by `ada`. Returns the task's checkout as well.
+    fn claimed() -> Result<(Self, PathBuf)> {
+        let shop = Self::bare()?;
+        shop.ok(&["init", "--hook"])?;
+        shop.ok(&[
+            "add",
+            "APP-1",
+            "--segment",
+            "a",
+            "--title",
+            "T",
+            "--scope",
+            "a/**",
+        ])?;
+        shop.ok(&["claim", "APP-1", "--agent", "ada"])?;
+        let tree = shop.root.join("wt-app-1");
+        Ok((shop, tree))
+    }
+
+    fn command(&self, dir: &Path, program: &str) -> Result<Command> {
+        let mut command = command::at(Some(dir), program);
+        command
+            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_EDITOR", "true")
+            .env("PATH", plain_path()?)
+            .env("WORKCTL_FIXTURE_NOW", NOW.to_string());
+        Ok(command)
+    }
+
+    fn write(&self, name: &str, text: &str) -> Result<()> {
+        Ok(fs::write(self.repo.join(name), text)?)
+    }
+
+    fn git(&self, args: &[&str]) -> Result<String> {
+        self.git_in(&self.repo, args)
+    }
+
+    fn git_in(&self, dir: &Path, args: &[&str]) -> Result<String> {
+        let out = self.command(dir, "git")?.args(args).output()?;
+        ensure!(out.status.success(), "git {args:?}: {}", shown(&out));
+        Ok(shown(&out).trim().to_owned())
+    }
+
+    fn ok(&self, args: &[&str]) -> Result<String> {
+        self.ok_with(WORKCTL, &self.repo, args)
+    }
+
+    fn ok_with(&self, program: &str, dir: &Path, args: &[&str]) -> Result<String> {
+        let out = self.command(dir, program)?.args(args).output()?;
+        ensure!(out.status.success(), "{args:?}: {}", shown(&out));
+        ensure!(out.stderr.is_empty(), "{args:?}: {}", shown(&out));
+        Ok(String::from_utf8(out.stdout)?)
+    }
+
+    /// Starts `git commit` as somebody who holds `claim`.
+    fn commit(&self, dir: &Path, claim: Option<&str>, args: &[&str]) -> Result<Output> {
+        let mut git = self.command(dir, "git")?;
+        git.arg("commit").args(["-m", "work"]).args(args);
+        if let Some(claim) = claim {
+            git.env("WORKCTL_CLAIM", claim);
+        }
+        Ok(git.output()?)
+    }
+
+    fn passes(&self, dir: &Path, claim: Option<&str>, args: &[&str]) -> Result<String> {
+        let before = self.head(dir)?;
+        let out = self.commit(dir, claim, args)?;
+        ensure!(out.status.success(), "commit {args:?}: {}", shown(&out));
+        ensure!(self.head(dir)? != before, "commit {args:?} made nothing");
+        Ok(shown(&out))
+    }
+
+    fn refused(
+        &self,
+        dir: &Path,
+        claim: Option<&str>,
+        args: &[&str],
+        parts: &[&str],
+    ) -> Result<()> {
+        let before = self.head(dir)?;
+        let out = self.commit(dir, claim, args)?;
+        let shown = shown(&out);
+        ensure!(!out.status.success(), "commit {args:?} passed: {shown}");
+        ensure!(self.head(dir)? == before, "commit {args:?} was made");
+        for part in parts {
+            ensure!(shown.contains(part), "`{part}` missing: {shown}");
+        }
+        Ok(())
+    }
+
+    /// The commit that is checked out, or nothing on a branch without one.
+    fn head(&self, dir: &Path) -> Result<String> {
+        let out = self
+            .command(dir, "git")?
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn hook(&self) -> PathBuf {
+        self.repo.join(".git/hooks/pre-commit")
+    }
+
+    fn stage(&self, dir: &Path, name: &str, text: &str) -> Result<()> {
+        fs::write(dir.join(name), text)?;
+        self.git_in(dir, &["add", name])?;
+        Ok(())
+    }
+
+    /// Writes a hook of somebody else, one that Git runs.
+    fn own_hook(path: &Path, text: &str) -> Result<()> {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(path, text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+}
+
+/// The line that `init --hook` asks people to add.
+fn line_to_add(shown: &str) -> Result<&str> {
+    shown
+        .lines()
+        .find(|line| line.starts_with("  ") && line.contains("verify-write --hook"))
+        .map(str::trim)
+        .with_context(|| format!("no line to add: {shown}"))
+}
+
+// @spec WCTL-HOOK-002
+#[test]
+fn commits_that_belong_to_no_task_pass_in_silence() -> Result<()> {
+    let (shop, _tree) = Shop::claimed()?;
+    shop.stage(&shop.repo, "b.txt", "mine\n")?;
+    let shown = shop.passes(&shop.repo, PERSON, &["-q"])?;
+    ensure!(shown.is_empty(), "{shown}");
+    fs::write(shop.repo.join("a/x.txt"), "mine\n")?;
+    shop.passes(&shop.repo.join("a"), PERSON, &["-qa"])?;
+    shop.passes(
+        &shop.repo,
+        PERSON,
+        &["-q", "--amend", "--allow-empty", "-mnew"],
+    )?;
+
+    // Somebody's own worktree, on a branch, detached, and on a branch without commits.
+    let own = shop.root.join("own");
+    let place = own.to_string_lossy();
+    shop.git(&["worktree", "add", "-q", "-b", "mine", &place])?;
+    shop.stage(&own, "b.txt", "own\n")?;
+    shop.passes(&own, PERSON, &["-q"])?;
+    shop.git_in(&own, &["checkout", "-q", "--detach"])?;
+    shop.stage(&own, "b.txt", "detached\n")?;
+    shop.passes(&own, PERSON, &["-q"])?;
+    shop.git_in(&own, &["checkout", "-q", "--orphan", "fresh"])?;
+    shop.passes(&own, PERSON, &["-q"])?;
+
+    // A merge with a conflict ends in an ordinary commit.
+    shop.git(&["checkout", "-q", "-b", "side", "HEAD~2"])?;
+    shop.stage(&shop.repo, "b.txt", "side\n")?;
+    shop.passes(&shop.repo, PERSON, &["-q"])?;
+    let merge = shop
+        .command(&shop.repo, "git")?
+        .args(["merge", "main"])
+        .output()?;
+    ensure!(
+        !merge.status.success(),
+        "no conflict: {}",
+        self::shown(&merge)
+    );
+    shop.stage(&shop.repo, "b.txt", "both\n")?;
+    shop.passes(&shop.repo, PERSON, &["-q"])?;
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001, WCTL-HOOK-002, WCTL-LEASE-004, WCTL-SCOPE-003
+#[test]
+fn a_commit_in_a_task_checkout_is_checked_whatever_way_it_is_made() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    let stranger = "f1-00000000000000000000000000000000";
+
+    shop.stage(&tree, "a/x.txt", "one\n")?;
+    shop.refused(&tree, PERSON, &[], &["WORKCTL_CLAIM", "`APP-1`"])?;
+    shop.refused(&tree, Some(stranger), &[], &["`APP-1`", "identity"])?;
+    shop.passes(&tree, holder, &[])?;
+    shop.refused(&tree, PERSON, &["--amend"], &["WORKCTL_CLAIM"])?;
+    shop.passes(&tree, holder, &["--amend", "-mbetter"])?;
+
+    // Git gives the hook a temporary index for `-a` and for a path. It must be the one checked.
+    fs::write(tree.join("b.txt"), "outside\n")?;
+    fs::write(tree.join("a/x.txt"), "two\n")?;
+    shop.refused(&tree, holder, &["-a"], &["b.txt"])?;
+    shop.refused(&tree, holder, &["b.txt"], &["b.txt"])?;
+    shop.passes(&tree, holder, &["a/x.txt"])?;
+    shop.git_in(&tree, &["add", "b.txt"])?;
+    shop.refused(&tree, holder, &[], &["b.txt"])?;
+    fs::write(tree.join("a/x.txt"), "three\n")?;
+    shop.passes(&tree.join("a"), holder, &["x.txt"])?;
+    let changed = shop.git_in(&tree, &["show", "--format=", "--name-only", "HEAD"])?;
+    ensure!(changed == "a/x.txt", "{changed}");
+
+    // Skipping the hook is possible. The review compares the commit with the scope.
+    shop.passes(&tree, PERSON, &["--no-verify"])?;
+    Ok(())
+}
+
+// @spec WCTL-HOOK-002
+#[test]
+fn an_agent_that_no_longer_holds_the_task_cannot_commit_in_its_checkout() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    shop.stage(&tree, "a/x.txt", "one\n")?;
+
+    let mut late = shop.command(&tree, "git")?;
+    late.args(["commit", "-qm", "late"])
+        .env("WORKCTL_CLAIM", &claim)
+        .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
+    let late = late.output()?;
+    ensure!(!late.status.success() && shown(&late).contains("lease expired"));
+
+    // Without its lease file the checkout is still the task's: by its path, and by its branch.
+    let lease = tree.join(".worktree-lease.json");
+    let kept = fs::read(&lease)?;
+    fs::remove_file(&lease)?;
+    shop.refused(&tree, holder, &[], &["`APP-1`", ".worktree-lease.json"])?;
+    shop.git_in(&tree, &["checkout", "-q", "-b", "elsewhere"])?;
+    shop.refused(&tree, holder, &[], &["`APP-1`"])?;
+    let moved = shop.root.join("moved");
+    shop.git(&[
+        "worktree",
+        "move",
+        &tree.to_string_lossy(),
+        &moved.to_string_lossy(),
+    ])?;
+    shop.git_in(&moved, &["checkout", "-q", "task/app-1"])?;
+    shop.refused(&moved, holder, &[], &["`APP-1`"])?;
+    // Only the lease file is left as a sign. Nothing in it can be read.
+    shop.git_in(&moved, &["checkout", "-q", "elsewhere"])?;
+    fs::write(moved.join(".worktree-lease.json"), "{")?;
+    shop.refused(&moved, holder, &[], &["lease"])?;
+
+    shop.git_in(&moved, &["checkout", "-q", "task/app-1"])?;
+    shop.git(&[
+        "worktree",
+        "move",
+        &moved.to_string_lossy(),
+        &tree.to_string_lossy(),
+    ])?;
+    fs::write(&lease, kept)?;
+    shop.passes(&tree, holder, &[])?;
+    let finish = [
+        "finish",
+        "APP-1",
+        "--agent",
+        "ada",
+        "--claim",
+        &claim,
+        "--summary",
+        "done",
+    ];
+    shop.ok(&finish)?;
+    shop.stage(&tree, "a/x.txt", "after\n")?;
+    shop.refused(&tree, holder, &[], &["in_review"])?;
+
+    // Another agent takes over in the same checkout. The first one still has its identity.
+    shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+    shop.ok(&["reopen", "APP-1", "--reason", "more to do"])?;
+    shop.ok(&["claim", "APP-1", "--agent", "bob"])?;
+    shop.stage(&tree, "a/x.txt", "zombie\n")?;
+    shop.refused(&tree, holder, &[], &["`APP-1`"])?;
+    let next = identity::of(&shop.repo, "APP-1")?;
+    shop.passes(&tree, Some(&next), &[])?;
+    Ok(())
+}
+
+// @spec WCTL-HOOK-002
+#[test]
+fn the_holder_of_a_task_can_rebase_where_a_merge_is_refused() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    shop.stage(&tree, "a/x.txt", "task\n")?;
+    shop.passes(&tree, holder, &[])?;
+    shop.write("a/x.txt", "others\n")?;
+    shop.write("b.txt", "others\n")?;
+    shop.passes(&shop.repo, PERSON, &["-a"])?;
+
+    let git = |args: &[&str]| -> Result<Output> {
+        let mut git = shop.command(&tree, "git")?;
+        Ok(git.args(args).env("WORKCTL_CLAIM", &claim).output()?)
+    };
+    let merge = git(&["merge", "main"])?;
+    ensure!(!merge.status.success(), "{}", shown(&merge));
+    shop.stage(&tree, "a/x.txt", "both\n")?;
+    let parts = ["b.txt", "git merge --abort", "git rebase"];
+    shop.refused(&tree, holder, &[], &parts)?;
+
+    shop.git_in(&tree, &["merge", "--abort"])?;
+    let rebase = git(&["rebase", "main"])?;
+    ensure!(!rebase.status.success(), "{}", shown(&rebase));
+    shop.stage(&tree, "a/x.txt", "both\n")?;
+    let rebase = git(&["rebase", "--continue"])?;
+    ensure!(rebase.status.success(), "{}", shown(&rebase));
+    let changed = shop.git_in(&tree, &["diff", "--name-only", "main...task/app-1"])?;
+    ensure!(changed == "a/x.txt", "{changed}");
+    Ok(())
+}
+
+// @spec WCTL-HOOK-002
+#[test]
+fn a_commit_that_names_its_git_directory_is_told_apart_too() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let files = shop.root.join("files elsewhere");
+    fs::create_dir(&files)?;
+    let from_there = |git_dir: &Path| -> Result<Output> {
+        let mut git = shop.command(&files, "git")?;
+        // The strictest setting: Git then uses only a Git directory that it is told.
+        git.args(["-c", "safe.bareRepository=explicit"])
+            .arg(format!("--git-dir={}", git_dir.display()))
+            .args(["--work-tree=.", "commit", "--allow-empty", "-qm", "far"]);
+        Ok(git.output()?)
+    };
+    let out = from_there(&shop.repo.join(".git"))?;
+    ensure!(
+        out.status.success() && shown(&out).is_empty(),
+        "{}",
+        shown(&out)
+    );
+
+    let own = shop.git_in(&tree, &["rev-parse", "--absolute-git-dir"])?;
+    let out = from_there(Path::new(&own))?;
+    ensure!(!out.status.success() && shown(&out).contains("`APP-1`"));
+    Ok(())
+}
+
+// @spec WCTL-HOOK-002
+#[test]
+fn a_clone_without_a_ledger_gets_none_from_a_commit() -> Result<()> {
+    let shop = Shop::bare()?;
+    let ledger = shop.repo.join(".git/workctl.db");
+    shop.ok(&["verify-write", "--hook"])?;
+    ensure!(!ledger.exists());
+
+    // A lease file says that the checkout is a task's, so it is not a case to wave through.
+    shop.write(".worktree-lease.json", "{}")?;
+    let out = shop
+        .command(&shop.repo, WORKCTL)?
+        .args(["verify-write", "--hook"])
+        .output()?;
+    let text = shown(&out);
+    ensure!(
+        !out.status.success() && text.contains("no task ledger"),
+        "{text}"
+    );
+    ensure!(!ledger.exists());
+
+    // A ledger that cannot be read could name this checkout.
+    fs::remove_file(shop.repo.join(".worktree-lease.json"))?;
+    fs::write(
+        &ledger,
+        "this is not a database, but it is long enough to be read\n",
+    )?;
+    let out = shop
+        .command(&shop.repo, WORKCTL)?
+        .args(["verify-write", "--hook"])
+        .output()?;
+    let text = shown(&out);
+    ensure!(
+        !out.status.success() && text.contains("cannot tell"),
+        "{text}"
+    );
+    ensure!(text.contains("--no-verify"), "{text}");
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001, WCTL-HOOK-003
+#[test]
+fn init_says_whether_commits_are_checked_and_installs_one_hook() -> Result<()> {
+    let shop = Shop::bare()?;
+    let shown = shop.ok(&["init"])?;
+    ensure!(shown.contains("Commits are not checked"), "{shown}");
+    ensure!(shown.contains("`workctl init --hook`"), "{shown}");
+    ensure!(!shop.hook().exists());
+
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("Installed the commit hook"), "{shown}");
+    let text = fs::read_to_string(shop.hook())?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("already installed"), "{shown}");
+    ensure!(fs::read_to_string(shop.hook())? == text);
+    let shown = shop.ok(&["init"])?;
+    ensure!(!shown.contains("not checked"), "{shown}");
+    let left: Vec<_> = fs::read_dir(shop.repo.join(".git/hooks"))?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("pre-commit") && !name.contains("sample"))
+        .collect();
+    ensure!(left == ["pre-commit"], "{left:?}");
+
+    // From a linked worktree it is the same hook.
+    let own = shop.root.join("own");
+    shop.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "mine",
+        &own.to_string_lossy(),
+    ])?;
+    let shown = shop.ok_with(WORKCTL, &own, &["init", "--hook"])?;
+    ensure!(shown.contains("already installed"), "{shown}");
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn a_hook_of_an_earlier_version_is_updated_but_not_one_that_was_edited() -> Result<()> {
+    let shop = Shop::bare()?;
+    shop.ok(&["init", "--hook"])?;
+    let current = fs::read_to_string(shop.hook())?;
+
+    // What an earlier version could have written: another body with a digest that fits.
+    let body = "exec /gone/workctl verify-write --hook\n";
+    fs::write(shop.root.join("body"), body)?;
+    let digest = shop.git(&["hash-object", "--no-filters", "../body"])?;
+    let mut lines = current.lines();
+    let shebang = lines.next().context("no first line")?;
+    let marker = lines.next().context("no second line")?;
+    let (words, _) = marker.rsplit_once(' ').context("no digest")?;
+    Shop::own_hook(
+        &shop.hook(),
+        &format!("{shebang}\n{words} {digest}\n{body}"),
+    )?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("Updated the commit hook"), "{shown}");
+    ensure!(fs::read_to_string(shop.hook())? == current);
+
+    let edited = current.replace("exec ", "echo checking\nexec ");
+    ensure!(edited != current);
+    Shop::own_hook(&shop.hook(), &edited)?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("already calls workctl"), "{shown}");
+    ensure!(fs::read_to_string(shop.hook())? == edited);
+    ensure!(!shop.ok(&["init"])?.contains("not checked"));
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001, WCTL-HOOK-003
+#[test]
+fn a_hook_of_somebody_else_stays_and_works_with_the_line_to_add() -> Result<()> {
+    let shop = Shop::bare()?;
+    let theirs = "#!/bin/sh\necho theirs\nexit 0\n";
+    Shop::own_hook(&shop.hook(), theirs)?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("was not installed"), "{shown}");
+    ensure!(fs::read_to_string(shop.hook())? == theirs);
+    ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
+
+    let line = line_to_add(&shown)?;
+    Shop::own_hook(
+        &shop.hook(),
+        &theirs.replacen('\n', &format!("\n{line}\n"), 1),
+    )?;
+    ensure!(
+        shop.ok(&["init", "--hook"])?
+            .contains("already calls workctl")
+    );
+    ensure!(!shop.ok(&["init"])?.contains("not checked"));
+    check_that_it_runs(&shop)
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
+    let shop = Shop::bare()?;
+    Shop::own_hook(&shop.hook(), "#!/bin/sh\n")?;
+    let place = shop.root.join("ada's copy");
+    fs::create_dir(&place)?;
+    let own = place.join(format!("workctl{EXE}"));
+    fs::copy(WORKCTL, &own)?;
+    let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    // The hook of somebody else may go on after the line.
+    let hook = format!("#!/bin/sh\n{}\necho went on\n", line_to_add(&shown)?);
+    Shop::own_hook(&shop.hook(), &hook)?;
+    check_that_it_runs(&shop)?;
+
+    let on_path = shop.root.join("tools");
+    fs::rename(&place, &on_path)?;
+    let path = std::env::split_paths(&plain_path()?)
+        .chain([on_path])
+        .collect::<Vec<_>>();
+    let path = std::env::join_paths(path)?;
+    let commit = |dir: &Path| -> Result<Output> {
+        let mut git = shop.command(dir, "git")?;
+        git.args(["commit", "--allow-empty", "-m", "work"]);
+        Ok(git.env("PATH", &path).output()?)
+    };
+    let person = commit(&shop.repo)?;
+    let text = self::shown(&person);
+    ensure!(
+        person.status.success() && text.contains("went on"),
+        "{text}"
+    );
+    let agent = commit(&shop.root.join("wt-app-1"))?;
+    let text = self::shown(&agent);
+    ensure!(
+        !agent.status.success() && text.contains("WORKCTL_CLAIM"),
+        "{text}"
+    );
+
+    // With no copy at all nothing was checked, so no commit is made.
+    shop.refused(&shop.repo, PERSON, &["--allow-empty"], &["workctl"])
+}
+
+/// Claims `APP-1` and sees that commits are checked there and nowhere else.
+fn check_that_it_runs(shop: &Shop) -> Result<()> {
+    let add = [
+        "add",
+        "APP-1",
+        "--segment",
+        "a",
+        "--title",
+        "T",
+        "--scope",
+        "a/**",
+    ];
+    shop.ok(&add)?;
+    shop.ok(&["claim", "APP-1", "--agent", "ada"])?;
+    let tree = shop.root.join("wt-app-1");
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    shop.stage(&tree, "a/x.txt", "task\n")?;
+    shop.refused(&tree, PERSON, &[], &[])?;
+    shop.passes(&tree, Some(&claim), &[])?;
+    shop.stage(&shop.repo, "b.txt", "person\n")?;
+    shop.passes(&shop.repo, PERSON, &[])?;
+    Ok(())
+}
+
+/// Makes `link` lead to a folder. Windows allows everybody to create junctions, but not links.
+fn link_folder(link: &Path, target: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link)?;
+    #[cfg(windows)]
+    {
+        let out = command::at(None, "cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([link, target])
+            .output()?;
+        ensure!(out.status.success(), "{}", shown(&out));
+    }
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
+    let shop = Shop::bare()?;
+    let hooks = shop.repo.join(".git/hooks");
+    let shared = shop.root.join("shared hooks");
+    fs::rename(&hooks, &shared)?;
+    link_folder(&hooks, &shared)?;
+    let count = || -> Result<usize> { Ok(fs::read_dir(&shared)?.count()) };
+    let before = count()?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("was not installed"), "{shown}");
+    line_to_add(&shown)?;
+    ensure!(count()? == before && !shared.join("pre-commit").exists());
+
+    // Not even if workctl wrote the hook there, for a clone that has the folder to itself.
+    let other = Shop::bare()?;
+    other.ok(&["init", "--hook"])?;
+    let text = fs::read_to_string(other.hook())?;
+    let hook = shared.join("pre-commit");
+    Shop::own_hook(&hook, &text)?;
+    let program = shop.root.join(format!("another{EXE}"));
+    fs::copy(WORKCTL, &program)?;
+    let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    ensure!(shown.contains("already calls workctl"), "{shown}");
+    ensure!(fs::read_to_string(&hook)? == text);
+    Ok(())
+}
+
+// Creating a link to a file needs a special right on Windows.
+// @spec WCTL-HOOK-001
+#[cfg(unix)]
+#[test]
+fn a_linked_hook_stays_a_link() -> Result<()> {
+    let shop = Shop::bare()?;
+    shop.ok(&["init", "--hook"])?;
+    let shared = shop.root.join("shared hook");
+    fs::rename(shop.hook(), &shared)?;
+    std::os::unix::fs::symlink(&shared, shop.hook())?;
+    let text = fs::read_to_string(&shared)?;
+    let program = shop.root.join("another");
+    fs::copy(WORKCTL, &program)?;
+    let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    ensure!(shown.contains("already calls workctl"), "{shown}");
+    ensure!(fs::symlink_metadata(shop.hook())?.is_symlink());
+    ensure!(fs::read_to_string(&shared)? == text);
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn a_hook_folder_that_others_share_is_not_written_to() -> Result<()> {
+    let shop = Shop::bare()?;
+    let shared = shop.root.join("everyone");
+    let absolute = shared.to_string_lossy().replace('\\', "/");
+    for (setting, file) in [
+        (absolute.as_str(), shared.join("pre-commit")),
+        (".githooks", shop.repo.join(".githooks/pre-commit")),
+        // husky generates `_` and starts the hooks beside it.
+        (".husky/_", shop.repo.join(".husky/pre-commit")),
+    ] {
+        shop.git(&["config", "core.hooksPath", setting])?;
+        let shown = shop.ok(&["init", "--hook"])?;
+        ensure!(shown.contains("was not installed"), "{shown}");
+        let named = shown.replace('\\', "/");
+        let wanted = file.to_string_lossy().replace('\\', "/");
+        ensure!(named.contains(&wanted), "`{wanted}` missing: {shown}");
+        ensure!(shown.contains("every checkout has its own") == (setting != absolute));
+        ensure!(!file.exists() && !shop.hook().exists());
+        ensure!(!shared.exists() && !shop.repo.join(".husky").exists());
+        ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
+    }
+
+    shop.git(&["config", "core.hooksPath", &absolute])?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(shown.contains("It needs workctl on PATH"), "{shown}");
+    let line = line_to_add(&shown)?;
+    let hook = shared.join("pre-commit");
+    Shop::own_hook(&hook, &format!("#!/bin/sh\n{line}\necho shared\n"))?;
+    ensure!(!shop.ok(&["init"])?.contains("not checked"));
+
+    // People without workctl can commit, but nobody can in a task's checkout.
+    shop.stage(&shop.repo, "b.txt", "without\n")?;
+    shop.passes(&shop.repo, PERSON, &[])?;
+    shop.write(".worktree-lease.json", "{}")?;
+    shop.stage(&shop.repo, "b.txt", "with a lease\n")?;
+    shop.refused(&shop.repo, PERSON, &[], &["workctl"])?;
+    fs::remove_file(shop.repo.join(".worktree-lease.json"))?;
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001, WCTL-HOOK-003
+#[test]
+fn a_configured_folder_inside_the_git_directory_is_used() -> Result<()> {
+    let shop = Shop::bare()?;
+    let folder = shop.repo.join(".git/own hooks");
+    let setting = folder.to_string_lossy().replace('\\', "/");
+    shop.git(&["config", "core.hooksPath", &setting])?;
+    shop.ok(&["init", "--hook"])?;
+    ensure!(folder.join("pre-commit").is_file() && !shop.hook().exists());
+    check_that_it_runs(&shop)?;
+
+    // A relative folder is looked up in each checkout, and a linked one has no `.git` folder.
+    shop.git(&["config", "core.hooksPath", ".git/hooks"])?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    let way_out = "git config --unset core.hooksPath";
+    ensure!(shown.contains(way_out), "{shown}");
+    ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
+    shop.git(&["config", "--unset", "core.hooksPath"])?;
+    ensure!(!shop.ok(&["init"])?.contains("not checked"));
+    Ok(())
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn a_relative_folder_from_the_global_configuration_is_overridden_for_one_clone() -> Result<()> {
+    let shop = Shop::bare()?;
+    // This is the test's own file: `GIT_CONFIG_GLOBAL` names it.
+    let global = shop.root.join("gitconfig");
+    let mut text = fs::read_to_string(&global)?;
+    text.push_str("[core]\n\thooksPath = .git/hooks\n");
+    fs::write(&global, &text)?;
+    let shown = shop.ok(&["init", "--hook"])?;
+    ensure!(!shown.contains("--unset"), "{shown}");
+    let folder = shown
+        .split("`git config core.hooksPath \"")
+        .nth(1)
+        .and_then(|rest| rest.split_once("\"`"))
+        .with_context(|| format!("no way out: {shown}"))?
+        .0;
+    ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
+
+    shop.git(&["config", "core.hooksPath", folder])?;
+    ensure!(!shop.ok(&["init"])?.contains("not checked"));
+    ensure!(fs::read_to_string(&global)? == text);
+    check_that_it_runs(&shop)
+}
+
+// @spec WCTL-HOOK-001
+#[test]
+fn the_hook_starts_its_own_copy_then_the_one_on_path_and_else_refuses() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    // A name that has to be quoted.
+    let place = shop.root.join("ada's $HOME `copy`");
+    fs::create_dir(&place)?;
+    let own = place.join(format!("workctl{EXE}"));
+    fs::copy(WORKCTL, &own)?;
+    let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
+    ensure!(shown.contains("Updated the commit hook"), "{shown}");
+    shop.stage(&tree, "a/x.txt", "one\n")?;
+    shop.refused(&tree, PERSON, &[], &["WORKCTL_CLAIM"])?;
+    shop.passes(&tree, Some(&claim), &[])?;
+
+    fs::remove_dir_all(&place)?;
+    shop.stage(&tree, "a/x.txt", "two\n")?;
+    let parts = ["was not checked", "ada's $HOME `copy`", "init --hook"];
+    shop.refused(&tree, Some(&claim), &[], &parts)?;
+
+    let on_path = shop.root.join("tools");
+    fs::create_dir(&on_path)?;
+    fs::copy(WORKCTL, on_path.join(format!("workctl{EXE}")))?;
+    let path = std::env::split_paths(&plain_path()?)
+        .chain([on_path])
+        .collect::<Vec<_>>();
+    let out = shop
+        .command(&tree, "git")?
+        .args(["commit", "-qm", "work"])
+        .env("PATH", std::env::join_paths(path)?)
+        .env("WORKCTL_CLAIM", &claim)
+        .output()?;
+    ensure!(out.status.success(), "{}", self::shown(&out));
+    Ok(())
+}

@@ -11,8 +11,8 @@ use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
 use crate::git::repo_root;
 use crate::output;
 use crate::readiness::{
-    OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
-    is_active_task_claim, load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, TaskReadiness, evaluate_all,
+    in_read_snapshot, is_active_task_claim, load_open_integration_leases,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +41,7 @@ pub fn run() -> Result<()> {
 }
 
 /// Renders the compact multi-agent dashboard for the open queue.
-// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-REC-002
+// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-READY-004, WCTL-REC-002
 fn render(conn: &Connection, cwd: &Path) -> Result<String> {
     let now = now_epoch_secs()?;
     render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))
@@ -70,7 +70,32 @@ fn render_with(
     if let Some(reason) = config_problem(&evaluated) {
         writeln!(out, "config | {reason}")?;
     }
+    for warning in format_warnings(&evaluated) {
+        writeln!(out, "warn | {warning}")?;
+    }
     Ok(out)
+}
+
+// @spec WCTL-SUM-001, WCTL-READY-004
+fn format_warnings(evaluated: &[TaskReadiness]) -> Vec<String> {
+    evaluated
+        .iter()
+        .flat_map(|eval| eval.warnings.iter().map(move |warning| (eval, warning)))
+        .map(|(eval, warning)| {
+            let ReadinessWarning::InReviewOverlap {
+                task_id, overlaps, ..
+            } = warning;
+            let pairs: Vec<String> = overlaps
+                .iter()
+                .map(|pair| format!("{} ~ {}", pair.task_scope, pair.conflicting_scope))
+                .collect();
+            format!(
+                "{} | in_review_overlap | task={task_id} | {}",
+                eval.id,
+                pairs.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// Returns why the configuration blocks new claims. Every affected task reports the same file.

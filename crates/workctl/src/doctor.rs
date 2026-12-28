@@ -18,8 +18,9 @@ use crate::gc::{
 use crate::git::repo_root;
 use crate::output;
 use crate::readiness::{
-    OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
-    is_active_task_claim, live_integration_for_task, load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, ScopeOverlap, TaskReadiness,
+    evaluate_all, in_read_snapshot, is_active_task_claim, live_integration_for_task,
+    load_open_integration_leases,
 };
 use crate::rules::{self, Target};
 use crate::trust::{self, TrustStatus};
@@ -195,6 +196,16 @@ pub struct LeaseFileMismatch {
     pub lease_file: String,
 }
 
+/// Task whose scope overlaps one that waits for a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InReviewOverlap {
+    pub task_id: String,
+    pub in_review_task_id: String,
+    pub in_review_agent: Option<String>,
+    pub overlaps: Vec<ScopeOverlap>,
+    pub detail: String,
+}
+
 /// Task and integration lease health findings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LeaseDiagnostics {
@@ -203,6 +214,7 @@ pub struct LeaseDiagnostics {
     pub expired_integration_leases: Vec<ExpiredIntegrationLease>,
     pub recovery_required: Vec<RecoveryRequired>,
     pub lease_file_mismatches: Vec<LeaseFileMismatch>,
+    pub in_review_overlap: Vec<InReviewOverlap>,
 }
 
 /// Usability of the repository configuration.
@@ -618,7 +630,7 @@ fn resolve_worktree_path(primary_root: &Path, recorded: &str) -> PathBuf {
     }
 }
 
-// @spec WCTL-DOC-002
+// @spec WCTL-DOC-002, WCTL-READY-004
 fn diagnose_leases(
     tasks: &[TaskRecord],
     integrations: &[OpenIntegrationLease],
@@ -632,7 +644,8 @@ fn diagnose_leases(
         .map(|il| (il.task_id.as_str(), il))
         .collect();
     let evaluated = evaluate_all(tasks, integrations, checkouts, now);
-    let recovery_required = evaluated.iter().filter_map(recovery_finding).collect();
+    let recovery_required = evaluated.iter().flat_map(recovery_findings).collect();
+    let in_review_overlap = evaluated.iter().flat_map(review_overlaps).collect();
     let readiness_by_id: BTreeMap<String, bool> = evaluated
         .into_iter()
         .map(|eval| (eval.id, eval.claimable))
@@ -673,11 +686,30 @@ fn diagnose_leases(
         expired_integration_leases: expired_integration,
         recovery_required,
         lease_file_mismatches: Vec::new(),
+        in_review_overlap,
     }
 }
 
-fn recovery_finding(eval: &TaskReadiness) -> Option<RecoveryRequired> {
-    eval.blockers.iter().find_map(|blocker| {
+fn review_overlaps(eval: &TaskReadiness) -> impl Iterator<Item = InReviewOverlap> {
+    eval.warnings.iter().map(|warning| {
+        let ReadinessWarning::InReviewOverlap {
+            task_id,
+            agent,
+            overlaps,
+            detail,
+        } = warning;
+        InReviewOverlap {
+            task_id: eval.id.clone(),
+            in_review_task_id: task_id.clone(),
+            in_review_agent: agent.clone(),
+            overlaps: overlaps.clone(),
+            detail: detail.clone(),
+        }
+    })
+}
+
+fn recovery_findings(eval: &TaskReadiness) -> impl Iterator<Item = RecoveryRequired> {
+    eval.blockers.iter().filter_map(|blocker| {
         let ReadinessBlocker::Recovery {
             code,
             resumable,
@@ -887,7 +919,7 @@ fn append_worktree_findings(
             task_id: Some(item.task_id.clone()),
             path: Some(item.path.clone()),
             detail: format!(
-                "clean worktree for done task `{}` at `{}` (run `workctl gc-worktrees`)",
+                "clean worktree for done task `{}` at `{}` (`workctl gc-worktrees` shows whether it can be removed, and removes it only with `--apply`)",
                 item.task_id, item.path
             ),
         });
@@ -948,6 +980,16 @@ fn append_recovery_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<D
 
 fn append_lease_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
     append_recovery_findings(leases, findings);
+    for item in &leases.in_review_overlap {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "in_review_overlap".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!("task `{}` has a {}", item.task_id, item.detail),
+        });
+    }
     for item in &leases.expired_claimed_leases {
         let elapsed = item
             .expired_seconds

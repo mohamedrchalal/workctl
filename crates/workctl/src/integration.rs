@@ -3,23 +3,61 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use anyhow::{Context, Result, anyhow, ensure};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Value, json};
 
 use crate::build_target::{TargetResolutionPolicy, resolve_for_checkout};
-use crate::config::{ClaimRules, DEFAULT_TARGET, Profile};
+use crate::config::{CONFIG_FILE, ClaimRules, DEFAULT_TARGET, Profile};
 use crate::db::{TaskRecord, add_missing_columns, append_event, fetch_task, now_epoch_secs};
 use crate::git::repo_root;
 use crate::handoff::{pin_legacy_submission, reviewed_source};
 use crate::integration_git::{
     check_candidate, is_ancestor, publish_local, recover_local_checkout, resolve,
 };
+use crate::integration_identity::{ReviewArg, belongs_to, issue};
 use crate::rules::{self, Rules, Target};
 use crate::trust;
 
+use integration_scope::{Accepted, Change, Landed, Landing, read_reason};
+
+#[path = "integration_scope.rs"]
+mod integration_scope;
+
+/// How long a command waits for another one that is writing, as long as for the lease lock.
+///
+/// A publication holds the write lock while Git moves the branch and updates its checkout. A slow
+/// hook or a large checkout takes longer than the five seconds that `open_db` allows, and then the
+/// renewal of another agent would fail although nothing is wrong with its claim.
+// @spec WCTL-INT-012
+const WRITE_WAIT: Duration = Duration::from_secs(60);
+
+/// Starts a transaction that writes, and says in plain words if the wait for another one was too
+/// long.
+// @spec WCTL-INT-012
+fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| {
+            if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+                anyhow!(
+                    "another workctl command is still writing to the ledger after {}s, probably a publication that waits for Git; try again",
+                    WRITE_WAIT.as_secs()
+                )
+            } else {
+                error.into()
+            }
+        })
+}
+
+/// Creates or upgrades the table of reviews. Every command that writes calls this after it opened
+/// the ledger, so this is also where it learns to wait for a publication.
+// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-012
 pub fn init_schema(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(WRITE_WAIT)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS integration_leases (
             task_id TEXT PRIMARY KEY REFERENCES tasks(id),
@@ -30,7 +68,10 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             attempt INTEGER NOT NULL,
             target_branch TEXT,
             lease_secs INTEGER,
-            review_token TEXT
+            review_token TEXT,
+            self_review INTEGER,
+            allowed_reason TEXT,
+            allowed_paths TEXT
         );"
     )?;
     add_missing_columns(
@@ -40,8 +81,69 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             ("target_branch", "TEXT"),
             ("lease_secs", "INTEGER"),
             ("review_token", "TEXT"),
+            ("self_review", "INTEGER"),
+            ("allowed_reason", "TEXT"),
+            ("allowed_paths", "TEXT"),
         ],
     )
+}
+
+/// The caller of a command that acts on a claimed review.
+#[derive(Debug, Clone, Copy)]
+pub struct Reviewer<'a> {
+    pub agent: &'a str,
+    /// Must match if it is given. It proves nothing, because `integrate status` prints it.
+    pub fence: Option<i64>,
+    pub review: &'a ReviewArg,
+}
+
+impl Reviewer<'_> {
+    /// Loads the review of `id` and proves that this caller holds it.
+    // @spec WCTL-INT-008, WCTL-INT-009
+    fn held(self, conn: &Connection, id: &str) -> Result<Lease> {
+        let (lease, proven) = self.named(conn, id)?;
+        ensure!(
+            proven || !lease.closed(),
+            "the review of `{id}` is already {}",
+            lease.phase
+        );
+        ensure!(
+            proven,
+            "the review of `{id}` was claimed by an older version and has no identity; release it with `workctl integrate release {id} --agent {} --fence {}`, or let it expire, and claim it again",
+            lease.agent,
+            lease.fence
+        );
+        Ok(lease)
+    }
+
+    /// Like [`Self::held`], but the fence is enough for a review from before review identities.
+    // @spec WCTL-INT-009
+    fn releasable(self, conn: &Connection, id: &str) -> Result<Lease> {
+        let (lease, proven) = self.named(conn, id)?;
+        ensure!(
+            proven || self.fence.is_some(),
+            "the review of `{id}` was claimed by an older version and has no identity; pass --fence as shown by `workctl integrate status`"
+        );
+        Ok(lease)
+    }
+
+    /// Returns the review and whether the caller proved to hold it.
+    fn named(self, conn: &Connection, id: &str) -> Result<(Lease, bool)> {
+        let lease = lookup(conn, id)?.with_context(|| format!("no integration lease for {id}"))?;
+        let proven = self.review.check(conn, id)?;
+        ensure!(
+            lease.agent == self.agent,
+            "the review of `{id}` is held by `{}`, not `{}`",
+            lease.agent,
+            self.agent
+        );
+        ensure!(
+            self.fence.is_none_or(|fence| fence == lease.fence),
+            "integration fence mismatch for `{id}`: the review has fence {}",
+            lease.fence
+        );
+        Ok((lease, proven))
+    }
 }
 
 #[derive(Debug)]
@@ -60,24 +162,38 @@ struct Lease {
     /// Branch that this review publishes to.
     target: String,
     duration_secs: i64,
+    /// Whether the reviewer has held the task. Unknown for reviews of older versions.
+    self_review: Option<bool>,
+    /// What the latest verification accepted outside the scope.
+    accepted: Option<Accepted>,
 }
 
 /// What a verification runs, decided before it starts.
 #[derive(Debug)]
 struct Plan {
     rules: Rules,
+    accepted: Option<Accepted>,
     cargo_target_dir: Option<PathBuf>,
 }
 
 impl Plan {
-    /// Reads the rules from the pinned base, never from the candidate, and requires trust.
-    // @spec WCTL-CFG-003, WCTL-TRUST-001, WCTL-CFG-010
-    fn load(conn: &Connection, root: &Path, lease: &Lease) -> Result<Self> {
+    /// Reads the rules from the pinned base, never from the candidate. Requires that the task may
+    /// change what the candidate changes, and that the checks are trusted.
+    // @spec WCTL-CFG-003, WCTL-TRUST-001, WCTL-CFG-010, WCTL-INT-005
+    fn load(
+        conn: &Connection,
+        root: &Path,
+        task: &TaskRecord,
+        lease: &Lease,
+        reason: Option<&str>,
+    ) -> Result<Self> {
         let target = Target {
             branch: lease.target.clone(),
             recorded: true,
         };
         let rules = rules::at_commit(root, target, lease.base.clone())?;
+        let accepted =
+            Change::between(root, &rules, &lease.base, &lease.candidate)?.judge(task, reason)?;
         trust::require(conn, &rules)?;
         let cargo_target_dir = match rules.config.profile {
             Profile::Rust => Some(
@@ -88,17 +204,20 @@ impl Plan {
         };
         Ok(Self {
             rules,
+            accepted,
             cargo_target_dir,
         })
     }
 
-    fn run(&self, root: &Path, candidate: &str) -> Result<()> {
+    /// Runs the checks and returns how many ignored files they could see.
+    fn run(&self, root: &Path, candidate: &str) -> Result<usize> {
         rules::check_candidate_file(root, &self.rules, candidate)?;
         check_candidate(
             root,
             candidate,
             &self.rules.config.checks,
             self.cargo_target_dir.as_deref(),
+            &self.rules.config.disposable_files,
         )
     }
 
@@ -111,12 +230,19 @@ impl Plan {
         if let Some(dir) = &self.cargo_target_dir {
             fields["cargo_target_dir"] = json!(dir.display().to_string());
         }
+        if let Some(accepted) = &self.accepted {
+            fields["out_of_scope"] = accepted.evidence();
+        }
         fields
     }
 }
 
 impl Lease {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        // These columns say nothing about a review that an older version claimed.
+        let current = row
+            .get::<_, Option<String>>("review_token")?
+            .is_some_and(|identity| belongs_to(&identity, row.get("fence").unwrap_or_default()));
         Ok(Self {
             id: row.get("task_id")?,
             agent: row.get("agent")?,
@@ -136,7 +262,15 @@ impl Lease {
             duration_secs: row
                 .get::<_, Option<i64>>("lease_secs")?
                 .unwrap_or_else(|| ClaimRules::builtin().lease_secs),
+            self_review: row
+                .get::<_, Option<bool>>("self_review")?
+                .filter(|_| current),
+            accepted: read_accepted(row)?.filter(|_| current),
         })
+    }
+
+    fn closed(&self) -> bool {
+        matches!(self.phase.as_str(), "released" | "published")
     }
 
     fn live(&self, now: i64) -> bool {
@@ -152,7 +286,7 @@ impl Lease {
     }
 
     fn availability(&self, task_state: &str, task_fence: i64, now: i64) -> &'static str {
-        if matches!(self.phase.as_str(), "released" | "published") {
+        if self.closed() {
             return "closed";
         }
         if task_state != "in_review" || task_fence != self.task_fence {
@@ -166,15 +300,6 @@ impl Lease {
             Ok(_) => "stale",
             Err(_) => "source-unavailable",
         }
-    }
-
-    fn check_owner(&self, agent: &str, fence: i64) -> Result<()> {
-        ensure!(
-            self.agent == agent && self.fence == fence,
-            "integration owner or fence mismatch for {}",
-            self.id
-        );
-        Ok(())
     }
 
     fn admit(&self, task: &TaskRecord, now: i64) -> Result<()> {
@@ -225,7 +350,8 @@ impl Lease {
         let mut evidence = json!({"integration_fence":self.fence,"task_fence":self.task_fence,
             "source_branch":self.branch,"source_oid":self.source,"base_oid":self.base,
             "candidate_oid":self.candidate,"phase":self.phase,"attempt":self.attempt,
-            "expires_at":self.expires_at,"detail":detail,"target_branch":self.target});
+            "expires_at":self.expires_at,"detail":detail,"target_branch":self.target,
+            "self_review":self.self_review});
         if let (Some(Value::Object(extra)), Some(fields)) = (extra, evidence.as_object_mut()) {
             fields.extend(extra.clone());
         }
@@ -258,20 +384,42 @@ impl Lease {
         extra: Option<&Value>,
         now: i64,
     ) -> Result<()> {
+        let (reason, paths) = match &self.accepted {
+            Some(accepted) => (
+                Some(&accepted.reason),
+                Some(serde_json::to_string(&accepted.paths)?),
+            ),
+            None => (None, None),
+        };
         let changed = tx.execute(
-            "UPDATE integration_leases SET phase=?3, expires_at=?4, attempt=?5
+            "UPDATE integration_leases SET phase=?3, expires_at=?4, attempt=?5,
+             allowed_reason=?6, allowed_paths=?7
              WHERE task_id=?1 AND fence=?2",
             params![
                 self.id,
                 self.fence,
                 self.phase,
                 self.expires_at,
-                self.attempt
+                self.attempt,
+                reason,
+                paths
             ],
         )?;
         ensure!(changed == 1, "integration lease changed for {}", self.id);
         self.log_with(tx, event, detail, extra, now)
     }
+}
+
+fn read_accepted(row: &Row<'_>) -> rusqlite::Result<Option<Accepted>> {
+    let reason: Option<String> = row.get("allowed_reason")?;
+    let paths: Option<String> = row.get("allowed_paths")?;
+    let (Some(reason), Some(paths)) = (reason, paths) else {
+        return Ok(None);
+    };
+    let paths = serde_json::from_str(&paths).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(Some(Accepted { reason, paths }))
 }
 
 fn lookup(conn: &Connection, id: &str) -> Result<Option<Lease>> {
@@ -315,14 +463,27 @@ struct Pins<'a> {
     lease_secs: i64,
 }
 
-// @spec WCTL-INT-001, WCTL-CFG-006
+/// Returns `true` if a claim on the task was ever made under this name. Names are statements, so
+/// `false` does not prove that somebody else did the work.
+// @spec WCTL-INT-010
+fn has_held(conn: &Connection, id: &str, agent: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 AND agent = ?2
+         AND event_type IN ('task_claimed', 'task_recovered'))",
+        [id, agent],
+        |row| row.get(0),
+    )?)
+}
+
+/// Gives the review to `agent` and returns it with its new identity.
+// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-010, WCTL-CFG-006
 fn grant(
     tx: &Transaction<'_>,
     task: &TaskRecord,
     pins: Pins<'_>,
     agent: &str,
     now: i64,
-) -> Result<Lease> {
+) -> Result<(Lease, String)> {
     let previous = lookup(tx, &task.id)?;
     if let Some(old) = previous.as_ref().filter(|old| old.matches_task(task)) {
         ensure!(
@@ -356,28 +517,50 @@ fn grant(
         attempt: 0,
         target: pins.target.to_owned(),
         duration_secs: pins.lease_secs,
+        self_review: Some(has_held(tx, &task.id, agent)?),
+        accepted: None,
     };
+    let identity = issue(tx, fence)?;
     tx.execute("INSERT INTO integration_leases
-        (task_id,agent,fence,task_fence,source_branch,source_oid,base_oid,candidate_oid,expires_at,phase,attempt,target_branch,lease_secs)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'claimed',0,?10,?11)
+        (task_id,agent,fence,task_fence,source_branch,source_oid,base_oid,candidate_oid,expires_at,phase,attempt,target_branch,lease_secs,
+        review_token,self_review)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'claimed',0,?10,?11,?12,?13)
         ON CONFLICT(task_id) DO UPDATE SET agent=excluded.agent,fence=excluded.fence,
         task_fence=excluded.task_fence,source_branch=excluded.source_branch,source_oid=excluded.source_oid,
         base_oid=excluded.base_oid,candidate_oid=excluded.candidate_oid,expires_at=excluded.expires_at,
-        phase='claimed',attempt=0,target_branch=excluded.target_branch,lease_secs=excluded.lease_secs",
-        params![lease.id,lease.agent,fence,lease.task_fence,lease.branch,lease.source,lease.base,lease.candidate,lease.expires_at,lease.target,lease.duration_secs])?;
+        phase='claimed',attempt=0,target_branch=excluded.target_branch,lease_secs=excluded.lease_secs,
+        review_token=excluded.review_token,self_review=excluded.self_review,allowed_reason=NULL,allowed_paths=NULL",
+        params![lease.id,lease.agent,fence,lease.task_fence,lease.branch,lease.source,lease.base,lease.candidate,lease.expires_at,lease.target,lease.duration_secs,
+        identity,lease.self_review])?;
     lease.log(tx, "integration_claimed", None, now)?;
-    Ok(lease)
+    Ok((lease, identity))
 }
 
-// @spec WCTL-INT-001, WCTL-CFG-002, WCTL-CFG-004
-pub fn claim(conn: &mut Connection, id: &str, agent: &str, candidate: Option<&str>) -> Result<i64> {
+/// A granted review. The identity exists nowhere else outside the ledger, so this has no `Debug`.
+pub struct ClaimedReview {
+    pub fence: i64,
+    pub self_review: bool,
+    pub identity: String,
+}
+
+// @spec WCTL-INT-001, WCTL-INT-010, WCTL-CFG-002, WCTL-CFG-004
+pub fn claim(
+    conn: &mut Connection,
+    id: &str,
+    agent: &str,
+    candidate: Option<&str>,
+) -> Result<ClaimedReview> {
     ensure!(!agent.trim().is_empty(), "integration agent is required");
     pin_legacy_submission(conn, id)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let task = submission(&tx, id)?;
     let source = reviewed_source(&tx, &task)?;
     let rules = rules::load(Some(&tx), &repo_root()?)?;
     let branch_name = rules.target.branch.as_str();
+    ensure!(
+        rules.config.self_review || !has_held(&tx, id, agent)?,
+        "`{agent}` has held `{id}`, and `self_review = false` in `{CONFIG_FILE}` on `{branch_name}` requires another reviewer"
+    );
     let base = match rules.commit {
         Some(commit) => commit,
         None => branch_tip(branch_name)?,
@@ -405,31 +588,38 @@ pub fn claim(conn: &mut Connection, id: &str, agent: &str, candidate: Option<&st
         target: branch_name,
         lease_secs: rules.config.lease_secs(),
     };
-    let lease = grant(&tx, &task, pins, agent, now_epoch_secs()?)?;
+    let (lease, identity) = grant(&tx, &task, pins, agent, now_epoch_secs()?)?;
     tx.commit()?;
-    Ok(lease.fence)
+    Ok(ClaimedReview {
+        fence: lease.fence,
+        self_review: lease.self_review == Some(true),
+        identity,
+    })
 }
 
-fn owned(conn: &Connection, id: &str, agent: &str, fence: i64, now: i64) -> Result<Lease> {
+fn owned(conn: &Connection, id: &str, caller: Reviewer<'_>, now: i64) -> Result<Lease> {
     let task = submission(conn, id)?;
-    let lease = lookup(conn, id)?.with_context(|| format!("no integration lease for {id}"))?;
-    lease.check_owner(agent, fence)?;
+    active(caller.held(conn, id)?, &task, now)
+}
+
+fn active(lease: Lease, task: &TaskRecord, now: i64) -> Result<Lease> {
+    let id = &task.id;
     ensure!(
         lease.live(now),
         "integration lease for {id} expired or inactive"
     );
     ensure!(
-        lease.matches_task(&task),
+        lease.matches_task(task),
         "task {id} was resubmitted after review claim"
     );
     Ok(lease)
 }
 
-// @spec WCTL-INT-001
-pub fn heartbeat(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+// @spec WCTL-INT-001, WCTL-INT-008
+pub fn heartbeat(conn: &mut Connection, id: &str, caller: Reviewer<'_>) -> Result<()> {
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
-    let mut lease = owned(&tx, id, agent, fence, now)?;
+    let mut lease = owned(&tx, id, caller, now)?;
     lease.check_source()?;
     lease.expires_at = now + lease.duration_secs;
     lease.save(&tx, "integration_heartbeat", None, now)?;
@@ -437,11 +627,12 @@ pub fn heartbeat(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Re
     Ok(())
 }
 
-// @spec WCTL-INT-001
-pub fn release(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-009
+pub fn release(conn: &mut Connection, id: &str, caller: Reviewer<'_>) -> Result<()> {
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
-    let mut lease = owned(&tx, id, agent, fence, now)?;
+    let task = submission(&tx, id)?;
+    let mut lease = active(caller.releasable(&tx, id)?, &task, now)?;
     lease.check_source()?;
     lease.phase = "released".into();
     lease.expires_at = now;
@@ -453,13 +644,14 @@ pub fn release(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resu
 fn start_attempt(
     tx: &Transaction<'_>,
     id: &str,
-    agent: &str,
-    fence: i64,
+    caller: Reviewer<'_>,
+    accepted: Option<Accepted>,
     evidence: Option<&Value>,
     now: i64,
 ) -> Result<Lease> {
-    let mut lease = owned(tx, id, agent, fence, now)?;
+    let mut lease = owned(tx, id, caller, now)?;
     lease.phase = "checking".into();
+    lease.accepted = accepted;
     lease.attempt = lease
         .attempt
         .checked_add(1)
@@ -468,17 +660,32 @@ fn start_attempt(
     Ok(lease)
 }
 
-/// Runs the checks for a pinned candidate and returns the Cargo target directory it used, if any.
-// @spec WCTL-INT-002, WCTL-BUILD-001, WCTL-BUILD-002, WCTL-TRUST-001
-pub fn verify(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Result<Option<PathBuf>> {
+/// Compares a pinned candidate with the scope of its task, runs the checks for it, and returns the
+/// Cargo target directory it used, if any. `allow` is the reason for accepting files outside the
+/// scope.
+// @spec WCTL-INT-002, WCTL-INT-005, WCTL-INT-006, WCTL-BUILD-001, WCTL-BUILD-002, WCTL-TRUST-001
+pub fn verify(
+    conn: &mut Connection,
+    id: &str,
+    caller: Reviewer<'_>,
+    allow: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    let reason = read_reason(allow)?;
     let root = repo_root()?;
-    // A review's base and target never change under one fence, so they can be read ahead.
-    let pinned = owned(conn, id, agent, fence, now_epoch_secs()?)?;
-    let plan = Plan::load(conn, &root, &pinned)?;
-    let evidence = plan.evidence();
+    // The pins of a review never change under one identity, so they can be read ahead.
+    let pinned = owned(conn, id, caller, now_epoch_secs()?)?;
+    let plan = Plan::load(conn, &root, &submission(conn, id)?, &pinned, reason)?;
+    let mut evidence = plan.evidence();
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let attempt = start_attempt(&tx, id, agent, fence, Some(&evidence), now_epoch_secs()?)?;
+    let tx = begin(conn)?;
+    let attempt = start_attempt(
+        &tx,
+        id,
+        caller,
+        plan.accepted.clone(),
+        Some(&evidence),
+        now_epoch_secs()?,
+    )?;
     tx.commit()?;
 
     let checks = attempt
@@ -486,23 +693,26 @@ pub fn verify(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resul
         .and_then(|()| attempt.check_base())
         .and_then(|()| plan.run(&root, &attempt.candidate));
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
-    let mut current = owned(&tx, id, agent, fence, now)?;
+    let mut current = owned(&tx, id, caller, now)?;
     ensure!(
         current.is_attempt(&attempt),
         "integration verification attempt for {id} was superseded"
     );
-    let result = checks
-        .and_then(|()| current.check_source())
-        .and_then(|()| current.check_base());
+    let result = checks.and_then(|ignored| {
+        current.check_source()?;
+        current.check_base()?;
+        Ok(ignored)
+    });
     let now = now_epoch_secs()?;
     ensure!(
         current.live(now),
         "integration lease expired during verification for {id}"
     );
     match &result {
-        Ok(()) => {
+        Ok(ignored) => {
+            evidence["ignored_files"] = json!(ignored);
             current.phase = "verified".into();
             current.save_with(&tx, "integration_verified", None, Some(&evidence), now)?;
         }
@@ -518,7 +728,7 @@ pub fn verify(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resul
         }
     }
     tx.commit()?;
-    result.map(|()| plan.cargo_target_dir)
+    result.map(|_| plan.cargo_target_dir)
 }
 
 fn complete(
@@ -527,8 +737,13 @@ fn complete(
     agent: Option<&str>,
     source: &str,
     main: &str,
+    extra: Option<&Value>,
     now: i64,
 ) -> Result<()> {
+    let mut payload = json!({"previous_state":"in_review","source_oid":source,"main_oid":main});
+    if let (Some(Value::Object(extra)), Some(fields)) = (extra, payload.as_object_mut()) {
+        fields.extend(extra.clone());
+    }
     let changed = tx.execute(
         "UPDATE tasks SET state='done', lease_expires_at=NULL, updated_at=?3
         WHERE id=?1 AND state='in_review' AND fence_token=?2",
@@ -541,7 +756,7 @@ fn complete(
         "task_done",
         agent,
         Some(task.fence_token),
-        &json!({"previous_state":"in_review","source_oid":source,"main_oid":main}).to_string(),
+        &payload.to_string(),
         now,
     )
 }
@@ -552,20 +767,49 @@ fn record_publication(
     task: &TaskRecord,
     main: &str,
     detail: &str,
+    extra: Option<&Value>,
     now: i64,
 ) -> Result<()> {
     lease.phase = "published".into();
     lease.expires_at = now;
     lease.save(tx, "integration_published", Some(detail), now)?;
-    complete(tx, task, Some(&lease.agent), &lease.source, main, now)
+    let agent = Some(lease.agent.as_str());
+    complete(tx, task, agent, &lease.source, main, extra, now)
 }
 
-// @spec WCTL-INT-003
-pub fn publish(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+/// Where a publication left the target branch.
+#[derive(Debug)]
+pub struct Published {
+    pub target: String,
+    pub tip: String,
+    /// The commit that the target was forwarded from, unless it already had the candidate.
+    pub forwarded_from: Option<String>,
+}
+
+/// Lands a verified candidate and completes its task, or finishes a publication that was
+/// interrupted.
+///
+/// Others wait for the write lock of this transaction, so it holds only what must be one step with
+/// the ledger. The files are compared with the scope from commits that cannot change, before it
+/// starts. Inside, the result is judged against the task and the review as they are then.
+// @spec WCTL-INT-003, WCTL-INT-005, WCTL-INT-012
+pub fn publish(conn: &mut Connection, id: &str, caller: Reviewer<'_>) -> Result<Published> {
+    let seen = caller.held(conn, id)?;
+    let change = if seen.phase == "published" {
+        None
+    } else {
+        let root = repo_root()?;
+        Some(Change::pinned(
+            &root,
+            &seen.target,
+            &seen.base,
+            &seen.candidate,
+        )?)
+    };
+
+    let tx = begin(conn)?;
     let task = fetch_task(&tx, id)?.with_context(|| format!("unknown task {id}"))?;
-    let mut lease = lookup(&tx, id)?.with_context(|| format!("no integration lease for {id}"))?;
-    lease.check_owner(agent, fence)?;
+    let mut lease = caller.held(&tx, id)?;
     let target = lease.target.clone();
     let main = branch_tip(&target)?;
     if task.state == "done" && lease.phase == "published" {
@@ -573,13 +817,21 @@ pub fn publish(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resu
             is_ancestor(&lease.candidate, &main)?,
             "published revision is no longer reachable from {target}"
         );
-        return Ok(());
+        return Ok(Published {
+            target,
+            tip: main,
+            forwarded_from: None,
+        });
     }
     lease.check_source()?;
     let already_landed = is_ancestor(&lease.candidate, &main)?;
     // Admission occurs under BEGIN IMMEDIATE. No owner or task fence can change
     // before commit, including when the clock crosses the deadline during Git's CAS.
     lease.admit(&task, now_epoch_secs()?)?;
+    change
+        .filter(|change| change.is_between(&lease.base, &lease.candidate))
+        .with_context(|| format!("the review of {id} changed; nothing was published, try again"))?
+        .confirm(&task, lease.accepted.as_ref())?;
     if already_landed {
         recover_local_checkout(&target)?;
     } else {
@@ -607,18 +859,27 @@ pub fn publish(conn: &mut Connection, id: &str, agent: &str, fence: i64) -> Resu
     } else {
         "fast-forward".to_owned()
     };
-    record_publication(&tx, &mut lease, &task, &main, &detail, now)?;
+    record_publication(&tx, &mut lease, &task, &main, &detail, None, now)?;
     tx.commit()?;
-    Ok(())
+    Ok(Published {
+        target,
+        tip: main,
+        forwarded_from: (!already_landed).then_some(lease.base),
+    })
 }
 
-// @spec WCTL-INT-004, WCTL-INT-003
-pub fn mark_done(conn: &mut Connection, id: &str) -> Result<()> {
+/// Completes a task that somebody merged by hand. Returns what a person should know about it.
+///
+/// The comparison with the scope uses the submission, the review and the target that this
+/// transaction has read. Otherwise the task could be resubmitted in between, and its history would
+/// name the files of another submission.
+// @spec WCTL-INT-004, WCTL-INT-003, WCTL-INT-007
+pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
     pin_legacy_submission(conn, id)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let task = fetch_task(&tx, id)?.with_context(|| format!("unknown task {id}"))?;
     if task.state == "done" {
-        return Ok(());
+        return Ok(None);
     }
     ensure!(
         task.state == "in_review",
@@ -627,8 +888,9 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<()> {
     );
     let branch = branch(&task)?;
     let source = reviewed_source(&tx, &task)?;
+    let root = repo_root()?;
     let chosen = rules::target(Some(&tx))?;
-    rules::target_tip(&repo_root()?, &chosen)?;
+    rules::target_tip(&root, &chosen)?;
     let target = chosen.branch;
     let main = branch_tip(&target)?;
     ensure!(
@@ -636,15 +898,28 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<()> {
         "submitted revision {source} is not reachable from {target}"
     );
     recover_local_checkout(&target)?;
-    let now = now_epoch_secs()?;
     let mut recorded = lookup(&tx, id)?;
+    let reviewed = recorded
+        .as_ref()
+        .filter(|lease| lease.matches_task(&task) && lease.target == target)
+        .map(|lease| lease.base.as_str());
+    let landing = Landing {
+        source: &source,
+        target: &target,
+        tip: &main,
+        reviewed,
+    };
+    let landed = Landed::compare(&root, &task, landing);
+    let evidence = landed.evidence();
+    let now = now_epoch_secs()?;
     let reconciled = if let Some(lease) = &mut recorded {
         let matches = lease.phase == "verified"
             && lease.matches_task(&task)
             && lease.source == source
             && lease.target == target;
         if matches && is_ancestor(&lease.candidate, &main)? {
-            record_publication(&tx, lease, &task, &main, "reconciled by mark-done", now)?;
+            let detail = "reconciled by mark-done";
+            record_publication(&tx, lease, &task, &main, detail, Some(&evidence), now)?;
             true
         } else {
             lease.phase = "released".into();
@@ -656,17 +931,17 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<()> {
         false
     };
     if !reconciled {
-        complete(&tx, &task, None, &source, &main, now)?;
+        complete(&tx, &task, None, &source, &main, Some(&evidence), now)?;
     }
     ensure!(
         branch_tip(branch)? == source && branch_tip(&target)? == main,
         "submission or {target} changed during mark-done"
     );
     tx.commit()?;
-    Ok(())
+    Ok(landed.message())
 }
 
-// @spec WCTL-INT-001
+// @spec WCTL-INT-001, WCTL-INT-010
 pub fn status(conn: &Connection) -> Result<String> {
     let mut result = String::new();
     let now = now_epoch_secs()?;
@@ -687,7 +962,7 @@ pub fn status(conn: &Connection) -> Result<String> {
         let availability = lease.availability(&task_state, row.get("current_fence")?, now);
         writeln!(
             result,
-            "{id} | task={task_state} | phase={} | lease={availability} | agent={} | fence={} | task_fence={} | branch={} | source={} | base={} | candidate={} | expires_at={}",
+            "{id} | task={task_state} | phase={} | lease={availability} | agent={} | fence={} | task_fence={} | branch={} | source={} | base={} | candidate={} | expires_at={} | self_review={}",
             lease.phase,
             lease.agent,
             lease.fence,
@@ -696,7 +971,12 @@ pub fn status(conn: &Connection) -> Result<String> {
             lease.source,
             lease.base,
             lease.candidate,
-            lease.expires_at
+            lease.expires_at,
+            match lease.self_review {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "-",
+            }
         )?;
     }
     if result.is_empty() {
@@ -747,6 +1027,21 @@ mod tests {
         }
     }
 
+    /// Proof of the review with `identity`, as its holder would pass it.
+    fn proof(identity: &str) -> ReviewArg {
+        ReviewArg {
+            review: Some(identity.to_owned()),
+        }
+    }
+
+    fn reviewer<'a>(agent: &'a str, review: &'a ReviewArg) -> Reviewer<'a> {
+        Reviewer {
+            agent,
+            fence: None,
+            review,
+        }
+    }
+
     fn fixture() -> Result<Connection> {
         let mut conn = Connection::open_in_memory()?;
         crate::db::init_schema(&conn)?;
@@ -778,16 +1073,18 @@ mod tests {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let a = submission(&tx, "T-A")?;
         let b = submission(&tx, "T-B")?;
-        let first = grant(&tx, &a, pins("a"), "alice", 1)?;
+        let (first, identity) = grant(&tx, &a, pins("a"), "alice", 1)?;
+        let alice = proof(&identity);
         assert_eq!(first.fence, 1);
+        owned(&tx, "T-A", reviewer("alice", &alice), 2)?;
         assert!(grant(&tx, &a, pins("a"), "bob", 2).is_err());
-        assert_eq!(grant(&tx, &b, pins("b"), "bob", 2)?.fence, 1);
-        let second = grant(&tx, &a, pins("a"), "bob", first.expires_at)?;
+        assert_eq!(grant(&tx, &b, pins("b"), "bob", 2)?.0.fence, 1);
+        let (second, _) = grant(&tx, &a, pins("a"), "bob", first.expires_at)?;
         assert_eq!(second.fence, 2);
-        assert!(owned(&tx, "T-A", "alice", first.fence, first.expires_at).is_err());
+        assert!(owned(&tx, "T-A", reviewer("alice", &alice), first.expires_at).is_err());
         assert!(grant(&tx, &a, pins("revised"), "alice", second.expires_at).is_err());
         tx.execute("UPDATE tasks SET fence_token=2 WHERE id='T-A'", [])?;
-        let replacement = grant(
+        let (replacement, _) = grant(
             &tx,
             &submission(&tx, "T-A")?,
             pins("revised"),
@@ -805,24 +1102,59 @@ mod tests {
         let mut conn = fixture()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = submission(&tx, "T-A")?;
-        let mut prior = grant(&tx, &task, pins("a"), "alice", 1)?;
+        let (mut prior, identity) = grant(&tx, &task, pins("a"), "alice", 1)?;
+        let proof = proof(&identity);
+        let alice = reviewer("alice", &proof);
         prior.phase = "verified".into();
         prior.save(&tx, "integration_verified", None, 2)?;
-        let first = start_attempt(&tx, "T-A", "alice", 1, None, 5)?;
-        let second = start_attempt(&tx, "T-A", "alice", 1, None, 6)?;
+        let accepted = Accepted {
+            reason: "agreed".into(),
+            paths: vec!["b".into()],
+        };
+        let first = start_attempt(&tx, "T-A", alice, Some(accepted.clone()), None, 5)?;
+        assert_eq!(
+            lookup(&tx, "T-A")?.context("lease")?.accepted,
+            Some(accepted)
+        );
+        let second = start_attempt(&tx, "T-A", alice, None, None, 6)?;
+        // An override belongs to one attempt.
+        assert_eq!(lookup(&tx, "T-A")?.context("lease")?.accepted, None);
         assert!(second.attempt > first.attempt);
         assert_eq!(second.phase, "checking");
         assert!(!second.is_attempt(&first));
         tx.execute("UPDATE tasks SET state='ready' WHERE id='T-A'", [])?;
-        assert!(owned(&tx, "T-A", "alice", 1, 7).is_err());
+        assert!(owned(&tx, "T-A", alice, 7).is_err());
         tx.execute(
             "UPDATE tasks SET state='in_review', fence_token=2 WHERE id='T-A'",
             [],
         )?;
-        assert!(owned(&tx, "T-A", "alice", 1, 8).is_err());
+        assert!(owned(&tx, "T-A", alice, 8).is_err());
         let current = submission(&tx, "T-A")?;
-        assert_eq!(grant(&tx, &current, pins("a"), "bob", 8)?.fence, 2);
+        assert_eq!(grant(&tx, &current, pins("a"), "bob", 8)?.0.fence, 2);
         tx.commit()?;
+        Ok(())
+    }
+
+    // @spec WCTL-INT-012
+    #[test]
+    fn a_ledger_that_stays_locked_is_explained() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("workctl-locked-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let place = dir.join("ledger.db");
+        let refusal = {
+            let mut writer = Connection::open(&place)?;
+            let mut waiting = Connection::open(&place)?;
+            waiting.busy_timeout(Duration::ZERO)?;
+            let _held = begin(&mut writer)?;
+            begin(&mut waiting).err().map(|error| error.to_string())
+        };
+        std::fs::remove_dir_all(&dir)?;
+        let refusal = refusal.context("two transactions held the write lock")?;
+        assert!(refusal.contains("still writing"), "{refusal}");
         Ok(())
     }
 
@@ -832,7 +1164,7 @@ mod tests {
         let mut conn = fixture()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let task = submission(&tx, "T-A")?;
-        let mut lease = grant(&tx, &task, pins("a"), "alice", 1)?;
+        let (mut lease, _) = grant(&tx, &task, pins("a"), "alice", 1)?;
         assert!(lease.admit(&task, 2).is_err());
         lease.phase = "verified".into();
         lease.save(&tx, "integration_verified", None, 2)?;
@@ -845,6 +1177,7 @@ mod tests {
             &task,
             "candidate",
             "fast-forward",
+            None,
             deadline + 1,
         )?;
         tx.commit()?;

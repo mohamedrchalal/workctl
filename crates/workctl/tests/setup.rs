@@ -204,3 +204,32 @@ fn ignore_rules_are_added_to_what_is_there_and_reach_older_clones() -> Result<()
     ensure!(!place.dir.join(".gitignore").exists());
     Ok(())
 }
+
+// @spec WCTL-SETUP-008
+#[test]
+fn a_repository_is_not_requested_inside_another_one_by_accident() -> Result<()> {
+    let place = Place::new(true)?;
+    place.git(&["init", "-q", "-b", "trunk"])?;
+    let below = place.dir.join("tools/new app");
+    fs::create_dir_all(&below)?;
+    let out = place.run(&below, WORKCTL, &["init", "--create-repo"])?;
+    let error = text(&out.stderr);
+    ensure!(out.status.code() == Some(1), "{error}");
+    let top = place.git(&["rev-parse", "--show-toplevel"])?;
+    ensure!(error.contains(&format!("`{top}`")), "{error}");
+    ensure!(error.contains("`workctl init` without"), "{error}");
+    // Neither repository changed: no new one, no ledger, no commit and no ignore rule.
+    ensure!(fs::read_dir(&below)?.next().is_none());
+    ensure!(!place.dir.join(".git/workctl.db").exists());
+    ensure!(place.git(&["rev-list", "--all"])?.is_empty());
+    let exclude = fs::read_to_string(place.dir.join(".git/info/exclude")).unwrap_or_default();
+    ensure!(!exclude.contains("lease"), "{exclude}");
+
+    // Without the option, `init` sets up the surrounding repository from anywhere in it.
+    let out = place.run(&below, WORKCTL, &["init"])?;
+    ensure!(out.status.success(), "{}", text(&out.stderr));
+    ensure!(place.dir.join(".git/workctl.db").is_file());
+    // At the top, the option asks for what is there already.
+    place.ok(&["init", "--create-repo"])?;
+    Ok(())
+}

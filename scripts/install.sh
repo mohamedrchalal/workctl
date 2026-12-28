@@ -5,6 +5,9 @@
 #   WORKCTL_HOME=/some/dir     install into /some/dir/bin
 #   WORKCTL_NO_MODIFY_PATH=1   leave the shell profile alone
 #   WORKCTL_RELEASE_URL=...    download from a mirror instead of GitHub
+
+# zsh has rules of its own for traps and unquoted words.
+if [ -n "${ZSH_VERSION:-}" ]; then emulate sh; fi
 set -eu
 
 repository="mohamedrchalal/workctl"
@@ -44,25 +47,73 @@ checksum() {
     fi
 }
 
+# Names every other workctl on PATH, and sets first to the one that PATH leads to now.
+name_other_copies() {
+    first=""
+    named=""
+    rest="$PATH:"
+    while [ -n "$rest" ]; do
+        folder="${rest%%:*}"
+        rest="${rest#*:}"
+        # An empty entry means the current directory.
+        copy="${folder:-.}/workctl"
+        if [ ! -f "$copy" ] || [ ! -x "$copy" ]; then continue; fi
+        # A link to the new copy is not another one.
+        if [ "$copy" -ef "$bin/workctl" ]; then copy="$bin/workctl"; fi
+        if [ -z "$first" ]; then first="$copy"; fi
+        case "$named|$bin/workctl|" in
+            *"|$copy|"*) continue ;;
+        esac
+        named="$named|$copy|"
+        echo "Another workctl is on your PATH: $copy"
+    done
+}
+
+# Sets profile to a file that new shells read, or to nothing for an unknown shell.
+find_profile() {
+    profile=""
+    case "$(basename "${SHELL:-sh}")" in
+        zsh) profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        bash)
+            if [ "$os" = macos ]; then
+                # A terminal starts a login shell, which reads only the first of these files.
+                # Creating an earlier one would hide the others.
+                for name in .bash_profile .bash_login .profile; do
+                    if [ -z "$profile" ] && [ -f "$HOME/$name" ] && [ -r "$HOME/$name" ]; then profile="$HOME/$name"; fi
+                done
+                profile="${profile:-$HOME/.bash_profile}"
+            else
+                profile="$HOME/.bashrc"
+            fi
+            ;;
+        sh | dash | ksh) profile="$HOME/.profile" ;;
+    esac
+}
+
 add_to_path() {
+    if [ -n "${WORKCTL_NO_MODIFY_PATH:-}" ]; then return; fi
     case ":$PATH:" in
         *":$bin:"*) return ;;
     esac
+    find_profile
+    if [ -z "$profile" ]; then return; fi
     line="export PATH=\"$bin:\$PATH\""
-    case "$(basename "${SHELL:-sh}")" in
-        zsh) profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
-        bash) if [ "$os" = macos ]; then profile="$HOME/.bash_profile"; else profile="$HOME/.bashrc"; fi ;;
-        sh | dash | ksh) profile="$HOME/.profile" ;;
-        *) profile="" ;;
-    esac
-    if [ -n "${WORKCTL_NO_MODIFY_PATH:-}" ] || [ -z "$profile" ]; then
+    if ! grep -qsxF "$line" "$profile"; then
+        { printf '\n# workctl\n%s\n' "$line" >>"$profile"; } 2>/dev/null || return 0
+    fi
+    # The line puts the new copy before every other.
+    first="$bin/workctl"
+    echo "Added $bin to the front of your PATH in $profile. Open a new terminal to use it."
+}
+
+say_which_runs() {
+    if [ -z "$first" ]; then
         echo "Add $bin to your PATH to use it."
-        return
+    elif [ "$first" = "$bin/workctl" ]; then
+        echo "A new terminal will run $first"
+    else
+        echo "A new terminal will run $first, not the copy that was just installed. Remove that one, or put $bin before its folder on your PATH."
     fi
-    if ! grep -qsF "$line" "$profile"; then
-        printf '\n# workctl\n%s\n' "$line" >>"$profile"
-    fi
-    echo "Added $bin to your PATH in $profile. Open a new terminal to use it."
 }
 
 main() {
@@ -79,6 +130,11 @@ main() {
     WORKCTL_VERSION="${WORKCTL_VERSION:-}"
     WORKCTL_VERSION="${WORKCTL_VERSION#v}"
     bin="${WORKCTL_HOME:-$HOME/.workctl}/bin"
+    # A complete path, because it goes into PATH.
+    case "$bin" in
+        /*) ;;
+        *) bin="$PWD/$bin" ;;
+    esac
     if [ -e "$bin/workctl" ]; then
         fail "$bin/workctl exists already; use 'workctl update', or 'workctl update --to <VERSION>'"
     fi
@@ -116,7 +172,9 @@ main() {
     printf '{"auto": false, "pin": %s, "checked_at": 0}\n' "$pin" >"$bin/update.json"
     mv "$new" "$bin/workctl"
     echo "Installed workctl $version in $bin"
+    name_other_copies
     add_to_path
+    say_which_runs
 }
 
 # Last, so that an incomplete download of this script does nothing.
