@@ -8,7 +8,8 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    AMBIGUOUS_BRANCH, ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations, RepoLayout,
+    AMBIGUOUS_BRANCH, ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations,
+    RepoLayout, UNREADABLE_BRANCH,
 };
 use crate::db::{
     TaskRecord, describe_stale_fence, evaluate_in_ledger, last_holder, list_tasks, now_epoch_secs,
@@ -123,7 +124,7 @@ fn may_resume(verdict: &TaskReadiness, checkout: &Checkout) -> bool {
 }
 
 /// Inspects one task without changing the ledger, the index, the working tree or any ref.
-// @spec WCTL-REC-001, WCTL-REC-004
+// @spec WCTL-REC-001, WCTL-REC-004, WCTL-READY-005
 pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
     let now = now_epoch_secs()?;
     let (tasks, integrations, holder) = in_read_snapshot(conn, || {
@@ -135,7 +136,7 @@ pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
     })?;
     let task = find(&tasks, id)?;
     let layout = RepoLayout::discover(cwd, conn)?;
-    let checkout = layout.inspect(task, &tasks);
+    let checkout = layout.inspect_unlocked(task, &tasks);
     let observations = Observations::from([(id.to_owned(), checkout.clone())]);
     let verdict = evaluate_task(task, &tasks, &integrations, &observations, now);
     let resumable = may_resume(&verdict, &checkout);
@@ -200,11 +201,35 @@ fn report_checkout(layout: &RepoLayout, task: &TaskRecord, checkout: &Checkout) 
     }
 }
 
-/// Whether the branches are what somebody has to repair. That says nothing about the checkout.
-fn has_ambiguous_branch(blockers: &[ReadinessBlocker]) -> bool {
-    blockers.iter().any(
-        |blocker| matches!(blocker, ReadinessBlocker::Recovery { code, .. } if code == AMBIGUOUS_BRANCH),
-    )
+/// Whether somebody has to repair a branch, for the reason `wanted`. That says nothing about the
+/// checkout.
+fn has_branch_problem(blockers: &[ReadinessBlocker], wanted: &str) -> bool {
+    blockers
+        .iter()
+        .any(|blocker| matches!(blocker, ReadinessBlocker::Recovery { code, .. } if code == wanted))
+}
+
+/// Advises on a branch that stands in the way. The advice for a checkout would not help there.
+// @spec WCTL-LEASE-007
+fn suggest_for_branch(id: &str, blockers: &[ReadinessBlocker]) -> Option<SuggestedAction> {
+    let (code, detail) = if has_branch_problem(blockers, AMBIGUOUS_BRANCH) {
+        (
+            "separate_branches",
+            "Follow the steps in the blocker, then inspect the task again.",
+        )
+    } else if has_branch_problem(blockers, UNREADABLE_BRANCH) {
+        (
+            "repair_branch",
+            "Git cannot read a branch, and the blocker says why. Inspect the task again, and repair the branch if that does not help. The checkout is not the reason.",
+        )
+    } else {
+        return None;
+    };
+    Some(SuggestedAction {
+        code,
+        detail: detail.to_owned(),
+        command: ["workctl", "recover", id].map(str::to_owned).to_vec(),
+    })
 }
 
 fn suggest(
@@ -242,12 +267,8 @@ fn suggest(
             command: argv(&["workctl", "config"]),
         };
     }
-    if has_ambiguous_branch(&verdict.blockers) {
-        return SuggestedAction {
-            code: "separate_branches",
-            detail: "Follow the steps in the blocker, then inspect the task again.".to_owned(),
-            command: argv(&["workctl", "recover", id]),
-        };
+    if let Some(action) = suggest_for_branch(id, &verdict.blockers) {
+        return action;
     }
     if let ([ReadinessBlocker::Recovery { .. }], Some(found)) =
         (verdict.blockers.as_slice(), &checkout.unrecorded)
@@ -436,7 +457,10 @@ pub fn format_text(report: &Inspection) -> Result<String> {
         .head
         .as_deref()
         .map_or_else(|| "-".to_owned(), |oid| oid.chars().take(12).collect());
-    let none = checkout.observed_path.is_none() && has_ambiguous_branch(&report.blockers);
+    let branch_only = [AMBIGUOUS_BRANCH, UNREADABLE_BRANCH]
+        .iter()
+        .any(|code| has_branch_problem(&report.blockers, code));
+    let none = checkout.observed_path.is_none() && branch_only;
     if checkout.status == CheckoutStatus::Absent || none {
         writeln!(out, "  checkout:   none")?;
     } else {

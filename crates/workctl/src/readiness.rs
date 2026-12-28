@@ -9,9 +9,11 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::checkout::{ChangeCounts, Checkout, CheckoutStatus, Observations, observe};
+use crate::checkout::{
+    BEING_CLAIMED, ChangeCounts, Checkout, CheckoutStatus, Observations, observe,
+};
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
-use crate::git::repo_root;
+use crate::git::{repo_root, show_path};
 use crate::output;
 use crate::scope::find_all_scope_overlaps;
 
@@ -450,6 +452,7 @@ fn evaluate_one(
     }
     if eligible_state {
         blockers.extend(checkout.and_then(build_config_blocker));
+        blockers.extend(checkout.and_then(|found| build_claim_blocker(task, found)));
         blockers.extend(checkout.and_then(build_recovery_blocker));
         blockers.extend(checkout.and_then(build_branch_blocker));
     }
@@ -552,6 +555,21 @@ fn build_config_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
     })
 }
 
+/// Reports a task that somebody was claiming while this command looked. Nothing is wrong with it.
+// @spec WCTL-READY-005
+fn build_claim_blocker(task: &TaskRecord, checkout: &Checkout) -> Option<ReadinessBlocker> {
+    let problem = checkout.problem.as_ref()?;
+    (problem.code == BEING_CLAIMED).then(|| ReadinessBlocker::State {
+        state: task.state.clone(),
+        // Whoever claims it is not in the ledger that was read.
+        agent: None,
+        fence_token: Some(task.fence_token),
+        lease_expires_at: None,
+        lease_remaining_seconds: None,
+        detail: problem.detail.clone(),
+    })
+}
+
 /// Turns an observed checkout into a blocker, unless an ordinary claim can use it safely.
 // @spec WCTL-REC-002, WCTL-REC-004
 fn build_recovery_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
@@ -562,6 +580,9 @@ fn build_recovery_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
         return None;
     }
     let problem = checkout.problem.as_ref()?;
+    if problem.code == BEING_CLAIMED {
+        return None;
+    }
     Some(ReadinessBlocker::Recovery {
         code: problem.code.to_owned(),
         resumable: checkout.resumable(),
@@ -578,7 +599,7 @@ fn build_branch_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
         .observed_path
         .as_ref()
         .map_or_else(String::new, |path| {
-            format!(" and is checked out at `{}`", path.display())
+            format!(" and is checked out at `{}`", show_path(path))
         });
     let alias = if found.branch == checkout.expected_branch {
         String::new()

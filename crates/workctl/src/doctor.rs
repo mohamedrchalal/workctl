@@ -5,17 +5,21 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::checkout::{ChangeCounts, LeaseFile, Observations, observe, peek_lease_file};
+use crate::checkout::{
+    ChangeCounts, LeaseFile, Observations, has_moved_on, observe, peek_lease_file,
+};
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
 use crate::gc::{
     WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
-    same_path,
+    ownership, same_path,
 };
-use crate::git::repo_root;
+use crate::git::{git_common_dir, repo_root};
+use crate::integration_git::pending_publication;
+use crate::lease::LeaseLock;
 use crate::output;
 use crate::readiness::{
     OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, ScopeOverlap, TaskReadiness,
@@ -110,6 +114,9 @@ pub struct DirtyWorktree {
     pub task_id: Option<String>,
     pub branch: Option<String>,
     pub path: String,
+    /// Whether a publication is bringing it up to date. Only the finding says so.
+    #[serde(skip)]
+    pub being_published: bool,
 }
 
 /// Existing worktree that Git could not inspect completely, so it may hold unfinished work.
@@ -251,6 +258,7 @@ struct ObservedWorktree {
     is_clean: Option<bool>,
     /// Why Git could not tell whether it is clean.
     unreadable: Option<String>,
+    being_published: bool,
     /// Whether it has the target branch, `main` or `master` checked out.
     is_protected: bool,
 }
@@ -280,12 +288,14 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
         let integrations = load_open_integration_leases(conn)?;
         Ok((tasks, integrations))
     })?;
+    let common_dir = git_common_dir()?;
     let checkouts = observe(current_root, conn, &tasks, now);
     let raw_worktrees = list_worktrees(current_root)?;
     let primary_root = select_primary_root(&raw_worktrees, current_root);
-    let observed = observe_worktrees(raw_worktrees, &rules::target(Some(conn))?);
+    let target = rules::target(Some(conn))?;
+    let observed = observe_worktrees(raw_worktrees, &target, &common_dir);
     let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
-    report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root);
+    report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root, &common_dir);
     let mut report = evaluate_report(
         &tasks,
         report_leases,
@@ -355,20 +365,32 @@ fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf 
         .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
 }
 
-fn observe_worktrees(entries: Vec<WorktreeEntry>, target: &Target) -> Vec<ObservedWorktree> {
+fn observe_worktrees(
+    entries: Vec<WorktreeEntry>,
+    target: &Target,
+    common_dir: &Path,
+) -> Vec<ObservedWorktree> {
     let mut observed = Vec::with_capacity(entries.len());
     for entry in entries {
         let exists_on_disk = entry.path.is_dir();
-        let (is_clean, unreadable) =
+        let (mut is_clean, unreadable) =
             if entry.is_prunable || !exists_on_disk || entry.head == WorktreeHead::Bare {
                 (None, None)
             } else {
-                match is_worktree_clean_except_lease(&entry.path) {
-                    Ok(clean) => (Some(clean), None),
-                    Err(error) => (None, Some(format!("{error:#}"))),
+                match inspect_when_complete(&entry, common_dir) {
+                    None => (None, None),
+                    Some(Ok(clean)) => (Some(clean), None),
+                    Some(Err(error)) => (None, Some(format!("{error:#}"))),
                 }
             };
+        let mut being_published = false;
+        if is_clean == Some(false) && entry.branch_name() == Some(target.branch.as_str()) {
+            let (clean, publishing) = look_past_publication(&entry.path);
+            is_clean = Some(clean);
+            being_published = publishing;
+        }
         observed.push(ObservedWorktree {
+            being_published,
             is_protected: entry
                 .branch_name()
                 .is_some_and(|branch| target.protects(branch)),
@@ -379,6 +401,48 @@ fn observe_worktrees(entries: Vec<WorktreeEntry>, target: &Target) -> Vec<Observ
         });
     }
     observed
+}
+
+/// Asks Git whether a checkout is clean. Returns `None` if a claim is still creating it, or if it was
+/// completed after `entry` was read: work that began since then is not what the caller looks at.
+///
+/// Until Git has written every file it keeps a new checkout locked, and the index comes last. Before
+/// that, the checkout cannot be read or looks as if everything had changed. A claim holds the lease
+/// lock during that time. If nobody does and the index is still missing, then somebody works without
+/// workctl, or the creation was interrupted. Nobody can tell these apart by looking once.
+// @spec WCTL-DOC-005
+fn inspect_when_complete(entry: &WorktreeEntry, common_dir: &Path) -> Option<Result<bool>> {
+    let found = is_worktree_clean_except_lease(&entry.path);
+    if !entry.is_locked || matches!(found, Ok(true)) {
+        return Some(found);
+    }
+    // A claim can end between the two questions. Then the index is there the second time.
+    for _ in 0..2 {
+        let git_dir = ownership::own_git_dir(&entry.path, common_dir).ok();
+        if let Some(git_dir) = git_dir.filter(|dir| dir.join("index").is_file()) {
+            let locked = git_dir.join("locked").is_file();
+            return locked.then(|| is_worktree_clean_except_lease(&entry.path));
+        }
+        if LeaseLock::is_held(common_dir) {
+            return None;
+        }
+    }
+    Some(Err(anyhow!(
+        "Git has not finished creating this checkout; look again in a moment, and if this stays, the creation was interrupted"
+    )))
+}
+
+/// Looks again at a checkout of the target branch with changes. Returns whether it is clean now, and
+/// whether a publication has yet to update it. That one moves the branch first, so the files are
+/// behind for a moment, and stay behind if it is interrupted.
+// @spec WCTL-DOC-005
+fn look_past_publication(root: &Path) -> (bool, bool) {
+    if pending_publication(root).unwrap_or(false) {
+        return (false, true);
+    }
+    // One that ended in the meantime has left the checkout clean.
+    let clean = is_worktree_clean_except_lease(root).unwrap_or(false);
+    (clean, false)
 }
 
 // @spec WCTL-DOC-002
@@ -525,6 +589,7 @@ fn diagnose_worktrees(
                 task_id: matched_task.map(|task| task.id.clone()),
                 branch,
                 path: path_str,
+                being_published: observed.being_published,
             });
             continue;
         }
@@ -736,8 +801,17 @@ fn recovery_findings(eval: &TaskReadiness) -> impl Iterator<Item = RecoveryRequi
 }
 
 /// Compares each claimed task's lease file with the ledger. A missing checkout is reported elsewhere.
-// @spec WCTL-DOC-004, WCTL-REC-005
-fn compare_lease_files(tasks: &[TaskRecord], primary_root: &Path) -> Vec<LeaseFileMismatch> {
+// @spec WCTL-DOC-004, WCTL-DOC-005, WCTL-REC-005
+fn compare_lease_files(
+    tasks: &[TaskRecord],
+    primary_root: &Path,
+    common_dir: &Path,
+) -> Vec<LeaseFileMismatch> {
+    // A new owner gets the lease file first and the ledger entry after it.
+    let in_transfer = |standing: &str, task: &TaskRecord| {
+        let replaced = matches!(standing, "ahead" | "unreadable");
+        (replaced && LeaseLock::is_held(common_dir)) || has_moved_on(common_dir, task)
+    };
     tasks
         .iter()
         .filter(|task| task.state == "claimed")
@@ -748,7 +822,7 @@ fn compare_lease_files(tasks: &[TaskRecord], primary_root: &Path) -> Vec<LeaseFi
                 return None;
             }
             let standing = lease_file_standing(&peek_lease_file(&root), task);
-            (standing != "current").then(|| LeaseFileMismatch {
+            (standing != "current" && !in_transfer(standing, task)).then(|| LeaseFileMismatch {
                 task_id: task.id.clone(),
                 agent: task.agent.clone(),
                 fence_token: task.fence_token,
@@ -934,6 +1008,11 @@ fn append_worktree_findings(
             .task_id
             .as_deref()
             .map_or_else(|| "unmanaged".to_owned(), |id| format!("task `{id}`"));
+        let hint = if item.being_published {
+            "; a publication is updating it, so look again in a moment. If this stays, the publication was interrupted, and the next `integrate publish` or `mark-done` finishes it"
+        } else {
+            ""
+        };
         findings.insert(DiagnosticFinding {
             severity: DiagnosticSeverity::Warning,
             category: DiagnosticCategory::Worktree,
@@ -941,7 +1020,7 @@ fn append_worktree_findings(
             task_id: item.task_id.clone(),
             path: Some(item.path.clone()),
             detail: format!(
-                "worktree `{}` ({owner}, branch={}) has uncommitted changes",
+                "worktree `{}` ({owner}, branch={}) has uncommitted changes{hint}",
                 item.path,
                 item.branch.as_deref().unwrap_or("-")
             ),
@@ -1204,6 +1283,7 @@ mod tests {
             exists_on_disk: true,
             is_clean: Some(true),
             unreadable: None,
+            being_published: false,
             is_protected: false,
         };
         let report = evaluate_db(&conn, &[primary], NOW, &BTreeSet::new())?;
@@ -1313,6 +1393,7 @@ mod tests {
                 exists_on_disk: true,
                 is_clean: Some(true),
                 unreadable: None,
+                being_published: false,
                 is_protected: false,
             },
             ObservedWorktree {
@@ -1326,6 +1407,7 @@ mod tests {
                 exists_on_disk: true,
                 is_clean: Some(false),
                 unreadable: None,
+                being_published: false,
                 is_protected: false,
             },
         ];

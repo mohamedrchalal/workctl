@@ -372,7 +372,7 @@ fn an_overlapping_claim_is_explained_and_unrelated_work_proceeds() -> Result<()>
     Ok(())
 }
 
-// @spec WCTL-LEASE-002, WCTL-READY-001
+// @spec WCTL-LEASE-002, WCTL-LEASE-008, WCTL-READY-001
 #[test]
 fn simultaneous_claims_on_overlapping_tasks_have_one_winner() -> Result<()> {
     let lab = Lab::new()?;
@@ -397,6 +397,13 @@ fn simultaneous_claims_on_overlapping_tasks_have_one_winner() -> Result<()> {
                 .join()
                 .map_err(|_| anyhow::anyhow!("thread failed"))??;
             won += usize::from(out.status.success());
+            // Another claim may win. Its half-made checkout must not get in the way.
+            let error = String::from_utf8_lossy(&out.stderr);
+            let expected = ["scope conflict", "is not claimable"];
+            ensure!(
+                out.status.success() || expected.iter().any(|part| error.contains(part)),
+                "{error}"
+            );
         }
         Ok(won)
     })?;
@@ -812,7 +819,7 @@ fn a_late_owner_and_a_late_transfer_both_respect_newer_overlapping_claims() -> R
     check_work_survived(&lab.tree("DEMO-1"))
 }
 
-// @spec WCTL-REC-005
+// @spec WCTL-REC-005, WCTL-DOC-005
 #[test]
 fn an_interrupted_transfer_keeps_the_previous_owner_and_the_same_command_finishes_it() -> Result<()>
 {
@@ -854,6 +861,15 @@ fn an_interrupted_transfer_keeps_the_previous_owner_and_the_same_command_finishe
         ensure!(
             mismatches.is_empty() == (lease_file == "current"),
             "{fault}"
+        );
+        // While somebody holds the lock, the transfer may still be running.
+        let lock = fs::File::open(lab.repo.join(".git/workctl-lease.lock"))?;
+        lock.lock()?;
+        let doctor = lab.at(LATER).json(&["doctor", "--json"])?;
+        lock.unlock()?;
+        ensure!(
+            doctor["leases"]["lease_file_mismatches"] == serde_json::json!([]),
+            "{fault}: {doctor:#}"
         );
         // Neither side can write while the ledger and lease file disagree.
         if lease_file == "ahead" {

@@ -206,6 +206,19 @@ impl LeaseLock {
             }
         }
     }
+
+    /// Returns `true` if somebody holds the lock at this moment. Commands that only read ask this,
+    /// so it neither waits nor creates the file.
+    // @spec WCTL-READY-005
+    pub fn is_held(common_dir: &Path) -> bool {
+        let Ok(file) = File::open(common_dir.join("workctl-lease.lock")) else {
+            return false;
+        };
+        let held = matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock));
+        // Windows can release a lock some time after the file was closed.
+        let _ = file.unlock();
+        held
+    }
 }
 
 /// Claim or transfer returned to the CLI.

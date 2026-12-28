@@ -13,12 +13,12 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::command;
-use crate::db::TaskRecord;
+use crate::db::{TaskRecord, fetch_task, open_db_readonly};
 use crate::gc::{WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, same_path};
 use crate::git::{
     checked_git_output, complete_git_output, git_output, hash_bytes, run_git, show_path,
 };
-use crate::lease::WorktreeLease;
+use crate::lease::{LeaseLock, WorktreeLease};
 use crate::readiness::is_active_task_claim;
 use crate::rules::{self, Rules};
 
@@ -29,6 +29,10 @@ pub const LEASE_TEMP_FILE: &str = ".worktree-lease.json.tmp";
 
 /// Code of the problem that several branches of a task are one to the disk.
 pub const AMBIGUOUS_BRANCH: &str = "ambiguous_branch";
+/// Code of the problem that Git cannot read the branch of a task.
+pub const UNREADABLE_BRANCH: &str = "unreadable_branch";
+/// Code for a checkout that nobody can judge, because the task is changing hands at this moment.
+pub const BEING_CLAIMED: &str = "being_claimed";
 
 /// Longest accepted task ID. Keeps worktree paths usable on Windows.
 const MAX_ID_LEN: usize = 100;
@@ -591,13 +595,45 @@ impl RepoLayout {
                 let problem = error.downcast().unwrap_or_else(|error| {
                     let detail =
                         format!("the commits on the task's branch cannot be listed: {error:#}");
-                    Problem::new("unreadable_branch", detail)
+                    Problem::new(UNREADABLE_BRANCH, detail)
                 });
                 return checkout.refuse(problem);
             }
             Err(_) => {}
         }
         checkout
+    }
+
+    /// Observes the checkout of one task for a command that does not hold `workctl-lease.lock`.
+    ///
+    /// Somebody else can claim the task meanwhile. Until Git has written every file, a new checkout
+    /// looks like one with unfinished work, and so does the one of a new owner who has started. Both
+    /// are no reason for a recovery, so the caller only learns to look again.
+    // @spec WCTL-READY-005
+    #[must_use]
+    pub fn inspect_unlocked(&self, task: &TaskRecord, all: &[TaskRecord]) -> Checkout {
+        let checkout = self.inspect(task, all);
+        let sound = checkout.problem.is_none() && checkout.unrecorded.is_none();
+        if sound || !self.is_changing_hands(task) {
+            return checkout;
+        }
+        Checkout::new(checkout.expected_path, checkout.expected_branch).refuse(Problem::new(
+            BEING_CLAIMED,
+            "somebody is claiming this task right now, so its checkout cannot be judged; look again in a moment",
+        ))
+    }
+
+    /// Returns `true` if somebody is creating the checkout of `task`, or has claimed it since `task`
+    /// was read.
+    ///
+    /// The order matters. A claim removes its note after the ledger has the new owner, and releases
+    /// the lock last. So one that is not seen running any more is in the ledger. The note of an
+    /// interrupted claim stays, but nobody holds the lock then.
+    // @spec WCTL-READY-005
+    fn is_changing_hands(&self, task: &TaskRecord) -> bool {
+        let creating = LeaseLock::is_held(&self.common_dir)
+            && self.note_path(&task.id.to_lowercase()).is_file();
+        creating || has_moved_on(&self.common_dir, task)
     }
 
     /// Finds commits on a branch that workctl did not make. An interrupted first claim leaves a
@@ -841,7 +877,7 @@ impl RepoLayout {
                         self.display(&entry.path),
                         checkout.expected_branch
                     );
-                    return checkout.refuse(Problem::new("unreadable_branch", detail));
+                    return checkout.refuse(Problem::new(UNREADABLE_BRANCH, detail));
                 }
             }
         }
@@ -1102,7 +1138,7 @@ pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) 
     match RepoLayout::discover(cwd, ledger) {
         Ok(layout) => candidates
             .into_iter()
-            .map(|task| (task.id.clone(), layout.inspect(task, tasks)))
+            .map(|task| (task.id.clone(), layout.inspect_unlocked(task, tasks)))
             .collect(),
         Err(error) => candidates
             .into_iter()
@@ -1114,6 +1150,20 @@ pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) 
             })
             .collect(),
     }
+}
+
+/// Returns `true` if the task has had another owner or state since `task` was read. The ledger is
+/// opened again, because the caller may still be in the transaction that read `task`.
+// @spec WCTL-READY-005
+#[must_use]
+pub fn has_moved_on(common_dir: &Path, task: &TaskRecord) -> bool {
+    let read = || {
+        fetch_task(
+            &open_db_readonly(common_dir)?.context("no ledger")?,
+            &task.id,
+        )
+    };
+    matches!(read(), Ok(Some(now)) if now.fence_token != task.fence_token || now.state != task.state)
 }
 
 fn check_id(id: &str, all: &[TaskRecord]) -> Result<(), Problem> {
@@ -1381,6 +1431,64 @@ fn read_note(path: &Path) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{NewTaskSpec, add_task, init_schema, list_tasks, open_db};
+    use crate::git::{provision_worktree, write_text_file};
+
+    /// The changes of a new owner are no unfinished work of the task that was read before.
+    // @spec WCTL-READY-005
+    #[test]
+    fn work_that_began_after_the_ledger_was_read_needs_no_recovery() -> Result<()> {
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("workctl-late-{}-{stamp}", std::process::id()));
+        let result = look_too_late(&base);
+        fs::remove_dir_all(&base)?;
+        result
+    }
+
+    fn look_too_late(base: &Path) -> Result<()> {
+        let repo = base.join("repo");
+        write_text_file(&repo.join("a.txt"), "base")?;
+        run_git(Some(&repo), &["init", "-q", "-b", "main"])?;
+        run_git(Some(&repo), &["config", "user.name", "t"])?;
+        run_git(Some(&repo), &["config", "user.email", "t@example.invalid"])?;
+        run_git(Some(&repo), &["config", "commit.gpgsign", "false"])?;
+        run_git(Some(&repo), &["add", "."])?;
+        run_git(Some(&repo), &["commit", "-qm", "base"])?;
+        let mut conn = open_db(&repo.join(".git"))?;
+        init_schema(&conn)?;
+        let spec = NewTaskSpec {
+            id: "T-1".to_owned(),
+            segment: "s".to_owned(),
+            title: "t".to_owned(),
+            scope_paths: vec!["**".to_owned()],
+            depends_on: Vec::new(),
+            allow_hotspot: false,
+        };
+        add_task(&mut conn, &spec)?;
+        let before = list_tasks(&conn)?;
+        let root = RepoLayout::discover(&repo, &conn)?
+            .primary_root
+            .with_file_name("wt-t-1");
+        provision_worktree(&repo, "task/t-1", "main", &root)?;
+        write_text_file(&root.join("a.txt"), "work of the new owner")?;
+
+        // Without a claim the work is unfinished, and stays so.
+        let layout = RepoLayout::discover(&repo, &conn)?;
+        let seen = layout.inspect_unlocked(&before[0], &before);
+        assert_eq!(seen.status, CheckoutStatus::Dirty);
+
+        conn.execute("UPDATE tasks SET state = 'claimed', fence_token = 1", [])?;
+        let seen = layout.inspect_unlocked(&before[0], &before);
+        let code = seen.problem.context("no problem")?.code;
+        assert_eq!((seen.status, code), (CheckoutStatus::Unsafe, BEING_CLAIMED));
+        let now = list_tasks(&conn)?;
+        let seen = layout.inspect_unlocked(&now[0], &now);
+        assert_eq!(seen.status, CheckoutStatus::Dirty);
+        Ok(())
+    }
 
     // @spec WCTL-REC-001
     #[test]

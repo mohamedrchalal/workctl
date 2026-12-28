@@ -69,7 +69,6 @@ Needs the owner:
 Work that is left:
 
 - The dashboard's page does not show the warnings about overlap with work in review.
-- A claim that starts while another one creates its checkout can fail with Git's message `bad object worktrees/…/HEAD`. It changes nothing then and can be repeated. See the [portability plan](portability-test-plan.md#verdict).
 
 Limits of the approach. They are not going away by themselves:
 

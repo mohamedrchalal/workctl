@@ -488,3 +488,78 @@ fn doctor_is_strictly_read_only_preserving_db_mtime_contents_and_missing_db() ->
         Ok(())
     })
 }
+
+/// Git keeps a new checkout locked until its files are there, and writes the index last. A claim holds
+/// the lease lock meanwhile. Without one, only looking again shows whether anybody is still at it.
+// @spec WCTL-DOC-005
+#[test]
+fn a_checkout_without_an_index_is_not_called_changed() -> Result<()> {
+    temp_repo(true, |repo| {
+        let tree = repo.with_file_name("by-hand");
+        let place = tree.to_string_lossy();
+        let add = ["worktree", "add", "-b", "by-hand", "--no-checkout", &place];
+        ok(repo, "git", &add)?;
+        write_file(repo, ".git/worktrees/by-hand/locked", "initializing\n")?;
+
+        let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+        ensure!(seen["worktrees"]["dirty_worktrees"] == serde_json::json!([]));
+        let reason = seen["worktrees"]["unreadable_worktrees"][0]["reason"]
+            .as_str()
+            .with_context(|| format!("{seen:#}"))?;
+        ensure!(
+            reason.contains("has not finished creating") && reason.contains("look again"),
+            "{reason}"
+        );
+
+        let lock = File::open(repo.join(".git/workctl-lease.lock"))?;
+        lock.lock()?;
+        let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+        lock.unlock()?;
+        ensure!(
+            seen["worktrees"]["unreadable_worktrees"] == serde_json::json!([]),
+            "{seen:#}"
+        );
+
+        // Somebody can lock a complete checkout too. Then its changes are real.
+        ok(&tree, "git", &["reset", "--hard"])?;
+        write_file(&tree, "base.txt", "changed\n")?;
+        let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+        ensure!(
+            seen["worktrees"]["dirty_worktrees"][0]["branch"] == "by-hand",
+            "{seen:#}"
+        );
+        Ok(())
+    })
+}
+
+/// A publication moves the target branch first and updates its checkout right after that.
+// @spec WCTL-DOC-005
+#[test]
+fn a_target_checkout_that_a_publication_updates_is_explained() -> Result<()> {
+    temp_repo(true, |repo| {
+        let base = ok(repo, "git", &["rev-parse", "HEAD"])?;
+        ok(repo, "git", &["switch", "-c", "candidate"])?;
+        commit_task_file(repo, "T-1", "new\n")?;
+        ok(repo, "git", &["switch", "main"])?;
+        let marker = format!("refs/workctl/pending-main/{}", base.trim());
+        for name in ["refs/heads/main", &marker] {
+            ok(repo, "git", &["update-ref", name, "candidate"])?;
+        }
+        let detail = || -> Result<String> {
+            let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+            let findings = seen["findings"].as_array().context("findings")?;
+            let found = findings.iter().find(|one| one["code"] == "worktree_dirty");
+            let detail = found.and_then(|one| one["detail"].as_str());
+            Ok(detail.with_context(|| format!("{seen:#}"))?.to_owned())
+        };
+        let shown = detail()?;
+        ensure!(
+            shown.contains("a publication is updating it") && shown.contains("look again"),
+            "{shown}"
+        );
+        ok(repo, "git", &["update-ref", "-d", &marker])?;
+        let shown = detail()?;
+        ensure!(shown.ends_with("has uncommitted changes"), "{shown}");
+        Ok(())
+    })
+}

@@ -1,7 +1,7 @@
 //! Safe dry-run and apply garbage collection for merged `done` task worktrees.
 
 mod contents;
-mod ownership;
+pub(crate) mod ownership;
 mod removal;
 
 use std::collections::BTreeMap;

@@ -117,9 +117,15 @@ fn require_top() -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` if no branch, tag or remote branch has a commit.
+/// Returns `true` if neither HEAD nor any branch, tag or remote branch has a commit.
+///
+/// `--all` alone also reads the HEAD of every other checkout and fails if one names no commit. Git
+/// leaves it like that for a moment while it creates a checkout, and a damaged one stays like that.
+/// Neither says anything about this question, so it must not stop somebody else.
+// @spec WCTL-SETUP-002, WCTL-LEASE-008
 fn has_no_commits(root: &Path) -> Result<bool> {
-    Ok(run_git(Some(root), &["rev-list", "--max-count=1", "--all"])?.is_empty())
+    let args = ["rev-list", "--max-count=1", "--single-worktree", "--all"];
+    Ok(run_git(Some(root), &args)?.is_empty())
 }
 
 /// Gives a repository without any commit an empty first one, and returns the branch it is on.

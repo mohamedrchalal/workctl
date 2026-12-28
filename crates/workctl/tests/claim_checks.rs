@@ -1124,3 +1124,153 @@ fn a_task_that_depends_on_the_one_in_review_gets_no_warning() -> Result<()> {
     ensure!(warned == ["APP-4"], "{queue:#}");
     Ok(())
 }
+
+/// Git leaves the HEAD of a new checkout without a commit for a moment. A damaged checkout stays like
+/// that. Either belongs to somebody else, so a claim and `init` go on, and `doctor` names it.
+// @spec WCTL-LEASE-008, WCTL-SETUP-002
+#[test]
+fn a_checkout_whose_head_names_no_commit_stops_nobody_else() -> Result<()> {
+    for missing in ["0".repeat(40), "1".repeat(40)] {
+        let desk = Desk::new()?;
+        desk.add("APP-1", "a/**", "")?;
+        let other = desk.root.join("other");
+        let place = other.to_string_lossy();
+        git(
+            &desk.repo,
+            &["worktree", "add", "-q", "-b", "other", &place],
+        )?;
+        fs::write(
+            desk.repo.join(".git/worktrees/other/HEAD"),
+            format!("{missing}\n"),
+        )?;
+        let tip = git(&desk.repo, &["rev-parse", "main"])?;
+
+        desk.ok(&["claim", "APP-1", "--agent", "ada"])?;
+        ensure!(desk.tree("APP-1").join("base.txt").exists());
+        desk.ok(&["init"])?;
+        ensure!(git(&desk.repo, &["rev-parse", "main"])? == tip);
+        let doctor = desk.json(&["doctor", "--json"])?;
+        let damaged = &doctor["worktrees"]["unreadable_worktrees"];
+        ensure!(
+            damaged.as_array().is_some_and(|all| all.len() == 1)
+                && damaged[0]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("other")),
+            "{doctor:#}"
+        );
+    }
+    Ok(())
+}
+
+/// Lets Git stop in the middle of writing a checkout, at `base.txt`, until `go` exists. It goes on by
+/// itself after a minute, so a failed test leaves nothing running.
+fn stop_halfway(desk: &Desk) -> Result<()> {
+    let script = desk.root.join("wait.sh");
+    fs::write(
+        &script,
+        "cd \"$(dirname \"$0\")\" || exit 1\n: > started\nleft=600\nwhile [ ! -e go ] && [ $left -gt 0 ]; do sleep 0.1; left=$((left - 1)); done\ncat\n",
+    )?;
+    fs::write(desk.repo.join(".gitattributes"), "base.txt filter=wait\n")?;
+    git(&desk.repo, &["add", "."])?;
+    git(&desk.repo, &["commit", "-qm", "filter"])?;
+    let command = format!("sh '{}'", script.to_string_lossy().replace('\\', "/"));
+    git(&desk.repo, &["config", "filter.wait.smudge", &command])?;
+    Ok(())
+}
+
+/// Until Git has written the last file, a new checkout looks as if everything in it had changed.
+/// Nobody has to recover anything then.
+// @spec WCTL-READY-005, WCTL-DOC-005
+#[test]
+fn a_checkout_that_a_claim_is_still_writing_is_not_called_damaged() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    desk.add("APP-2", "b/**", "")?;
+    stop_halfway(&desk)?;
+    let claimed = std::thread::scope(|scope| -> Result<Output> {
+        let claim = scope.spawn(|| desk.run(&["claim", "APP-1", "--agent", "ada"]));
+        let mut tries = 0;
+        while !desk.root.join("started").exists() && !claim.is_finished() && tries < 600 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            tries += 1;
+        }
+        let checked = check_halfway(&desk);
+        fs::write(desk.root.join("go"), "")?;
+        let claimed = claim
+            .join()
+            .map_err(|_| anyhow::anyhow!("the claim failed"))??;
+        checked?;
+        Ok(claimed)
+    })?;
+    ensure!(claimed.status.success(), "{claimed:?}");
+    let doctor = desk.json(&["doctor", "--json"])?;
+    ensure!(doctor["worktrees"]["dirty_worktrees"] == json!([]));
+    Ok(())
+}
+
+fn check_halfway(desk: &Desk) -> Result<()> {
+    ensure!(desk.root.join("started").exists(), "no checkout began");
+    let status = git(&desk.tree("APP-1"), &["status", "--porcelain"])?;
+    ensure!(!status.is_empty(), "the checkout is complete already");
+
+    for args in [
+        &["explain", "APP-1", "--json"][..],
+        &["recover", "APP-1", "--json"],
+    ] {
+        let seen = desk.json(args)?;
+        let blockers = seen["blockers"].as_array().context("blockers")?;
+        ensure!(
+            seen["status"] == "blocked" && blockers.len() == 1 && blockers[0]["kind"] == "state",
+            "{seen:#}"
+        );
+        let detail = blockers[0]["detail"].as_str().context("detail")?;
+        ensure!(detail.contains("look again in a moment"), "{detail}");
+    }
+    let recover = desk.json(&["recover", "APP-1", "--json"])?;
+    ensure!(recover["suggested_action"]["code"] == "wait");
+    ensure!(recover["resumable"] == false && recover["state_digest"].is_null());
+    let all = desk.ok(&["ready", "--all"])?;
+    ensure!(
+        all.contains("APP-1 | BLOCKED") && all.contains("APP-2 | READY"),
+        "{all}"
+    );
+    let summary = desk.ok(&["summary"])?;
+    ensure!(
+        summary.contains("recover | (none)") && summary.contains("blocked | 1 of 2"),
+        "{summary}"
+    );
+    let doctor = desk.json(&["doctor", "--json"])?;
+    let findings = doctor["findings"].as_array().context("findings")?;
+    ensure!(
+        findings.iter().all(|found| found["category"] == "config"),
+        "{doctor:#}"
+    );
+    Ok(())
+}
+
+/// The commits of a branch that Git cannot read are nobody's fault, least of all the checkout's.
+// @spec WCTL-LEASE-007
+#[test]
+fn a_branch_that_git_cannot_read_is_not_blamed_on_the_checkout() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    fs::create_dir_all(desk.repo.join(".git/refs/heads/task"))?;
+    fs::write(
+        desk.repo.join(".git/refs/heads/task/app-1"),
+        format!("{}\n", "1".repeat(40)),
+    )?;
+    let seen = desk.json(&["recover", "APP-1", "--json"])?;
+    ensure!(recovery_codes(&seen) == ["unreadable_branch"], "{seen:#}");
+    let action = &seen["suggested_action"];
+    ensure!(
+        action["code"] == "repair_branch"
+            && action["command"] == json!(["workctl", "recover", "APP-1"]),
+        "{action:#}"
+    );
+    let shown = desk.ok(&["recover", "APP-1"])?;
+    ensure!(
+        shown.contains("  checkout:   none\n") && !shown.contains("Fix the checkout"),
+        "{shown}"
+    );
+    Ok(())
+}
