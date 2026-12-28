@@ -3,6 +3,7 @@
 //! The ledger changes last. Until its transaction commits, the previous claim stays in force and
 //! repeating the same command is safe. The design document describes every interruption point.
 
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,9 @@ use crate::db::{
 use crate::fixture::{FaultPoint, fault};
 use crate::git::{git_common_dir, provision_worktree, repo_root};
 use crate::output::{self, say};
-use crate::readiness::format_claim_rejection;
+use crate::readiness::{
+    ReadinessWarning, TaskReadiness, format_claim_rejection, format_warning_line,
+};
 use crate::rules::note_unlanded_file;
 use crate::setup;
 
@@ -40,8 +43,7 @@ pub struct ClaimArgs {
     agent: String,
     /// Use the task's existing branch although workctl did not make it and it has commits that the
     /// target branch lacks. They become part of the submission.
-    #[expect(dead_code, reason = "HARD-CLAIM implements WCTL-LEASE-007 with it")]
-    #[arg(long, default_value_t = false, hide = true)]
+    #[arg(long, default_value_t = false)]
     adopt_branch: bool,
     /// Emit versioned machine-readable JSON output.
     #[arg(long, default_value_t = false)]
@@ -211,6 +213,7 @@ pub struct ClaimOutcome {
     pub identity: ClaimIdentity,
     pub worktree_path: PathBuf,
     pub lease_expires_at: i64,
+    pub warnings: Vec<ReadinessWarning>,
 }
 
 /// Replaces the lease file by rename and remembers what it held before.
@@ -274,6 +277,10 @@ pub struct Transfer<'a> {
     pub branch: &'a str,
     /// Observation that must still hold inside the ledger transaction.
     pub observed: &'a Checkout,
+    /// Commits on an unrecorded branch that the caller accepted. Any other stops the claim.
+    pub adopted: &'a [String],
+    /// What the evaluation warned about, for the new owner.
+    pub warnings: Vec<ReadinessWarning>,
     pub event: &'a str,
     pub detail: serde_json::Value,
 }
@@ -305,7 +312,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
         event: plan.event,
         detail: plan.detail,
     };
-    let (layout, observed) = (plan.layout, plan.observed);
+    let (layout, observed, adopted) = (plan.layout, plan.observed, plan.adopted);
     let committed = commit_grant(conn, grant, |task, all| {
         let now = layout.inspect(task, all);
         ensure!(
@@ -313,7 +320,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
             "the checkout for `{}` changed since it was inspected; inspect it again",
             task.id
         );
-        Ok(now)
+        Ok(now.adopting(adopted))
     });
     match committed {
         Ok(lease_expires_at) => {
@@ -324,6 +331,7 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
                 identity,
                 worktree_path: plan.root.to_path_buf(),
                 lease_expires_at,
+                warnings: plan.warnings,
             })
         }
         Err(error) => match install.undo(plan.root) {
@@ -336,8 +344,15 @@ pub fn transfer(conn: &mut Connection, plan: Transfer<'_>) -> Result<ClaimOutcom
 }
 
 /// Claims a task: verifies or creates its worktree, installs the lease file, then commits.
-// @spec WCTL-LEASE-002, WCTL-READY-001, WCTL-REC-002, WCTL-CFG-005
-pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimOutcome> {
+///
+/// `adopt` accepts the commits on a branch that the ledger never recorded, and nothing else.
+// @spec WCTL-LEASE-002, WCTL-LEASE-007, WCTL-READY-001, WCTL-REC-002, WCTL-CFG-005
+pub fn claim_task(
+    conn: &mut Connection,
+    id: &str,
+    agent: &str,
+    adopt: bool,
+) -> Result<ClaimOutcome> {
     ensure!(!agent.trim().is_empty(), "--agent cannot be empty");
     let root = repo_root()?;
     setup::require_commit(&root)?;
@@ -348,9 +363,17 @@ pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimO
         .iter()
         .find(|task| task.id == id)
         .with_context(|| format!("task `{id}` not found"))?;
-    let checkout = layout.inspect(task, &tasks);
+    let mut checkout = layout.inspect(task, &tasks);
+    let mut adopted = Vec::new();
+    if adopt && let Some(found) = checkout.unrecorded.take() {
+        adopted = found.ids;
+    }
     let verdict = evaluate_in_ledger(conn, id, Some(&checkout), now_epoch_secs()?)?;
-    ensure!(verdict.claimable, "{}", format_claim_rejection(&verdict));
+    ensure!(
+        verdict.claimable,
+        "{}",
+        explain_refusal(&layout, &checkout, &verdict)
+    );
 
     let path = checkout
         .expected_path
@@ -374,6 +397,11 @@ pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimO
     } else {
         (layout, checkout)
     };
+    let detail = if adopted.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({ "adopted_commits": adopted })
+    };
     transfer(
         conn,
         Transfer {
@@ -383,9 +411,28 @@ pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimO
             root: observed.verified_root()?,
             branch: &branch,
             observed: &observed,
+            adopted: &adopted,
+            warnings: verdict.warnings,
             event: "task_claimed",
-            detail: serde_json::json!({}),
+            detail,
         },
+    )
+}
+
+/// Words a refused claim, and names the commits that somebody has to decide about.
+// @spec WCTL-LEASE-007
+fn explain_refusal(layout: &RepoLayout, checkout: &Checkout, verdict: &TaskReadiness) -> String {
+    let refusal = format_claim_rejection(verdict);
+    let Some(found) = &checkout.unrecorded else {
+        return refusal;
+    };
+    let list = layout
+        .list_commits(found)
+        .unwrap_or_else(|error| format!("  they cannot be listed: {error:#}"));
+    format!(
+        "{refusal}\nBranch `{}` has {}, newest first:\n{list}",
+        checkout.expected_branch,
+        found.describe()
     )
 }
 
@@ -393,7 +440,7 @@ pub fn claim_task(conn: &mut Connection, id: &str, agent: &str) -> Result<ClaimO
 pub fn run_claim(args: &ClaimArgs) -> Result<()> {
     let mut conn = open_ledger()?;
     note_unlanded_file(&conn)?;
-    let outcome = claim_task(&mut conn, &args.id, &args.agent)?;
+    let outcome = claim_task(&mut conn, &args.id, &args.agent, args.adopt_branch)?;
     print_outcome("claim", "Claimed", &outcome, args.json)
 }
 
@@ -405,8 +452,8 @@ pub fn run_heartbeat(args: &HeartbeatArgs) -> Result<()> {
     say!("Renewed lease for {id} (agent={agent}, expires_epoch={exp})")
 }
 
-/// Prints the only copy of the claim identity.
-// @spec WCTL-LEASE-004, WCTL-OUT-002
+/// Prints the only copy of the claim identity, and the warnings.
+// @spec WCTL-LEASE-004, WCTL-OUT-002, WCTL-READY-004
 pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool) -> Result<()> {
     let lease = &outcome.lease;
     let text = if json {
@@ -420,10 +467,11 @@ pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool)
             "branch": lease.branch,
             "worktree_path": outcome.worktree_path,
             "lease_expires_at": outcome.lease_expires_at,
+            "warnings": outcome.warnings,
         });
         format!("{}\n", serde_json::to_string_pretty(&doc)?)
     } else {
-        format!(
+        let mut text = format!(
             "{verb} {} (agent={}, fence_token={}, branch={}, worktree={}, expires_epoch={})\n\
              Your claim identity, shown once. heartbeat, verify-write and finish need it:\n  \
              WORKCTL_CLAIM={}\n",
@@ -434,7 +482,11 @@ pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool)
             outcome.worktree_path.display(),
             outcome.lease_expires_at,
             outcome.identity
-        )
+        );
+        for warning in &outcome.warnings {
+            writeln!(text, "Warning: {}", format_warning_line(warning))?;
+        }
+        text
     };
     output::deliver(&text).with_context(|| {
         format!(
@@ -447,6 +499,7 @@ pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::checkout::UnrecordedCommits;
     use crate::db::{NewTaskSpec, add_task, fetch_task, init_schema};
     use crate::git::{run_git, write_text_file};
 
@@ -512,6 +565,8 @@ mod tests {
             root: &root,
             branch: "task/t-1",
             observed,
+            adopted: &[],
+            warnings: Vec::new(),
             event: "task_recovered",
             detail: serde_json::json!({}),
         };
@@ -528,6 +583,25 @@ mod tests {
         let fresh = layout.inspect(&tasks[0], &tasks);
         assert_eq!(transfer(&mut conn, plan(&fresh))?.lease.fence_token, 1);
         Ok(())
+    }
+
+    // @spec WCTL-LEASE-007
+    #[test]
+    fn a_commit_that_nobody_accepted_stops_an_adoption() {
+        let ids = |all: &[&str]| all.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+        let mut found = Checkout::absent("task/t-1");
+        found.unrecorded = Some(UnrecordedCommits {
+            base: "main".to_owned(),
+            ids: ids(&["b", "a"]),
+        });
+        // Some of the accepted commits may have landed in the meantime.
+        assert_eq!(
+            found.clone().adopting(&ids(&["c", "b", "a"])).unrecorded,
+            None
+        );
+        for accepted in [ids(&[]), ids(&["a"])] {
+            assert_eq!(found.clone().adopting(&accepted), found);
+        }
     }
 
     // @spec WCTL-LEASE-004

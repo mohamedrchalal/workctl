@@ -27,6 +27,10 @@ pub const LEASE_TEMP_FILE: &str = ".worktree-lease.json.tmp";
 
 /// Longest accepted task ID. Keeps worktree paths usable on Windows.
 const MAX_ID_LEN: usize = 100;
+/// Commits of an unrecorded branch that a refusal lists.
+const MAX_LISTED_COMMITS: usize = 10;
+/// Characters of a commit subject that are shown.
+const MAX_SUBJECT_CHARS: usize = 72;
 /// Paths passed to one `git hash-object` call, kept below the Windows command-line limit.
 const HASH_ARG_BYTES: usize = 16 * 1024;
 
@@ -138,6 +142,26 @@ pub enum LeaseFile {
     Present(WorktreeLease),
 }
 
+/// Commits that somebody else put on a task's branch before workctl ever used it. A claim would make
+/// them part of the submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnrecordedCommits {
+    /// Branch or revision that lacks them.
+    pub base: String,
+    /// Their object IDs, newest first.
+    pub ids: Vec<String>,
+}
+
+impl UnrecordedCommits {
+    /// Renders the number of commits and what lacks them.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let count = self.ids.len();
+        let noun = if count == 1 { "commit" } else { "commits" };
+        format!("{count} {noun} that `{}` lacks", self.base)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     path: PathBuf,
@@ -164,6 +188,8 @@ pub struct Checkout {
     pub problem: Option<Problem>,
     /// Why the repository's configuration does not allow new ownership of this task.
     pub config_problem: Option<Problem>,
+    /// Commits that nobody has accepted, if the ledger never recorded the branch.
+    pub unrecorded: Option<UnrecordedCommits>,
     pub changes: ChangeCounts,
     pub operation: Option<&'static str>,
     pub lease_file: LeaseFile,
@@ -183,6 +209,7 @@ impl Checkout {
             status: CheckoutStatus::Absent,
             problem: None,
             config_problem: None,
+            unrecorded: None,
             changes: ChangeCounts {
                 staged: 0,
                 unstaged: 0,
@@ -206,6 +233,18 @@ impl Checkout {
     fn refuse(mut self, problem: Problem) -> Self {
         self.status = CheckoutStatus::Unsafe;
         self.problem = Some(problem);
+        self
+    }
+
+    /// Accepts the commits in `ids`. If the branch has any other, none is accepted, because nobody
+    /// has seen it.
+    // @spec WCTL-LEASE-007
+    #[must_use]
+    pub fn adopting(mut self, ids: &[String]) -> Self {
+        let accepted: BTreeSet<&String> = ids.iter().collect();
+        self.unrecorded = self
+            .unrecorded
+            .filter(|found| !found.ids.iter().all(|id| accepted.contains(id)));
         self
     }
 
@@ -340,7 +379,11 @@ pub type Observations = BTreeMap<String, Checkout>;
 pub struct RepoLayout {
     common_dir: PathBuf,
     primary_root: PathBuf,
+    /// Where the command runs. Without a target branch, new task branches start at its HEAD.
+    start: PathBuf,
     worktrees: Vec<WorktreeEntry>,
+    /// Full names of the branches below `task/`.
+    task_branches: Vec<String>,
     /// Rules in force, or why there are none that can be used.
     rules: Result<Rules, String>,
 }
@@ -362,15 +405,18 @@ impl RepoLayout {
         Ok(Self {
             common_dir: PathBuf::from(common),
             primary_root,
+            start: cwd.to_path_buf(),
             worktrees,
+            task_branches: list_task_branches(cwd)?,
             rules: rules::load(Some(ledger), cwd).map_err(|error| format!("{error:#}")),
         })
     }
 
-    /// Reads the worktree registrations again under the same rules.
+    /// Reads the worktree registrations and branches again under the same rules.
     pub fn refreshed(self, cwd: &Path) -> Result<Self> {
         Ok(Self {
             worktrees: list_worktrees(cwd)?,
+            task_branches: list_task_branches(cwd)?,
             ..self
         })
     }
@@ -499,7 +545,86 @@ impl RepoLayout {
         if let Err(why) = &self.rules {
             checkout.config_problem = Some(Problem::new("config_invalid", why.clone()));
         }
+        if task.branch.is_some() {
+            return checkout;
+        }
+        match self.unrecorded_commits(&branch) {
+            Ok(found) => checkout.unrecorded = found,
+            Err(error) if checkout.status != CheckoutStatus::Unsafe => {
+                let detail = format!("the commits on `{branch}` cannot be listed: {error:#}");
+                return checkout.refuse(Problem::new("unreadable_branch", detail));
+            }
+            Err(_) => {}
+        }
         checkout
+    }
+
+    /// Finds commits on a branch that workctl did not make. An interrupted first claim leaves a
+    /// branch without any, also when the target has moved on since. Without usable rules there is no
+    /// target to compare with, and the configuration blocks the task already.
+    // @spec WCTL-LEASE-007
+    fn unrecorded_commits(&self, branch: &str) -> Result<Option<UnrecordedCommits>> {
+        let full = format!("refs/heads/{branch}");
+        let Ok(rules) = &self.rules else {
+            return Ok(None);
+        };
+        // Most tasks have no branch yet, and this answers them without starting Git. Some file
+        // systems find a branch by a name in other letter case.
+        if !self
+            .task_branches
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&full))
+        {
+            return Ok(None);
+        }
+        let args = ["rev-parse", "--verify", "--quiet", &full];
+        let output = git_output(Some(&self.start), &args)?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let tip = checked_git_output(&output, &args)?;
+        let base = rules.base();
+        let found = run_git(
+            Some(&self.start),
+            &["rev-list", "--date-order", &tip, "--not", &base, "--"],
+        )?;
+        let ids: Vec<String> = found.lines().map(str::to_owned).collect();
+        Ok((!ids.is_empty()).then(|| UnrecordedCommits {
+            base: if rules.commit.is_some() {
+                rules.target.branch.clone()
+            } else {
+                base
+            },
+            ids,
+        }))
+    }
+
+    /// Lists the newest commits for a refusal. Subjects are other people's text, so they are cut
+    /// short and escaped.
+    // @spec WCTL-LEASE-007
+    pub fn list_commits(&self, found: &UnrecordedCommits) -> Result<String> {
+        let newest = found.ids.iter().take(MAX_LISTED_COMMITS);
+        let mut args = vec![
+            "rev-list",
+            "--no-walk=unsorted",
+            "--encoding=UTF-8",
+            "--format=%h %s",
+        ];
+        args.extend(newest.map(String::as_str));
+        args.push("--");
+        let shown = run_git(Some(&self.start), &args)?;
+        // Git puts a line `commit <ID>` before each formatted one.
+        let mut lines: Vec<String> = shown
+            .lines()
+            .skip(1)
+            .step_by(2)
+            .map(|line| format!("  {}", shorten(line)))
+            .collect();
+        let older = found.ids.len().saturating_sub(MAX_LISTED_COMMITS);
+        if older > 0 {
+            lines.push(format!("  and {older} older"));
+        }
+        Ok(lines.join("\n"))
     }
 
     /// Looks where the task's checkout is known to be before looking where a new one would go.
@@ -699,6 +824,30 @@ impl RepoLayout {
         }
         Ok(git_dir)
     }
+}
+
+fn list_task_branches(cwd: &Path) -> Result<Vec<String>> {
+    let names = run_git(
+        Some(cwd),
+        &["for-each-ref", "--format=%(refname)", "refs/heads/task/"],
+    )?;
+    Ok(names.lines().map(str::to_owned).collect())
+}
+
+/// Cuts a line short and escapes what could control a terminal. Quotes and backslashes are harmless.
+fn shorten(line: &str) -> String {
+    let mut shown = String::new();
+    for c in line.chars().take(MAX_SUBJECT_CHARS) {
+        if matches!(c, '"' | '\'' | '\\') {
+            shown.push(c);
+        } else {
+            shown.extend(c.escape_debug());
+        }
+    }
+    if line.chars().nth(MAX_SUBJECT_CHARS).is_some() {
+        shown.push_str("...");
+    }
+    shown
 }
 
 /// Observes every task whose claimability depends on its checkout.

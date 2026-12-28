@@ -146,9 +146,10 @@ pub fn current_branch() -> Result<String> {
     run_git(None, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
-/// Lists staged file paths (or working-tree changed files if `staged` is false), normalized to
-/// POSIX slashes. Renames are reported as a removal plus an addition, and every change type counts.
-// @spec WCTL-SCOPE-003
+/// Lists staged file paths (or working-tree changed files if `staged` is false), exactly as Git
+/// reports them. A scope is compared with the literal path. Renames are reported as a removal plus an
+/// addition, and every change type counts.
+// @spec WCTL-SCOPE-002, WCTL-SCOPE-003
 pub fn changed_files(staged: bool) -> Result<Vec<String>> {
     let mut args = vec!["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"];
     if staged {
