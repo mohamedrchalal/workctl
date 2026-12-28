@@ -75,7 +75,7 @@ fn child_processes_do_not_see_the_session_that_runs_the_tests() -> Result<()> {
     let own = std::env::current_exe()?;
     match std::env::var(STEP).as_deref() {
         Err(_) => {
-            let mut session = Command::new(&own);
+            let mut session = command::at(None, &own.to_string_lossy());
             session.envs(SESSION.map(|name| (name, "missing/place")));
             again(session, TEST, "session")
         }

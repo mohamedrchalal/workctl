@@ -99,7 +99,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 **G4 (fixed). `exec-build -- npm …` cannot work on Windows.** `exec-build -- lint` failed with `program not found` while `exec-build -- lint.cmd` worked. A configured check finds the same tool by its bare name. `exec-build` starts the name directly (`git.rs`, `spawn_inherited_with_env`) and does not use the lookup in `checks.rs`.
 
-**G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. No test covers the launchers at `b2e2f1e`.
+**G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs`, which came after `b2e2f1e`, starts both launchers with arguments that contain spaces, without an installed copy, and from outside a repository. It passed on Windows and in the Linux container at `91a6b1c`.
 
 **G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `b2e2f1e` on Linux, 247 tests run instead of 355, and two of them fail for the reason given under [Verdict](#verdict). A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
 
@@ -117,7 +117,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 ## Test plan
 
-"Done" means that it ran at `b2e2f1e` on the systems named.
+"Done" means that it ran on the systems named, at `b2e2f1e` unless the row names another commit.
 
 | # | Priority | Test to add or run | Closes | Where | Passes when |
 |---|---|---|---|---|---|
@@ -129,7 +129,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 | 6 | P2, open for `.cmd` arguments | Add tests for special characters in `.cmd` arguments. The log fixture and the protected names in another case are done | G8, G9, G10 | Windows | The suite passes with a Unicode temp folder |
 | 7 | P0, all but the release tests done | Compile, clippy, full tests, recovery demo and release tests on Linux | G3 | Fix the two tests in `tests/hook.rs`, then repeat, also on a hosted runner | 0 failures, and `a_linked_lease_file_is_never_followed` is listed as run |
 | 8 | P0 | The same on macOS, plus step 1 with composed and decomposed accents | G1, G3 | A Mac or a hosted runner | 0 failures |
-| 9 | P1 | Launcher test through a fresh clone: arguments with spaces, exit code, missing binary | G5 | All | The launcher starts without `chmod` |
+| 9 | P1, done on Windows and Linux at `91a6b1c` | Launcher test: arguments with spaces, exit code, missing binary | G5 | macOS is left | `tests/own_repository.rs` passes. On Unix it starts the launcher without `chmod` |
 | 10 | P1 | Full tests with Rust 1.89 and with the oldest Git to be supported | G13 | Linux is enough at first | 0 failures, and the README states both versions |
 | 11 | P2 | Unix only: check program without the executable bit, check ended by a signal, worktree path that is not UTF-8 | G11 | Linux | Clear refusal, no ownership change |
 

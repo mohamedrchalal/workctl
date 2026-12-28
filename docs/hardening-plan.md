@@ -2,7 +2,7 @@
 
 In December 2026, workctl was reviewed at `1606b4d` and `a89e9e9`, together with the setup and update work that followed. The question was whether workctl does what it says. This page lists every finding, what became of it and where to look, the decisions behind the fixes, and [what is still open](#still-open).
 
-Every line was compared with the code at `b2e2f1e`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
+Every line was compared with the code at `b2e2f1e`, and F24 with `91a6b1c`, which came after it. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
 
 *Fixed* means that the fault is gone and that tests cover it. *Limit* means that workctl cannot prevent it, and that the README says so.
 
@@ -33,7 +33,7 @@ Every line was compared with the code at `b2e2f1e`. IDs such as WCTL-INT-005 are
 | F21 | Low | Nothing installed `verify-write` as a hook, and `init` did not say so. | Fixed. `init --hook` installs it. Without it, `init` says that commits are not checked. | WCTL-HOOK-001 to WCTL-HOOK-003, `hook.rs`, `setup.rs` |
 | F22 | Unproven | Ignored files in the checkout can influence the checks. | Limit. `verify` counts them, prints a note and records the number. It does not refuse them. | WCTL-INT-011, `integration_git.rs` |
 | F23 | Unproven | A publication holds the ledger's write lock while Git works, so another agent's renewal could fail. | Reduced. Less happens under the lock, and other commands wait for up to 60 seconds. Limit: after that they fail with a message and can be repeated. | WCTL-INT-012, `db.rs`, `integration.rs` |
-| F24 | Requirement | workctl has to be used to develop workctl. | [AGENTS.md](../AGENTS.md) describes the routine, and the tests also pass when they are started from a claimed task (WCTL-SELF-002). The command that refreshes the coordinating copy and the check of `workctl.toml` in CI were a separate task and not yet in `b2e2f1e`. | WCTL-SELF-001 to WCTL-SELF-003, `workctl.toml` |
+| F24 | Requirement | workctl has to be used to develop workctl. | Fixed. [AGENTS.md](../AGENTS.md) describes the routine. One command builds the target branch and replaces the coordinating copy, also while the old one runs. The tests also pass when they are started from a claimed task. CI is set up to validate `workctl.toml`, but it has never run. Limit: the tests of that command build a small stand-in, not workctl itself. | WCTL-SELF-001 to WCTL-SELF-003, `scripts/workctl`, `crates/workctl/examples/self_install.rs` |
 | F25 | Docs | The README promised more than the code did. | Rewritten from the code, with the limits next to the promises. | [README](../README.md#what-you-can-rely-on) |
 
 ## Decisions
