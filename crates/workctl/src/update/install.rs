@@ -1,10 +1,11 @@
 //! The directory that the installer made, and the only code that replaces binaries in it.
 //!
 //! A swap can be interrupted after every step. The steps are chosen so that the files alone tell
-//! what happened, and [`Install::repair`] finishes or undoes it.
+//! what happened, and [`Install::repair`] finishes or undoes it. They do not tell what the swap was
+//! for, so `update.json` has a [`Change`] from before the first step until everything is done.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,6 +13,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::program::Budget;
+use super::release::{Version, sha256_of};
+use super::stop::{Stop, stop};
 use crate::fixture::{FaultPoint, fault};
 
 pub const CURRENT: &str = "workctl";
@@ -40,6 +43,39 @@ pub struct Settings {
     pub pin: Option<String>,
     /// When the last automatic check started.
     pub checked_at: i64,
+    /// The change that is under way, or was interrupted. Earlier versions neither write nor keep it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<Change>,
+}
+
+/// What a swap is for.
+// @spec WCTL-UPD-003, WCTL-UPD-006
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub action: Action,
+    /// The version to install.
+    pub version: String,
+    /// SHA-256 of its binary. `workctl` has this content if the new binary is in place, and only
+    /// then, because [`Install::swap`] refuses to replace a binary with itself.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// `update`, or an automatic update.
+    Update,
+    /// `update --to`.
+    To,
+    /// `update --rollback`.
+    Rollback,
+}
+
+impl Action {
+    /// Whether `workctl` stays on the version that this installs.
+    pub const fn pins(self) -> bool {
+        matches!(self, Self::To | Self::Rollback)
+    }
 }
 
 #[derive(Debug)]
@@ -173,12 +209,29 @@ impl Install {
         )
     }
 
+    /// Replaces `update.json` in one step, so that an interruption leaves the old or the new one.
     pub fn save(&self, settings: &Settings) -> Result<()> {
         let path = self.dir.join(SETTINGS_FILE);
         let temp = self.temporary("json");
-        fs::write(&temp, serde_json::to_string_pretty(settings)?)
-            .and_then(|()| fs::rename(&temp, &path))
-            .with_context(|| format!("failed to write {}", path.display()))
+        let text = serde_json::to_string_pretty(settings)?;
+        let write = || {
+            let mut file = File::create(&temp)?;
+            file.write_all(text.as_bytes())?;
+            // Without this, a power failure can leave the new name with nothing in it.
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &path)
+        };
+        write().with_context(|| format!("failed to write {}", path.display()))
+    }
+
+    /// Whether a binary is the one that `change` installs.
+    pub fn is_result(&self, name: &str, change: &Change) -> Result<bool> {
+        let path = self.file(name);
+        let found = path.try_exists().map_err(anyhow::Error::from);
+        found
+            .and_then(|there| Ok(there && sha256_of(&path)? == change.sha256))
+            .with_context(|| format!("failed to read {}", path.display()))
     }
 
     /// One update at a time. Returns `None` while another one runs. The operating system releases
@@ -206,12 +259,21 @@ impl Install {
         }
     }
 
-    /// Puts `incoming` in place and keeps the current binary as `workctl-previous`. If a step
-    /// fails, everything is put back.
+    /// Puts `incoming`, which is `version`, in place and keeps the current binary as
+    /// `workctl-previous`. If a step fails, everything is put back.
     ///
     /// The caller holds the lock and has called [`Install::repair`], so no other swap is open.
+    /// `settings` are those in `update.json`. The change stays on record there until the caller saves
+    /// them again.
     // @spec WCTL-UPD-002, WCTL-UPD-005, WCTL-UPD-008
-    pub fn swap(&self, incoming: &Path, budget: Budget) -> Result<()> {
+    pub fn swap(
+        &self,
+        incoming: &Path,
+        budget: Budget,
+        settings: &Settings,
+        action: Action,
+        version: Version,
+    ) -> Result<()> {
         // A swap that has begun is never stopped, so it must not begin too late.
         budget.check().context("nothing was changed")?;
         // The repair tells an open swap by two copies with the same content.
@@ -219,7 +281,23 @@ impl Install {
             !same(incoming, &self.file(CURRENT))?,
             "nothing was changed, because the installed copy is the same file"
         );
-        self.replace(incoming)
+        let change = Change {
+            action,
+            version: version.to_string(),
+            sha256: sha256_of(incoming).context("nothing was changed")?,
+        };
+        self.save(&Settings {
+            change: Some(change),
+            ..settings.clone()
+        })
+        .context("nothing was changed")?;
+        stop(Stop::ChangeRecorded);
+        let result = self.replace(incoming);
+        if result.is_err() && matches!(self.needed(), Ok(None)) {
+            // Everything was put back. If this fails too, the next action finds that out by itself.
+            let _ = self.save(settings);
+        }
+        result
     }
 
     /// Takes the steps of a swap, and undoes them if one fails.
@@ -242,6 +320,7 @@ impl Install {
         }
         // The new binary is in place. What cannot be deleted now is deleted by the next repair.
         let _ = self.discard(OLDER);
+        stop(Stop::Swapped);
         Ok(())
     }
 
@@ -499,15 +578,38 @@ mod tests {
                     assert_eq!(lab.binaries(), before);
                 };
                 let unlimited = Budget::UNLIMITED;
-                refused(lab.install.swap(&lab.install.file(CURRENT), unlimited));
+                let settings = Settings {
+                    pin: Some("1.2.3".to_owned()),
+                    ..Settings::default()
+                };
+                lab.install.save(&settings)?;
+                let version = "9.9.9".parse().map_err(anyhow::Error::msg::<String>)?;
+                let swap = |incoming: &Path, budget| {
+                    let action = Action::Rollback;
+                    lab.install
+                        .swap(incoming, budget, &settings, action, version)
+                };
+                refused(swap(&lab.install.file(CURRENT), unlimited));
                 // The time for an automatic update is over.
-                refused(lab.install.swap(&lab.incoming, Budget::of(Duration::ZERO)));
+                refused(swap(&lab.incoming, Budget::of(Duration::ZERO)));
                 // Only the last step notices that there is nothing to install.
                 refused(lab.install.replace(&lab.install.dir.join("missing")));
+                // A folder with the name of the older copy stops the first step. The repair moves it
+                // away, which only works on Windows. Then no record may be left either.
+                if later && cfg!(windows) {
+                    fs::create_dir(lab.install.file(OLDER))?;
+                    refused(swap(&lab.incoming, unlimited));
+                }
+                assert_eq!(lab.install.settings()?, settings);
 
-                lab.install.swap(&lab.incoming, unlimited)?;
+                swap(&lab.incoming, unlimited)?;
                 let expected = [Some("new".to_owned()), Some("now".to_owned()), None];
                 assert_eq!(lab.binaries(), expected);
+                // It stays on record until the caller has said so.
+                let change = lab.install.settings()?.change.context("a record")?;
+                assert!(lab.install.is_result(CURRENT, &change)?);
+                assert!(!lab.install.is_result(PREVIOUS, &change)?);
+                assert!(!lab.install.is_result(OLDER, &change)?);
             }
         }
         Ok(())

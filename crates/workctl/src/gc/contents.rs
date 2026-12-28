@@ -9,7 +9,7 @@
 //! longer.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, DirEntry, Metadata};
+use std::fs::{self, DirEntry, Metadata, ReadDir};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,15 @@ use crate::scope::{is_in_scope, matches_glob, normalize_path};
 /// checkout must not be deleted whatever its files are. `git_dir` belongs to this checkout.
 // @spec WCTL-GC-005, WCTL-GC-006
 pub fn ignored_files(root: &Path, git_dir: &Path, disposable: &[String]) -> Result<Vec<String>> {
+    search(root, git_dir, disposable, |folder| fs::read_dir(folder))
+}
+
+/// Opens a folder. A parameter, because root on Unix opens every folder, so a test cannot make one
+/// that fails everywhere.
+type Open = fn(&Path) -> std::io::Result<ReadDir>;
+
+/// Does the work of [`ignored_files`].
+fn search(root: &Path, git_dir: &Path, disposable: &[String], open: Open) -> Result<Vec<String>> {
     let device = fs::symlink_metadata(root).context("cannot be read completely")?;
     let own = fs::symlink_metadata(root.join(".git")).context("cannot be read completely")?;
     ensure!(
@@ -31,6 +40,7 @@ pub fn ignored_files(root: &Path, git_dir: &Path, disposable: &[String]) -> Resu
     );
     check_submodule_data(git_dir)?;
     let mut search = Search {
+        open,
         device,
         index: Index::read(root)?,
         ignored: read_ignored(root)?,
@@ -234,6 +244,7 @@ impl Folder {
 }
 
 struct Search<'a> {
+    open: Open,
     device: Metadata,
     index: Index,
     ignored: HashSet<String>,
@@ -247,7 +258,7 @@ impl Search<'_> {
         let unreadable = || format!("cannot be read completely: `{}`", folder.shown());
         // A repository without a working tree has no `.git`, only these three.
         let mut parts = ["HEAD", "objects", "refs"].map(|name| (name, false));
-        for entry in fs::read_dir(&folder.path).with_context(unreadable)? {
+        for entry in (self.open)(&folder.path).with_context(unreadable)? {
             let entry = entry.with_context(unreadable)?;
             let Ok(name) = entry.file_name().into_string() else {
                 bail!("{}: a name is not valid Unicode", unreadable());
@@ -474,47 +485,39 @@ mod tests {
         Ok(())
     }
 
-    /// A folder that this user cannot list. Dropping it makes it readable again.
+    /// Keeps everybody else from listing a folder until the result is dropped. A handle that shares
+    /// nothing also stops an administrator, whose backup rights open a folder despite a denied
+    /// permission.
+    #[cfg(windows)]
+    fn close(folder: &Path) -> Result<fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        Ok(fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            // Without this, Windows opens files only.
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(folder)?)
+    }
+
+    /// A folder without permissions. Dropping it makes it readable again.
+    #[cfg(unix)]
     struct Closed(PathBuf);
 
-    impl Closed {
-        fn new(folder: PathBuf) -> Result<Self> {
-            let closed = Self(folder);
-            closed.set(false)?;
-            Ok(closed)
-        }
-
-        #[cfg(windows)]
-        fn set(&self, open: bool) -> Result<()> {
-            // Everyone, by its number, because the name depends on the language of Windows.
-            let rule: &[&str] = if open {
-                &["/remove:d", "*S-1-1-0"]
-            } else {
-                &["/deny", "*S-1-1-0:(RD)"]
-            };
-            let made = crate::command::at(None, "icacls")
-                .arg(&self.0)
-                .args(rule)
-                .output()?;
-            ensure!(made.status.success(), "{made:?}");
-            Ok(())
-        }
-
-        #[cfg(unix)]
-        fn set(&self, open: bool) -> Result<()> {
+    #[cfg(unix)]
+    impl Drop for Closed {
+        fn drop(&mut self) {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if open { 0o755 } else { 0 };
-            Ok(fs::set_permissions(
-                &self.0,
-                fs::Permissions::from_mode(mode),
-            )?)
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
         }
     }
 
-    impl Drop for Closed {
-        fn drop(&mut self) {
-            let _ = self.set(true);
-        }
+    /// Keeps everybody but root from listing a folder until the result is dropped.
+    #[cfg(unix)]
+    fn close(folder: &Path) -> Result<Closed> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0))?;
+        Ok(Closed(folder.to_path_buf()))
     }
 
     /// Git reports an ignored folder as a whole and does not look inside, so it gives no warning and
@@ -526,24 +529,31 @@ mod tests {
         let secret = tree.join("target/secret");
         fs::create_dir_all(&secret)?;
         fs::write(secret.join("work.txt"), "x")?;
-        let closed = Closed::new(secret.clone())?;
-        if cfg!(unix) && fs::read_dir(&secret).is_ok() {
-            // Root can open every folder.
-            drop(closed);
-            fs::remove_dir_all(base)?;
-            return Ok(());
-        }
-        assert!(fs::read_dir(&secret).is_err(), "the folder can be listed");
+        let closed = close(&secret)?;
+        let refused: Open = |folder| {
+            if folder.ends_with("target/secret") {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            fs::read_dir(folder)
+        };
+        // Root on Unix can open every folder, so only the error that is made up is left there.
+        let real: Option<Open> = match fs::read_dir(&secret) {
+            Err(_) => Some(|folder| fs::read_dir(folder)),
+            Ok(_) if cfg!(unix) => None,
+            Ok(_) => bail!("the folder can be listed"),
+        };
         assert_eq!(read_ignored(&tree)?, HashSet::from(["target".to_owned()]));
-        for disposable in [&["target/**".to_owned()][..], &[]] {
-            let found = ignored_files(&tree, &git_dir(&tree), disposable)
-                .err()
-                .map(|error| format!("{error:#}"))
-                .unwrap_or_default();
-            assert!(
-                found.starts_with("cannot be read completely: `target/secret`"),
-                "{disposable:?}: {found}"
-            );
+        for open in real.into_iter().chain([refused]) {
+            for disposable in [&["target/**".to_owned()][..], &[]] {
+                let found = search(&tree, &git_dir(&tree), disposable, open)
+                    .err()
+                    .map(|error| format!("{error:#}"))
+                    .unwrap_or_default();
+                assert!(
+                    found.starts_with("cannot be read completely: `target/secret`"),
+                    "{disposable:?}: {found}"
+                );
+            }
         }
         // The same folder is no obstacle once it can be read.
         drop(closed);

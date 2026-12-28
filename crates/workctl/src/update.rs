@@ -8,11 +8,13 @@
 //! replaced binary stays as `workctl-previous`.
 //!
 //! `install.rs` replaces the binaries and repairs an interrupted swap, `release.rs` knows what a
-//! release contains and who signed it, and `program.rs` runs other programs within a time limit.
+//! release contains and who signed it, `program.rs` runs other programs within a time limit, and
+//! `stop.rs` lets tests interrupt an update.
 
 mod install;
 mod program;
 mod release;
+mod stop;
 
 use std::fs;
 use std::path::Path;
@@ -25,9 +27,10 @@ use serde_json::Value;
 use crate::command;
 use crate::db::{LEDGER_FORMAT, now_epoch_secs};
 use crate::output::{complain, say};
-use install::{CURRENT, Install, PREVIOUS, Repair, Settings};
+use install::{Action, CURRENT, Change, Install, PREVIOUS, Repair, Settings};
 use program::Budget;
 use release::{Offer, Source, Version, trusted_key};
+use stop::{Stop, stop};
 
 const AUTOMATIC_INTERVAL_SECS: i64 = 24 * 60 * 60;
 /// An automatic update ends within 30 seconds. It stops waiting for programs after this time. The
@@ -82,11 +85,18 @@ pub fn run(args: &UpdateArgs) -> Result<()> {
     if let Some(repair) = &repair {
         say!("{repair}")?;
     }
-    let settings = install.settings()?;
+    let mut settings = install.settings()?;
     let source = Source {
         install: &install,
         budget: Budget::UNLIMITED,
     };
+    let interrupted = match &lock {
+        Some(_) => settle(source, &mut settings)?,
+        None => None,
+    };
+    if let Some(interrupted) = &interrupted {
+        conclude(&install, &settings, &interrupted.to_string())?;
+    }
     if args.check {
         // Only the repair needs the lock, and another update should not have to wait.
         drop(lock);
@@ -99,8 +109,12 @@ pub fn run(args: &UpdateArgs) -> Result<()> {
         return unpin(&install, settings);
     }
     if args.rollback {
-        ensure_one_step(source, repair.as_ref())?;
-        return roll_back(&install, settings);
+        if interrupted.as_ref().is_some_and(Interrupted::rolled_back) {
+            // This is the same rollback again, and it has just been reported.
+            return Ok(());
+        }
+        ensure_one_step(source, repair.as_ref(), interrupted.as_ref())?;
+        return roll_back(source, settings);
     }
     if let Some(wanted) = args.to {
         return install_version(source, settings, wanted);
@@ -113,6 +127,90 @@ fn tidy(install: &Install) -> Result<Option<Repair>> {
     let repair = install.repair()?;
     install.sweep();
     Ok(repair)
+}
+
+/// A change that an earlier process did not bring to its end.
+#[derive(Debug, PartialEq, Eq)]
+struct Interrupted {
+    change: Change,
+    /// Whether its binary is in place, so that only the end of the command was missing.
+    installed: bool,
+    /// The version that `workctl` is now.
+    now: String,
+}
+
+impl Interrupted {
+    fn rolled_back(&self) -> bool {
+        self.installed && self.change.action == Action::Rollback
+    }
+}
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (version, now) = (&self.change.version, &self.now);
+        let command = match self.change.action {
+            Action::Update => "workctl update".to_owned(),
+            Action::To => format!("workctl update --to {version}"),
+            Action::Rollback => "workctl update --rollback".to_owned(),
+        };
+        if !self.installed {
+            return write!(
+                f,
+                "The interrupted `{command}` has not installed workctl {version}. `workctl` is {now}"
+            );
+        }
+        write!(
+            f,
+            "The interrupted `{command}` is finished: `workctl` is {now}"
+        )?;
+        if self.change.action.pins() {
+            f.write_str(", and stays there until `workctl update --unpin`")?;
+        }
+        Ok(())
+    }
+}
+
+/// Takes an interrupted change out of the settings. If its binary is in place, its pin counts. The
+/// caller saves the settings, and has called [`tidy`], which leaves the old or the new binary.
+// @spec WCTL-UPD-003, WCTL-UPD-006
+fn settle(source: Source<'_>, settings: &mut Settings) -> Result<Option<Interrupted>> {
+    let Some(change) = settings.change.take() else {
+        return Ok(None);
+    };
+    let installed = source.install.is_result(CURRENT, &change)?;
+    if installed && change.action.pins() {
+        settings.pin = Some(change.version.clone());
+    }
+    let now = if installed {
+        change.version.clone()
+    } else {
+        state(source)
+    };
+    Ok(Some(Interrupted {
+        change,
+        installed,
+        now,
+    }))
+}
+
+/// Names the version that `workctl` is now.
+fn state(source: Source<'_>) -> String {
+    version_of(source, &source.install.file(CURRENT)).map_or_else(
+        |_| "a version that does not start".to_owned(),
+        |version| version.to_string(),
+    )
+}
+
+/// Says how a change ended and then takes it off the record.
+///
+/// The order matters for a rollback. Without the record, the next `--rollback` is a new one that
+/// takes one more step, so nobody may have a reason to repeat this one.
+// @spec WCTL-UPD-003, WCTL-UPD-006
+fn conclude(install: &Install, settings: &Settings, message: &str) -> Result<()> {
+    say!("{message}")?;
+    install.save(settings)?;
+    stop(Stop::ChangeClosed);
+    Ok(())
 }
 
 fn check(source: Source<'_>, settings: &Settings) -> Result<()> {
@@ -175,15 +273,16 @@ fn install_latest(source: Source<'_>, settings: &Settings) -> Result<()> {
     if let Some(installed) = installed.filter(|installed| offer.version <= *installed) {
         return say!("workctl {installed} is up to date");
     }
-    apply(source, &offer, key.as_ref(), false)?;
+    apply(source, &offer, key.as_ref(), settings, Action::Update)?;
     if key.is_none() {
         say!("{DAMAGE_ONLY}")?;
     }
     let from = installed.map_or_else(String::new, |version| format!(" from {version}"));
-    say!(
+    let message = format!(
         "Updated workctl{from} to {}. `workctl update --rollback` goes back",
         offer.version
-    )
+    );
+    conclude(source.install, settings, &message)
 }
 
 /// Runs `workctl update --to`.
@@ -191,25 +290,31 @@ fn install_latest(source: Source<'_>, settings: &Settings) -> Result<()> {
 fn install_version(source: Source<'_>, mut settings: Settings, wanted: Version) -> Result<()> {
     let key = trusted_key()?;
     let offer = source.look_up(Some(wanted))?;
-    if version_of(source, &source.install.file(CURRENT)).ok() != Some(wanted) {
-        apply(source, &offer, key.as_ref(), true)?;
-        if key.is_none() {
-            say!("{DAMAGE_ONLY}")?;
-        }
+    let message =
+        format!("workctl is now {wanted}, and stays there until `workctl update --unpin`");
+    if version_of(source, &source.install.file(CURRENT)).ok() == Some(wanted) {
+        settings.pin = Some(wanted.to_string());
+        source.install.save(&settings)?;
+        return say!("{message}");
+    }
+    apply(source, &offer, key.as_ref(), &settings, Action::To)?;
+    if key.is_none() {
+        say!("{DAMAGE_ONLY}")?;
     }
     settings.pin = Some(wanted.to_string());
-    source.install.save(&settings)?;
-    say!("workctl is now {wanted}, and stays there until `workctl update --unpin`")
+    conclude(source.install, &settings, &message)
 }
 
 /// Downloads, checks and installs one version. A failure leaves the current one in place.
-/// `compare_format` says how the ledgers of the new version differ, before it is installed.
+/// The change stays on record until `settings` are saved again. If a person chose the version, this
+/// says how its ledgers differ, before it is installed.
 // @spec WCTL-UPD-001, WCTL-UPD-008, WCTL-UPD-011
 fn apply(
     source: Source<'_>,
     offer: &Offer,
     key: Option<&PublicKey>,
-    compare_format: bool,
+    settings: &Settings,
+    action: Action,
 ) -> Result<()> {
     let incoming = source.install.incoming();
     let prepare = || {
@@ -223,14 +328,17 @@ fn apply(
             "the binary for {} calls itself {started}",
             offer.version
         );
-        if compare_format {
+        if action == Action::To {
             announce_format(source, &incoming, offer.version)?;
         }
         Ok(())
     };
-    let result = prepare()
-        .context("nothing was changed")
-        .and_then(|()| source.install.swap(&incoming, source.budget));
+    let result = prepare().context("nothing was changed").and_then(|()| {
+        let version = offer.version;
+        source
+            .install
+            .swap(&incoming, source.budget, settings, action, version)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&incoming);
     }
@@ -284,30 +392,36 @@ fn format_note(version: Version, format: Option<i64>) -> Option<String> {
     }
 }
 
-/// Refuses a rollback if the repair shows that it could be one step more than was asked for:
+/// Refuses a rollback that could be one step more than was asked for, after an interrupted change:
 ///
-/// - The repair undid a swap, so `workctl` is the version from before it.
-/// - The swap was finished and had already put the previous version back. That can be the rollback
-///   that is repeated now, or an update to a version that was rolled back earlier.
-///
-/// The files do not tell a rollback from an update, so the user decides.
+/// - The change did not happen, so `workctl` is already the version from before it. A rollback that
+///   is repeated goes on, because it still has its step to take.
+/// - An earlier version of workctl made the change and left no record of it, and the swap had put
+///   the previous version back. That can be the rollback that is repeated now, or an update to a
+///   version that was rolled back earlier. The files do not tell, so the user decides.
 // @spec WCTL-UPD-002, WCTL-UPD-006
-fn ensure_one_step(source: Source<'_>, repair: Option<&Repair>) -> Result<()> {
-    let Some(repair) = repair else {
-        return Ok(());
+fn ensure_one_step(
+    source: Source<'_>,
+    repair: Option<&Repair>,
+    interrupted: Option<&Interrupted>,
+) -> Result<()> {
+    let undone = match (interrupted, repair) {
+        (
+            Some(Interrupted {
+                installed: true, ..
+            }),
+            _,
+        ) => false,
+        (Some(Interrupted { change, .. }), _) => {
+            change.action != Action::Rollback || !source.install.is_result(PREVIOUS, change)?
+        }
+        (None, Some(repair)) if repair.went_back => bail!(
+            "nothing was rolled back now, because the interrupted command may have been this rollback. `workctl` is {}, and `workctl update --to` with that version makes it stay there. To change to `workctl-previous` instead, run `workctl update --rollback` again",
+            state(source)
+        ),
+        (None, repair) => repair.is_some_and(|repair| repair.undone),
     };
-    if repair.went_back {
-        let state = version_of(source, &source.install.file(CURRENT)).map_or_else(
-            |_| "a version that does not start".to_owned(),
-            |version| {
-                format!("{version}, and `workctl update --to {version}` makes it stay on that")
-            },
-        );
-        bail!(
-            "nothing was rolled back now, because the interrupted command may have been this rollback. `workctl` is {state}. To change to `workctl-previous` instead, run `workctl update --rollback` again"
-        );
-    }
-    if !repair.undone {
+    if !undone {
         return Ok(());
     }
     let next = if source.install.file(PREVIOUS).exists() {
@@ -316,16 +430,14 @@ fn ensure_one_step(source: Source<'_>, repair: Option<&Repair>) -> Result<()> {
         ", and there is no previous version to go back to"
     };
     bail!(
-        "nothing was rolled back, because `workctl` is again the version from before the interrupted update{next}"
+        "nothing was rolled back, because `workctl` is {}, as before the interrupted change{next}",
+        state(source)
     )
 }
 
 // @spec WCTL-UPD-002, WCTL-UPD-003, WCTL-UPD-007
-fn roll_back(install: &Install, mut settings: Settings) -> Result<()> {
-    let source = Source {
-        install,
-        budget: Budget::UNLIMITED,
-    };
+fn roll_back(source: Source<'_>, mut settings: Settings) -> Result<()> {
+    let install = source.install;
     let (previous, incoming) = (install.file(PREVIOUS), install.incoming());
     ensure!(
         previous.is_file(),
@@ -336,14 +448,18 @@ fn roll_back(install: &Install, mut settings: Settings) -> Result<()> {
     // Copied, because `swap` sets the current version aside under the same name.
     let result = fs::copy(&previous, &incoming)
         .context("failed to copy the previous version")
-        .and_then(|_| install.swap(&incoming, source.budget));
+        .and_then(|_| {
+            let action = Action::Rollback;
+            install.swap(&incoming, source.budget, &settings, action, version)
+        });
     if result.is_err() {
         let _ = fs::remove_file(&incoming);
     }
     result?;
     settings.pin = Some(version.to_string());
-    install.save(&settings)?;
-    say!("workctl is back to {version}, and stays there until `workctl update --unpin`")
+    let message =
+        format!("workctl is back to {version}, and stays there until `workctl update --unpin`");
+    conclude(install, &settings, &message)
 }
 
 /// Updates between tasks if the user turned that on. It never fails the command it follows.
@@ -388,15 +504,22 @@ fn try_automatic(notes: &mut Vec<String>) -> Result<()> {
     if let Some(repair) = tidy(&install)? {
         notes.push(repair.to_string());
     }
+    let source = Source {
+        install: &install,
+        budget,
+    };
+    if let Some(interrupted) = settle(source, &mut settings)? {
+        notes.push(interrupted.to_string());
+        install.save(&settings)?;
+        if settings.pin.is_some() {
+            return Ok(());
+        }
+    }
     let Some(key) = trusted_key()? else {
         notes.push(format!("automatic updates are on, but {NOT_AUTOMATIC}"));
         return Ok(());
     };
 
-    let source = Source {
-        install: &install,
-        budget,
-    };
     let installed = version_of(source, &install.file(CURRENT))
         .context("the installed version does not start")?;
     let offer = source.look_up(None)?;
@@ -411,11 +534,13 @@ fn try_automatic(notes: &mut Vec<String>) -> Result<()> {
         ));
         return Ok(());
     }
-    apply(source, &offer, Some(&key), false)?;
+    apply(source, &offer, Some(&key), &settings, Action::Update)?;
     notes.push(format!(
         "workctl was updated from {installed} to {}. `workctl update --rollback` goes back",
         offer.version
     ));
+    // The update has happened. A record that stays is settled by the next one.
+    let _ = install.save(&settings);
     Ok(())
 }
 

@@ -225,33 +225,43 @@ fn comparable(glob: &str) -> Option<String> {
 
 /// Resolves the `..` segments of a normalized glob. Returns `None` if they lead out of the
 /// repository. Only tasks from before WCTL-SCOPE-004 have any.
+///
+/// `**` stands for any number of folders, also none, so `..` after it has several readings. The
+/// result covers all of them that stay in the repository, and sometimes more. Work that needlessly
+/// waits is better than an overlap that nobody sees.
 // @spec WCTL-SCOPE-006
 fn resolve_parents(path: &str) -> Option<String> {
     if !path.split('/').any(|part| part == "..") {
         return Some(path.to_owned());
     }
+    // Never has two `**` in a row. They mean the same as one, and the step back from `**` relies on
+    // a name before it.
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
-        if part != ".." {
-            // `**/**` means the same as `**`, and below only one of them can be stepped over.
-            if part != "**" || parts.last() != Some(&"**") {
-                parts.push(part);
+        let after_any = parts.last() == Some(&"**");
+        match part {
+            // `x/a/**/..` is `x`, where `**` stands for nothing, or anything in `x/a`. Without `a`,
+            // `x/**` covers both. If `x` ends with `**`, that is the one to keep.
+            ".." if after_any => {
+                parts.pop();
+                parts.pop();
+                if parts.last() != Some(&"**") {
+                    parts.push("**");
+                }
             }
-        } else if parts.last() == Some(&"**") {
-            // `a/**/..` is the parent of `a` or anything in `a`. Dropping `a` covers both.
-            if parts.len() > 1 {
-                parts.remove(parts.len() - 2);
+            ".." => {
+                parts.pop()?;
             }
-        } else {
-            parts.pop()?;
+            "**" if after_any => {}
+            _ => parts.push(part),
         }
     }
-    // `src/..` is the repository itself.
-    Some(if parts.is_empty() {
-        "**".to_owned()
-    } else {
-        parts.join("/")
-    })
+    // What `..` leads to is a folder, and a folder stands for its files.
+    let leads_to_folder = path.rsplit('/').next() == Some("..");
+    if leads_to_folder && parts.last() != Some(&"**") {
+        parts.push("**");
+    }
+    Some(parts.join("/"))
 }
 
 /// Returns `true` if `path` matches `pattern` (`**`, `*`, `?`, literal segments).
@@ -518,6 +528,10 @@ mod tests {
             // `**` may stand for no segment at all, so the result covers both readings.
             ("a/b/**/../c", Some("a/**/c")),
             ("a/**/**/../../c", Some("**/c")),
+            // The second `..` leads out of `b`, if every `**` stands for nothing.
+            ("a/b/**/c/**/../../d", Some("a/**/d")),
+            ("a/b/..", Some("a/**")),
+            ("a/b/**/..", Some("a/**")),
             ("src/..", Some("**")),
             ("..", None),
             ("a/../../b", None),
@@ -530,6 +544,102 @@ mod tests {
         for other in ["docs/**", "x", "../elsewhere"] {
             assert!(globs_overlap("../a", other) && globs_overlap(other, "../a"));
         }
+    }
+
+    /// The folders that a glob with `..` can stand for, as a person would work them out: `**` is
+    /// replaced by every row of names, and each `..` then takes away the name before it. A reading
+    /// that leaves the repository is dropped. Names are `a` and `b`, and `**` makes no row longer
+    /// than `DEPTH`.
+    fn readings(parts: &[&str]) -> BTreeSet<Vec<&'static str>> {
+        const DEPTH: usize = 4;
+        let longer = |row: &Vec<&'static str>, part: &str| -> Vec<Vec<&'static str>> {
+            ["a", "b"]
+                .into_iter()
+                .filter(|name| matches!(part, "*" | "**") || *name == part)
+                .map(|name| [&row[..], &[name]].concat())
+                .collect()
+        };
+        let mut rows = BTreeSet::from([Vec::new()]);
+        // What `..` leads to is a folder, and a folder stands for its files.
+        let files = (parts.last() == Some(&"..")).then_some(&"**");
+        for part in parts.iter().chain(files) {
+            let mut next = BTreeSet::new();
+            let mut open: Vec<_> = rows.into_iter().collect();
+            while let Some(mut row) = open.pop() {
+                match *part {
+                    ".." => {
+                        if row.pop().is_some() {
+                            next.insert(row);
+                        }
+                    }
+                    "**" => {
+                        if row.len() < DEPTH {
+                            open.extend(longer(&row, part));
+                        }
+                        next.insert(row);
+                    }
+                    _ => next.extend(longer(&row, part)),
+                }
+            }
+            rows = next;
+        }
+        rows
+    }
+
+    /// Compares one glob with [`readings`]. Returns how many paths it had to cover.
+    fn covers_every_reading(parts: &[&str]) -> usize {
+        let glob = parts.join("/");
+        let rows = readings(parts);
+        // With `**`, a reading that is too long for this can still stay in the repository.
+        if rows.is_empty() && !parts.contains(&"**") {
+            assert_eq!(comparable(&glob), None, "{glob}");
+        }
+        let paths = rows.iter().filter(|row| !row.is_empty());
+        for path in paths.clone().map(|row| row.join("/")) {
+            assert!(
+                globs_overlap(&glob, &path),
+                "{glob} is compared as {:?}, which misses {path}",
+                comparable(&glob)
+            );
+        }
+        paths.count()
+    }
+
+    // @spec WCTL-SCOPE-006
+    #[test]
+    fn a_resolved_scope_covers_every_reading_of_the_old_one() {
+        let mut compared = 0;
+        // Every glob of up to seven parts, for everything that depends on their order.
+        let mut globs: Vec<Vec<&str>> = vec![Vec::new()];
+        for _ in 0..7 {
+            globs = globs
+                .iter()
+                .flat_map(|glob| ["a", "**", ".."].map(|part| [&glob[..], &[part]].concat()))
+                .collect();
+            compared += globs
+                .iter()
+                .map(|glob| covers_every_reading(glob))
+                .sum::<usize>();
+        }
+        // Longer ones with every kind of part. The numbers are the same in each run.
+        let mut state = 1_u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % below
+        };
+        for _ in 0..2000 {
+            let glob: Vec<&str> = (0..8 + random(4))
+                .map(|_| match random(8) {
+                    0 | 1 => "a",
+                    2 => "b",
+                    3 => "*",
+                    4 | 5 => "**",
+                    _ => "..",
+                })
+                .collect();
+            compared += covers_every_reading(&glob);
+        }
+        assert!(compared > 10_000, "only {compared} paths were compared");
     }
 
     // @spec WCTL-SCOPE-002

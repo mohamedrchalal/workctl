@@ -15,7 +15,9 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
-use minisign::{KeyAlgorithm, KeyPair};
+#[cfg(debug_assertions)]
+use minisign::KeyAlgorithm;
+use minisign::KeyPair;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -97,7 +99,8 @@ impl Shelf {
         Ok(shelf)
     }
 
-    /// The same, for copies that trust a key.
+    /// The same, for copies that trust a key. Release builds do not listen to it.
+    #[cfg(debug_assertions)]
     fn signed() -> Result<Self> {
         let mut shelf = Self::new()?;
         shelf.key = Some(KeyPair::generate_unencrypted_keypair(
@@ -224,6 +227,32 @@ impl Shelf {
             "{point}: {out:?}"
         );
         Ok(out.status.code() == Some(86))
+    }
+
+    /// Repeats a command until it says that it is done, as a person would. Before that, each run
+    /// ends at `point`, if it gets there. Returns what the last one printed.
+    #[cfg(debug_assertions)]
+    fn insist(&self, args: &[&str], point: &str) -> Result<String> {
+        for _ in 0..8 {
+            let mut command = self.command(self.survivor()?);
+            let out = output(command.args(args).env("WORKCTL_FIXTURE_FAULT", point))?;
+            ensure!(matches!(out.status.code(), Some(0 | 86)), "{out:?}");
+            let shown = String::from_utf8(out.stdout)?;
+            let said = ["is finished: ", "is back to ", "is now ", "Updated "];
+            if out.status.success() || said.iter().any(|part| shown.contains(part)) {
+                return Ok(shown);
+            }
+        }
+        anyhow::bail!("{args:?} never ends with stops at {point}")
+    }
+
+    /// Makes `update.json` what a version leaves that does not record its changes.
+    #[cfg(debug_assertions)]
+    fn forget_change(&self) -> Result<()> {
+        let mut settings = self.settings()?;
+        let known = settings.as_object_mut().context("an object")?;
+        ensure!(known.remove("change").is_some(), "no change is on record");
+        self.set(&settings)
     }
 
     /// Names a binary that is the copy under test, whichever name it has at the moment.
@@ -649,17 +678,161 @@ fn a_rollback_does_not_go_back_twice_after_a_repair() -> Result<()> {
     Ok(())
 }
 
-/// A rollback that is repeated after an interruption must not lead back to the version that the
-/// user wanted to leave.
+/// Every place where a change of version can stop, in order.
+#[cfg(debug_assertions)]
+const STOPS: [&str; 6] = [
+    "update-change-recorded",
+    "update-previous-aside",
+    "update-current-kept",
+    "update-installed",
+    "update-swapped",
+    "update-change-closed",
+];
+
+/// Tests an install directory after two updates, for each place where a change can stop and each of
+/// the places where the command after it stops.
+#[cfg(debug_assertions)]
+fn after_each_stop(
+    args: &[&str],
+    seconds: &[&str],
+    mut test: impl FnMut(&Shelf, &str) -> Result<()>,
+) -> Result<()> {
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    let (installed, before) = (shelf.root.join("installed"), shelf.root.join("before"));
+    fs::copy(WORKCTL, &installed)?;
+    shelf.older(&before)?;
+    for point in STOPS {
+        for second in seconds {
+            // Links, because Windows scans every new copy for viruses when it starts, which is most
+            // of the time that this takes. An update never writes into an existing binary.
+            fs::remove_dir_all(shelf.root.join("bin"))?;
+            fs::create_dir(shelf.root.join("bin"))?;
+            fs::hard_link(&installed, shelf.bin("workctl"))?;
+            fs::hard_link(&before, shelf.bin("workctl-previous"))?;
+            shelf.set(&json!({}))?;
+            ensure!(shelf.crash("workctl", args, point)?, "{point}");
+            test(&shelf, second).with_context(|| format!("{args:?}, {point}, then {second}"))?;
+            shelf.holds(&["update.json", "update.lock", "workctl", "workctl-previous"])?;
+            let settings = shelf.settings()?;
+            ensure!(settings["change"].is_null(), "{point}: {settings}");
+        }
+    }
+    Ok(())
+}
+
+/// Whoever repeats a command until it says that it worked has the version that it was for, with the
+/// pin that belongs to it.
+#[cfg(debug_assertions)]
+fn reaches_its_version(args: &[&str], version: &str, pin: Option<&str>) -> Result<()> {
+    let seconds = ["", "update-repair-step", "update-change-closed"];
+    after_each_stop(args, &seconds, |shelf, second| {
+        // At the last stop, the first run had already said so.
+        if shelf.settings()?.get("change").is_some() {
+            shelf.insist(args, second)?;
+        }
+        let found = shelf.version("workctl")?;
+        ensure!(found == version, "{found}");
+        ensure!(shelf.version("workctl-previous")? == INSTALLED);
+        ensure!(shelf.settings()?["pin"].as_str() == pin);
+        Ok(())
+    })
+}
+
+/// In particular, it does not lead back to the version that the user wanted to leave.
+// @spec WCTL-UPD-002, WCTL-UPD-003, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn a_rollback_repeated_after_any_stop_reaches_its_version_and_pin() -> Result<()> {
+    reaches_its_version(&["update", "--rollback"], "0.0.1", Some("0.0.1"))
+}
+
+// @spec WCTL-UPD-003, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn a_chosen_version_repeated_after_any_stop_is_reached_and_kept() -> Result<()> {
+    reaches_its_version(&["update", "--to", "9.9.9"], "9.9.9", Some("9.9.9"))
+}
+
+// @spec WCTL-UPD-003, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_update_repeated_after_any_stop_is_reached_without_a_pin() -> Result<()> {
+    reaches_its_version(&["update"], "9.9.9", None)
+}
+
+/// Other commands settle an interrupted change too, and leave the version that the files have.
+// @spec WCTL-UPD-003, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn a_check_after_any_stop_leaves_the_pin_that_belongs_to_the_version() -> Result<()> {
+    let cases: [(&[&str], &str); 2] = [
+        (&["update", "--rollback"], "0.0.1"),
+        (&["update", "--to", "9.9.9"], "9.9.9"),
+    ];
+    for (args, version) in cases {
+        after_each_stop(args, &["update-repair-step"], |shelf, second| {
+            let open = shelf.settings()?.get("change").is_some();
+            for point in [second, second, second, ""] {
+                shelf.crash(shelf.survivor()?, &["update", "--check"], point)?;
+            }
+            let (now, pin) = (shelf.version("workctl")?, shelf.settings()?);
+            let expected: &[&str] = if open {
+                &[version, INSTALLED]
+            } else {
+                &[version]
+            };
+            ensure!(expected.contains(&now.as_str()), "{now}");
+            let pin = pin["pin"].as_str();
+            ensure!(pin == (now == version).then_some(version), "{now}, {pin:?}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A rollback after an interrupted update goes back exactly one version, or says why it does not.
 // @spec WCTL-UPD-002, WCTL-UPD-006
 #[cfg(debug_assertions)]
 #[test]
-fn an_interrupted_rollback_that_is_repeated_does_not_swap_back() -> Result<()> {
+fn a_rollback_after_an_update_stopped_anywhere_never_goes_too_far() -> Result<()> {
+    for args in [&["update"][..], &["update", "--to", "9.9.9"]] {
+        after_each_stop(args, &[""], |shelf, _| {
+            let rollback = ["update", "--rollback"];
+            let out = shelf.run(shelf.survivor()?, &rollback)?;
+            let shown = String::from_utf8_lossy(&out.stdout);
+            ensure!(shelf.version("workctl")? == INSTALLED, "{out:?}");
+            let (previous, pin) = if out.status.success() {
+                ("9.9.9", Some(INSTALLED))
+            } else {
+                let error = String::from_utf8_lossy(&out.stderr);
+                let state = format!("nothing was rolled back, because `workctl` is {INSTALLED}");
+                ensure!(error.contains(&state), "{error}");
+                let state = format!("has not installed workctl 9.9.9. `workctl` is {INSTALLED}");
+                ensure!(shown.contains(&state), "{shown}");
+                ("0.0.1", None)
+            };
+            ensure!(shelf.version("workctl-previous")? == previous);
+            ensure!(shelf.settings()?["pin"].as_str() == pin);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The version before this one left no record, so the files are all there is. They do not tell a
+/// rollback from an update, and a repeated rollback must still not swap back.
+// @spec WCTL-UPD-002, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn a_rollback_that_was_interrupted_without_a_record_is_left_to_the_user() -> Result<()> {
     let shelf = Shelf::new()?;
     let rollback = ["update", "--rollback"];
     shelf.older(&shelf.bin("workctl-previous"))?;
+    shelf.set(&json!({"auto": false, "pin": null, "checked_at": 12}))?;
     ensure!(shelf.crash("workctl", &rollback, "update-installed")?);
     ensure!(shelf.version("workctl")? == "0.0.1");
+    shelf.forget_change()?;
 
     shelf.refused_by("workctl-previous", &rollback, "`workctl` is 0.0.1")?;
     ensure!(shelf.version("workctl")? == "0.0.1");
@@ -670,6 +843,27 @@ fn an_interrupted_rollback_that_is_repeated_does_not_swap_back() -> Result<()> {
     let out = shelf.run("workctl-previous", &rollback)?;
     ensure!(out.status.success(), "{out:?}");
     ensure!(shelf.version("workctl")? == INSTALLED);
+    ensure!(shelf.settings()?["checked_at"] == 12);
+    Ok(())
+}
+
+/// The pin of an interrupted rollback counts, although the user has not repeated it.
+// @spec WCTL-UPD-003, WCTL-UPD-004, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_automatic_update_respects_an_interrupted_rollback() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
+    shelf.publish(&next, &next)?;
+    shelf.set(&json!({"auto": true}))?;
+    shelf.older(&shelf.bin("workctl-previous"))?;
+    ensure!(shelf.crash("workctl", &["update", "--rollback"], "update-installed")?);
+    let out = shelf.run("workctl-previous", &["init", "--create-repo"])?;
+    let shown = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{out:?}");
+    ensure!(shown.contains("is finished: `workctl` is 0.0.1"), "{shown}");
+    ensure!(shelf.version("workctl")? == "0.0.1");
+    ensure!(shelf.settings()?["pin"] == "0.0.1");
     Ok(())
 }
 
