@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::scope::{HOTSPOT_PATTERNS, is_in_scope};
+use crate::scope::{HOTSPOT_PATTERNS, fold_case, matches_glob};
 
 /// Tracked configuration file at the repository root.
 pub const CONFIG_FILE: &str = "workctl.toml";
@@ -83,10 +83,18 @@ impl ClaimRules {
     }
 
     /// Returns `true` if only a task with `allow_hotspot` may change `path`.
-    // @spec WCTL-HOTSPOT-001, WCTL-CFG-007
+    ///
+    /// Letter case is ignored: `Package.json` replaces `package.json` in a checkout on Windows and
+    /// macOS. Apart from that, the path is taken literally.
+    // @spec WCTL-HOTSPOT-001, WCTL-CFG-007, WCTL-SCOPE-005
     #[must_use]
     pub fn protects(&self, path: &str) -> bool {
-        path == CONFIG_FILE || is_in_scope(path, &self.protected_files)
+        let path = fold_case(path);
+        path == CONFIG_FILE
+            || self
+                .protected_files
+                .iter()
+                .any(|glob| matches_glob(&fold_case(glob), &path))
     }
 }
 
@@ -587,6 +595,15 @@ mod tests {
         let rules = with("protected_files = [\"infra/**\", \"*.lock\"]")?.claim_rules();
         assert!(rules.protects("infra/a/b.tf") && rules.protects("yarn.lock"));
         assert!(!rules.protects("web/yarn.lock"));
+        // The spelling does not matter, neither in the path nor in the setting (WCTL-SCOPE-005).
+        for path in ["WorkCtl.TOML", "Infra/A", "YARN.LOCK"] {
+            assert!(rules.protects(path), "{path}");
+        }
+        for path in [" workctl.toml", "workctl.toml ", "a/workctl.toml"] {
+            assert!(!rules.protects(path), "{path}");
+        }
+        let rules = with("protected_files = [\"Infra/Größe.*\"]")?.claim_rules();
+        assert!(rules.protects("infra/GRÖßE.tf"));
         for bad in ["infra/", "!a", "*.{js,ts}", "/a", "a/../b", " a", "a\\b"] {
             assert!(with(&format!("protected_files = [{bad:?}]")).is_err());
         }
