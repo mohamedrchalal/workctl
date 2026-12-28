@@ -64,7 +64,7 @@ Installing:
 - Reviews by an agent who held the task are marked as self-reviews. The setting `self_review = false` refuses them. Agents are compared by the names they give.
 - `verify` says how many ignored files were there during the checks, because they can influence the result.
 - `workctl version --json` prints the version and the ledger format. `workctl timeline <ID>` is short for `timeline --task <ID>`.
-- `init` offers to create a Git repository where there is none. `--create-repo` is the answer for callers without a terminal, and for a new repository inside another one.
+- `init` offers to create a Git repository where there is none. `--create-repo` is the answer for callers without a terminal. In a folder inside another repository it refuses and names that repository, where earlier builds set up the outer one without a word. If the folder should have a repository of its own, run `git init` there first, then `workctl init`.
 - `init` makes an empty first commit in a repository without any, and points out a missing `main`.
 - `workctl update` installs released binaries after checking their SHA-256, with `--check`, `--to`, `--rollback`, `--unpin` and `--auto on|off`. It works only for copies made by the new installers, `scripts/install.sh` and `scripts/install.ps1`. An interrupted update is repaired by the next `update` command.
 - Releases can be signed with a key that is kept off GitHub. **The project has no key yet.** Until it has one, `update` detects only damage, not a forged release, and automatic updates are refused. See [Releasing](docs/releasing.md#the-signing-key).
