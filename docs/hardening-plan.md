@@ -2,7 +2,7 @@
 
 In December 2026, workctl was reviewed at `1606b4d` and `a89e9e9`, together with the setup and update work that followed. The question was whether workctl does what it says. This page lists every finding, what became of it and where to look, the decisions behind the fixes, and [what is still open](#still-open).
 
-Every line was compared with the code at `b2e2f1e`. F24 and what this page says about release builds and the hook were compared again at `c76f74d`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
+Every line was compared with the code at `b2e2f1e`. F24 and what this page says about release builds and the hook were compared again at `b6043d1`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
 
 *Fixed* means that the fault is gone and that tests cover it. *Limit* means that workctl cannot prevent it, and that the README says so.
 

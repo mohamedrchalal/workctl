@@ -6,14 +6,14 @@ This page says what has run where, which gaps the first review found, and what h
 
 **Not ready for a portable release.** workctl has never been compiled or run on macOS or on arm64. CI has never run on any system, so all evidence comes from one Windows machine and from a container on it.
 
-| Platform | Evidence at `c76f74d`, on 2026-12-28 |
+| Platform | Evidence at `b6043d1`, on 2026-12-28 |
 |---|---|
-| Windows 11 x86_64, Git 2.51.1 | Debug build: 376 of 376 tests pass. Release build: 268 of 268. Formatting, clippy, `spec-check` and the recovery demo pass |
-| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 375 of 375 tests pass. Release build: 267 of 267. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Windows 11 x86_64, Git 2.51.1 | Debug build: 379 of 379 tests pass. Release build: 270 of 270. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 378 of 378 tests pass. Release build: 269 of 269. Formatting, clippy, `spec-check` and the recovery demo pass |
 | Linux on a machine of its own, other distributions, arm64 | None |
 | macOS | None |
 
-Both used Rust 1.100. `c76f74d` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
+Both used Rust 1.100. `b6043d1` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
 
 Until `c76f74d`, two tests in `tests/hook.rs` failed in a release build. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire, and a release build ignores that variable on purpose. Now they change the time in their own ledger, and both run completely in either build.
 
@@ -101,7 +101,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 **G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs` starts it with arguments that contain spaces, without an installed copy, from outside a repository, and in a checkout that Git cannot read. On Windows it does the same with `scripts/workctl.cmd` as well. On Linux it uses the script as Git checked it out, so a wrong mode would fail.
 
-**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `c76f74d` on Linux, 267 tests run instead of 375, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
+**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `b6043d1` on Linux, 269 tests run instead of 378, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
 
 **G7 (tested). Recovery while another program holds the lease file open.** On Windows, `recover --resume` stopped with `Access is denied`. The owner stayed the same, the work survived, and the same command succeeded once the file was closed. This is safe, and has a test now. A `heartbeat` was unaffected.
 
@@ -117,7 +117,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 ## Test plan
 
-"Done" means that it ran on the systems named, at `c76f74d`.
+"Done" means that it ran on the systems named, at `b6043d1`.
 
 | # | Priority | Test to add or run | Closes | Where | Passes when |
 |---|---|---|---|---|---|
