@@ -3,6 +3,21 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension};
 
+use crate::db::new_claim_secret;
+
+/// Issues the identity of a review, `r<fence>-` and 128 random bits.
+// @spec WCTL-INT-008
+pub fn issue(conn: &Connection, fence: i64) -> Result<String> {
+    Ok(format!("r{fence}-{}", new_claim_secret(conn)?))
+}
+
+/// Returns `true` if `identity` was issued for the review with this fence. An older version that
+/// claims a review again leaves the identity and the notes of the earlier review in the row.
+// @spec WCTL-INT-009
+pub fn belongs_to(identity: &str, fence: i64) -> bool {
+    identity.starts_with(&format!("r{fence}-"))
+}
+
 #[derive(Debug, clap::Args)]
 pub struct ReviewArg {
     /// Review identity printed when you claimed the review.
@@ -10,10 +25,9 @@ pub struct ReviewArg {
         long,
         value_name = "IDENTITY",
         env = "WORKCTL_REVIEW",
-        hide_env_values = true,
-        hide = true
+        hide_env_values = true
     )]
-    review: Option<String>,
+    pub review: Option<String>,
 }
 
 impl ReviewArg {
