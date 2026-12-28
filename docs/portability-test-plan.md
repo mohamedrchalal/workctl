@@ -6,16 +6,16 @@ This page says what has run where, which gaps the first review found, and what h
 
 **Not ready for a portable release.** workctl has never been compiled or run on macOS or on arm64. CI has never run on any system, so all evidence comes from one Windows machine and from a container on it.
 
-| Platform | Evidence at `eab2f4a`, on 2026-12-28 |
+| Platform | Evidence at `4a87e0a`, on 2026-12-28 |
 |---|---|
-| Windows 11 x86_64, Git 2.51.1 | Debug build: 383 of 383 tests pass. Release build: 271 of 271. Formatting, clippy, `spec-check` and the recovery demo pass |
-| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 380 of 381 tests passed, and the last one when its suite ran alone (see below). Release build: 270 of 270. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Windows 11 x86_64, Git 2.51.1 | Debug build: 392 of 392 tests pass. Release build: 276 of 276. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 390 of 390 tests pass. Release build: 275 of 275. Formatting, clippy, `spec-check` and the recovery demo pass |
 | Linux on a machine of its own, other distributions, arm64 | None |
 | macOS | None |
 
-Both used Rust 1.100. `eab2f4a` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
+Both used Rust 1.100. `4a87e0a` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
 
-The test that failed once on Linux is `simultaneous_claims_on_overlapping_tasks_have_one_winner`. Started 24 at a time, it fails now and then, also at `64f196e`, before the last change of code. The reason is a fault that is not fixed: `claim` asks Git whether the repository has a commit before it waits for other claims, and Git stops with `bad object worktrees/…/HEAD` if another claim is creating its checkout at that moment. The claim is refused then, changes nothing and can be repeated.
+Several agents that claim at the same moment were tested separately. `simultaneous_claims_on_overlapping_tasks_have_one_winner` passed 2000 of 2000 times in the container, started 24 at a time, and 240 of 240 times on Windows, 4 at a time. Before the fix, at `7425660`, 28 of 1600 runs in the container failed. Both Linux suites and 1000 more repetitions also passed while the container was busy with other work.
 
 Until `c76f74d`, two tests in `tests/hook.rs` failed in a release build. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire, and a release build ignores that variable on purpose. Now they change the time in their own ledger, and both run completely in either build.
 
@@ -57,6 +57,7 @@ Full claim-to-publication flows also passed on Windows with a Unicode and emoji 
 | Windows program endings; `.cmd` through `cmd.exe` | `programs_come_from_path_or_an_explicit_place_in_the_checkout` | Windows; special characters untested (G9) |
 | `exec-build` runs the same programs as checks | `a_generic_repository_has_no_rust_steps_and_no_silent_ones` | Both |
 | Exclusive claim and transfer lock | `simultaneous_claims_on_overlapping_tasks_have_one_winner`, `concurrent_transfers_have_one_winner_and_every_change_survives` | Both |
+| A claim is not disturbed by a checkout that another one is creating, and that checkout is not called damaged | `a_checkout_whose_head_names_no_commit_stops_nobody_else`, `a_checkout_that_a_claim_is_still_writing_is_not_called_damaged`, `a_lock_that_disappears_while_git_looks_stops_nobody` | Both |
 | Lease replacement survives interruption | `an_interrupted_transfer_keeps_the_previous_owner_and_the_same_command_finishes_it`, `a_failed_commit_restores_the_previous_lease_file` | Both |
 | A lease file that another program holds open | `a_lease_file_held_open_stops_a_new_owner_until_it_is_closed` | Windows only, where it matters |
 | Task IDs that differ only by case | `unsafe_and_ambiguous_task_ids_never_reach_the_filesystem` | Both |
@@ -103,7 +104,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 **G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs` starts it with arguments that contain spaces, without an installed copy, from outside a repository, and in a checkout that Git cannot read. On Windows it does the same with `scripts/workctl.cmd` as well. On Linux it uses the script as Git checked it out, so a wrong mode would fail.
 
-**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `eab2f4a` on Linux, 270 tests run instead of 381, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
+**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `4a87e0a` on Linux, 275 tests run instead of 390, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
 
 **G7 (tested). Recovery while another program holds the lease file open.** On Windows, `recover --resume` stopped with `Access is denied`. The owner stayed the same, the work survived, and the same command succeeded once the file was closed. This is safe, and has a test now. A `heartbeat` was unaffected.
 
@@ -119,7 +120,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 ## Test plan
 
-"Done" means that it ran on the systems named, at `eab2f4a`.
+"Done" means that it ran on the systems named, at `4a87e0a`.
 
 | # | Priority | Test to add or run | Closes | Where | Passes when |
 |---|---|---|---|---|---|
