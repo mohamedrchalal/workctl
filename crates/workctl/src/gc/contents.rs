@@ -54,10 +54,14 @@ fn check_submodule_data(git_dir: &Path) -> Result<()> {
     match fs::symlink_metadata(&modules) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).context("cannot be read completely: its Git directory"),
-        Ok(_) => bail!(
-            "holds the repository of a submodule at `{}`",
-            modules.display()
-        ),
+        Ok(_) => {
+            // The full path would be in the verbatim form that Windows gives for a resolved path.
+            let name = git_dir.file_name().unwrap_or_default();
+            bail!(
+                "holds the repository of a submodule at `worktrees/{}/modules` in the Git directory",
+                name.display()
+            )
+        }
     }
 }
 
@@ -429,7 +433,10 @@ mod tests {
         fs::create_dir(git_dir(&tree).join("modules"))?;
         assert!(run_git(Some(&base.join("repo")), &["worktree", "remove", path]).is_err());
         let found = reason(&tree);
-        assert!(found.contains("repository of a submodule at"), "{found}");
+        assert_eq!(
+            found,
+            "holds the repository of a submodule at `worktrees/tree/modules` in the Git directory"
+        );
         fs::remove_dir_all(base)?;
         Ok(())
     }
@@ -464,6 +471,84 @@ mod tests {
         // Several records of one file, as during a merge conflict. One flag is enough.
         let mut conflict = index([("h", "a"), ("M", "a")])?;
         assert_eq!(conflict.find("a")?, Some(false));
+        Ok(())
+    }
+
+    /// A folder that this user cannot list. Dropping it makes it readable again.
+    struct Closed(PathBuf);
+
+    impl Closed {
+        fn new(folder: PathBuf) -> Result<Self> {
+            let closed = Self(folder);
+            closed.set(false)?;
+            Ok(closed)
+        }
+
+        #[cfg(windows)]
+        fn set(&self, open: bool) -> Result<()> {
+            // Everyone, by its number, because the name depends on the language of Windows.
+            let rule: &[&str] = if open {
+                &["/remove:d", "*S-1-1-0"]
+            } else {
+                &["/deny", "*S-1-1-0:(RD)"]
+            };
+            let made = crate::command::at(None, "icacls")
+                .arg(&self.0)
+                .args(rule)
+                .output()?;
+            ensure!(made.status.success(), "{made:?}");
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        fn set(&self, open: bool) -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if open { 0o755 } else { 0 };
+            Ok(fs::set_permissions(
+                &self.0,
+                fs::Permissions::from_mode(mode),
+            )?)
+        }
+    }
+
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            let _ = self.set(true);
+        }
+    }
+
+    /// Git reports an ignored folder as a whole and does not look inside, so it gives no warning and
+    /// only the search can notice. Only the verdict is tested. Nothing here deletes a checkout.
+    // @spec WCTL-GC-006
+    #[test]
+    fn an_unreadable_folder_inside_a_disposable_one_keeps_the_checkout() -> Result<()> {
+        let (base, tree) = worktree("unreadable")?;
+        let secret = tree.join("target/secret");
+        fs::create_dir_all(&secret)?;
+        fs::write(secret.join("work.txt"), "x")?;
+        let closed = Closed::new(secret.clone())?;
+        if cfg!(unix) && fs::read_dir(&secret).is_ok() {
+            // Root can open every folder.
+            drop(closed);
+            fs::remove_dir_all(base)?;
+            return Ok(());
+        }
+        assert!(fs::read_dir(&secret).is_err(), "the folder can be listed");
+        assert_eq!(read_ignored(&tree)?, HashSet::from(["target".to_owned()]));
+        for disposable in [&["target/**".to_owned()][..], &[]] {
+            let found = ignored_files(&tree, &git_dir(&tree), disposable)
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default();
+            assert!(
+                found.starts_with("cannot be read completely: `target/secret`"),
+                "{disposable:?}: {found}"
+            );
+        }
+        // The same folder is no obstacle once it can be read.
+        drop(closed);
+        assert_eq!(reason(&tree), "");
+        fs::remove_dir_all(base)?;
         Ok(())
     }
 

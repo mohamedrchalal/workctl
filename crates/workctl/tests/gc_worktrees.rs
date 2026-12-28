@@ -910,6 +910,12 @@ fn names_that_differ_only_in_letter_case_are_not_mixed_up() -> Result<()> {
             ok(&tree, "git", &["update-index", "--assume-unchanged", name])?;
             write_file(&tree, name, "local change\n")?;
         }
+        // These two come before the setting below. With it, Git for Windows can report the change
+        // itself, which is just as safe but another reason.
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure_kept(&out, "task/t-1", "`Notes.txt` (assume-unchanged")?;
+        ensure_kept(&out, "task/t-2", "`notes.txt` (assume-unchanged")?;
+
         // With this setting Git takes the second file for the tracked one.
         ok(repo, "git", &["config", "core.ignorecase", "true"])?;
         let extra = finished(repo, "T-3")?;
@@ -917,10 +923,12 @@ fn names_that_differ_only_in_letter_case_are_not_mixed_up() -> Result<()> {
         ensure!(ok(&extra, "git", &["status", "--porcelain"])?.is_empty());
 
         let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
-        ensure_kept(&out, "task/t-1", "`Notes.txt` (assume-unchanged")?;
-        ensure_kept(&out, "task/t-2", "`notes.txt` (assume-unchanged")?;
         ensure_kept(&out, "task/t-3", "more than one spelling of `readme.md`")?;
         ensure!(fs::read(extra.join("README.md"))? == b"not tracked\n");
+        for (tree, name) in [("wt-t-1", "Notes.txt"), ("wt-t-2", "notes.txt")] {
+            let file = repo.with_file_name(tree).join(name);
+            ensure!(fs::read(file)? == b"local change\n");
+        }
         Ok(())
     })
 }
@@ -1034,6 +1042,41 @@ fn a_branch_that_cannot_be_deleted_does_not_hide_the_removal() -> Result<()> {
         ensure!(!tree.exists() && branch_exists(repo, "task/t-1")?);
         let context = ok(repo, WORKCTL, &["context", "T-1"])?;
         ensure!(context.contains("worktree_gc"), "{context}");
+        Ok(())
+    })
+}
+
+/// Git refuses to delete a branch that a worktree uses. That must also hold where the target branch
+/// is not checked out and the branch is deleted without `git branch`.
+// @spec WCTL-GC-003
+#[test]
+fn a_branch_that_another_worktree_uses_is_kept() -> Result<()> {
+    temp_repo(true, |repo| {
+        ok(repo, "git", &["branch", "elsewhere"])?;
+        for (id, checked_out) in [("T-1", "main"), ("T-2", "elsewhere")] {
+            ok(repo, "git", &["switch", "main"])?;
+            finished(repo, id)?;
+            let slug = id.to_lowercase();
+            let branch = format!("task/{slug}");
+            let by_hand = repo.with_file_name(format!("hand-{slug}"));
+            let path = by_hand.to_str().context("UTF-8 fixture path")?;
+            ok(repo, "git", &["worktree", "add", "-f", path, &branch])?;
+            let commit = ok(&by_hand, "git", &["rev-parse", "HEAD"])?;
+            ok(repo, "git", &["switch", checked_out])?;
+
+            let out = run(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+            let report = String::from_utf8(out.stdout)?;
+            ensure!(out.status.code() == Some(1), "{report}");
+            let found = entry(&report, &branch);
+            ensure!(
+                found[0].starts_with("REMOVED")
+                    && found[1].contains("branch was not deleted")
+                    && found[1].contains(&format!("hand-{slug}")),
+                "{report}"
+            );
+            ensure!(ok(&by_hand, "git", &["rev-parse", "HEAD"])? == commit);
+            ensure!(ok(&by_hand, "git", &["status", "--porcelain"])?.is_empty());
+        }
         Ok(())
     })
 }

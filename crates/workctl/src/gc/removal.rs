@@ -4,7 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::json;
 
@@ -196,6 +196,8 @@ fn delete_files(git_cwd: &Path, item: &EligibleWorktree) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the merged branch, unless somebody added another worktree for it.
+// @spec WCTL-GC-003
 fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
     let git_cwd = Some(ctx.git_cwd.as_path());
     let checked_out = run_git(git_cwd, &["branch", "--show-current"])?;
@@ -203,7 +205,16 @@ fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
         run_git(git_cwd, &["branch", "-d", &item.branch])?;
     } else {
         // `git branch -d` compares with HEAD, which is not the target here. Deleting the exact
-        // commit that was found merged refuses a branch that has moved since.
+        // commit that was found merged refuses a branch that has moved since. Unlike `branch -d`,
+        // it would also delete a branch that is in use, and leave that worktree without a commit.
+        // The list is read again, because deleting the files can take minutes.
+        let worktrees = list_worktrees(&ctx.git_cwd)?;
+        let user = worktrees.iter().find(|entry| {
+            entry.path != item.path && entry.branch_name() == Some(item.branch.as_str())
+        });
+        if let Some(user) = user {
+            bail!("it is also checked out at {}", user.path.display());
+        }
         let branch_ref = format!("refs/heads/{}", item.branch);
         run_git(git_cwd, &["update-ref", "-d", &branch_ref, &item.tip])?;
     }
@@ -267,7 +278,8 @@ mod tests {
         /// Creates a repository with one collectable checkout for each task.
         fn new(ids: &[&str]) -> Result<Self> {
             let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
-            let name = format!("workctl-removal-{}-{stamp}", std::process::id());
+            let first = ids.first().context("a fixture needs a task")?;
+            let name = format!("workctl-removal-{first}-{}-{stamp}", std::process::id());
             let base = std::env::temp_dir().join(name);
             let repo = base.join("repo");
             fs::create_dir_all(&repo)?;
@@ -335,6 +347,47 @@ mod tests {
         assert!(extent == Extent::Untouched && !text.contains("lease file"));
         let (extent, _) = what_is_left(true, Err(anyhow::anyhow!("no answer")), true);
         assert_eq!(extent, Extent::Gone);
+    }
+
+    /// The report must not say that nothing was deleted when a lease file was. The removal is refused
+    /// first by Git and then because the second lease file cannot be deleted.
+    // @spec WCTL-GC-003
+    #[test]
+    fn a_refused_removal_says_whether_the_lease_file_is_gone() -> Result<()> {
+        let fixture = Fixture::new(&["t-kept"])?;
+        let report = evaluate_worktrees(&fixture.cleanup.observe(Some(&fixture.conn))?);
+        let item = report.eligible.first().context("nothing is eligible")?;
+        let lock = LeaseLock::acquire(&fixture.cleanup.common_dir)?;
+        let tree = &item.path;
+        let refused = |lease_deleted: bool| -> Result<()> {
+            let (extent, problems) = remove_checkout(&lock, &fixture.repo, item);
+            assert_eq!(extent, Extent::Untouched, "{problems:?}");
+            let problem = problems.first().context("no problem was reported")?;
+            assert_eq!(
+                problem.contains("only its lease file"),
+                lease_deleted,
+                "{problem}"
+            );
+            assert!(problem.starts_with("the checkout was not removed"));
+            assert!(!tree.join(LEASE_FILE).exists() && tree.join("draft.txt").is_file());
+            Ok(())
+        };
+        fs::write(tree.join("draft.txt"), "draft\n")?;
+        refused(false)?;
+        for name in [LEASE_FILE, LEASE_TEMP_FILE] {
+            fs::write(tree.join(name), "{}")?;
+            refused(true)?;
+        }
+        // The first one is deleted before the second one fails.
+        fs::write(tree.join(LEASE_FILE), "{}")?;
+        fs::create_dir(tree.join(LEASE_TEMP_FILE))?;
+        refused(true)?;
+        refused(false)?;
+        drop(lock);
+        let Fixture { base, conn, .. } = fixture;
+        drop(conn);
+        fs::remove_dir_all(base)?;
+        Ok(())
     }
 
     type Change = fn(&Fixture, &Path) -> Result<()>;
