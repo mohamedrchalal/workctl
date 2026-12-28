@@ -1,17 +1,25 @@
 #!/usr/bin/env sh
+# Starts the copy of workctl that coordinates the work on this repository. From a folder that is in
+# no repository, it first goes to the checkout that this script belongs to.
 set -eu
 
-GIT_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-if [ -z "$GIT_COMMON_DIR" ]; then
-    echo "workctl: must be run inside a Git repository" >&2
-    exit 1
+find_common_dir() {
+    git rev-parse --path-format=absolute --git-common-dir
+}
+
+if ! common_dir="$(find_common_dir 2>/dev/null)"; then
+    CDPATH='' cd -- "$(dirname -- "$0")/.."
+    common_dir="$(find_common_dir)" || {
+        echo "workctl: neither this folder nor $PWD is in a Git repository. Go to a checkout and run scripts/workctl there." >&2
+        exit 1
+    }
 fi
 
-if [ -x "$GIT_COMMON_DIR/bin/workctl.exe" ]; then
-    exec "$GIT_COMMON_DIR/bin/workctl.exe" "$@"
-elif [ -x "$GIT_COMMON_DIR/bin/workctl" ]; then
-    exec "$GIT_COMMON_DIR/bin/workctl" "$@"
-else
-    echo "workctl: binary not found at $GIT_COMMON_DIR/bin/workctl(.exe). Build and install it first." >&2
-    exit 1
-fi
+for program in "$common_dir/bin/workctl.exe" "$common_dir/bin/workctl"; do
+    if [ -x "$program" ]; then
+        exec "$program" "$@"
+    fi
+done
+echo "workctl: there is no copy in $common_dir/bin yet. Run this in a checkout to build it from the target branch:" >&2
+echo "  cargo run --locked --example self_install" >&2
+exit 1

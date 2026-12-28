@@ -317,13 +317,15 @@ fn a_new_copy_starts_while_other_tests_start_programs() -> Result<()> {
         for _ in 0..4 {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    let _ = Command::new("true").status();
+                    let _ = command::at(None, "true").status();
                 }
             });
         }
         let result = (0..200).try_for_each(|_| -> Result<()> {
             program::copy("/bin/sh".as_ref(), &copy)?;
-            let status = Command::new(&copy).args(["-c", "exit 0"]).status()?;
+            let status = command::at(None, &copy.to_string_lossy())
+                .args(["-c", "exit 0"])
+                .status()?;
             ensure!(status.success(), "{status}");
             Ok(fs::remove_file(&copy)?)
         });
