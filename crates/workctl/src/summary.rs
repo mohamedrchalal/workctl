@@ -15,6 +15,7 @@ use crate::readiness::{
     count_blocked_ready, evaluate_all, in_read_snapshot, is_active_task_claim,
     load_open_integration_leases,
 };
+use crate::trust;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct StateCounts {
@@ -42,10 +43,14 @@ pub fn run() -> Result<()> {
 }
 
 /// Renders the compact multi-agent dashboard for the open queue.
-// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-READY-004, WCTL-REC-002
+// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-READY-004, WCTL-REC-002, WCTL-TRUST-001
 fn render(conn: &Connection, cwd: &Path) -> Result<String> {
     let now = now_epoch_secs()?;
-    render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))
+    let mut out = render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))?;
+    if let Some(problem) = trust::unapproved(conn, cwd) {
+        writeln!(out, "checks | {problem}")?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

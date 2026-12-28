@@ -21,6 +21,7 @@ use crate::integration_git::{
 };
 use crate::integration_identity::{ReviewArg, belongs_to, issue};
 use crate::integration_scope::{Accepted, Change, Landed, Landing, read_reason};
+use crate::output::say;
 use crate::rules::{self, Rules, Target};
 use crate::trust;
 
@@ -180,6 +181,12 @@ impl Plan {
     /// Runs the checks and returns how many ignored files they could see.
     fn run(&self, root: &Path, candidate: &str) -> Result<usize> {
         rules::check_candidate_file(root, &self.rules, candidate)?;
+        if self.changes_checks(root, candidate) {
+            say!(
+                "note: the candidate changes the list of checks; this verification runs the list from the pinned base of `{}`",
+                self.rules.target.branch
+            )?;
+        }
         check_candidate(
             root,
             candidate,
@@ -187,6 +194,14 @@ impl Plan {
             self.cargo_target_dir.as_deref(),
             &self.rules.config.disposable_files,
         )
+    }
+
+    /// Whether the candidate has another list of checks than the one that runs. An unusable file is
+    /// refused elsewhere.
+    // @spec WCTL-TRUST-001, WCTL-CFG-003
+    fn changes_checks(&self, root: &Path, candidate: &str) -> bool {
+        rules::at_commit(root, self.rules.target.clone(), candidate.to_owned())
+            .is_ok_and(|proposed| proposed.config.checks != self.rules.config.checks)
     }
 
     /// Fields that verification events add to the audit record.
