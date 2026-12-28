@@ -1306,6 +1306,56 @@ fn clean_expired_work_keeps_its_ordinary_route_and_its_commits() -> Result<()> {
     Ok(())
 }
 
+/// The first commit conflicted and was resolved. Git still has a list of what comes next, and no
+/// file shows that.
+// @spec WCTL-REC-001, WCTL-REC-002
+#[test]
+fn a_paused_sequence_needs_recovery() -> Result<()> {
+    for operation in ["cherry-pick", "revert"] {
+        let lab = Lab::new()?;
+        lab.add("DEMO-1", "demo/**")?;
+        lab.claim("DEMO-1", "agent-a", T0)?;
+        let tree = lab.tree("DEMO-1");
+        let commit = |name: &str, text: &str| -> Result<String> {
+            write(&tree.join(name), text.as_bytes())?;
+            git(&tree, &["add", "demo"])?;
+            git(&tree, &["commit", "-qm", name])?;
+            git(&tree, &["rev-parse", "HEAD"])
+        };
+        git(&tree, &["switch", "-qc", "side"])?;
+        let second = commit("demo/second.txt", "second\n")?;
+        let greeting = commit("demo/greeting.txt", "theirs\n")?;
+        if operation == "cherry-pick" {
+            git(&tree, &["switch", "-q", "task/demo-1"])?;
+        } else {
+            git(&tree, &["switch", "-qC", "task/demo-1"])?;
+        }
+        commit("demo/greeting.txt", "ours\n")?;
+        let out = command::at(Some(&tree), "git")
+            .args([operation, &greeting, &second])
+            .output()?;
+        ensure!(!out.status.success(), "{out:?}");
+        commit("demo/greeting.txt", "both\n")?;
+
+        let doc = lab.inspect("DEMO-1")?;
+        ensure!(doc["checkout"]["operation"] == operation, "{doc:#}");
+        ensure!(
+            doc["blockers"][0]["code"] == "operation_in_progress" && doc["resumable"] == true,
+            "{doc:#}"
+        );
+        let error = lab
+            .at(LATER)
+            .refused(&["claim", "DEMO-1", "--agent", "agent-b"])?;
+        ensure!(
+            error.contains(&format!("a {operation} in progress")),
+            "{error}"
+        );
+        let report = lab.at(LATER).ok(&["doctor"])?;
+        ensure!(report.contains("lease_recovery_required"), "{report}");
+    }
+    Ok(())
+}
+
 // @spec WCTL-REC-002
 #[test]
 fn reopened_work_with_leftovers_and_a_merge_in_progress_also_need_recovery() -> Result<()> {

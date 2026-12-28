@@ -686,7 +686,11 @@ fn check_one_answer(shop: &Shop, server: &Server) -> Result<()> {
     );
     now.refused(&["claim", "FREE-1", "--agent", "bob"], &[detail])?;
     ensure!(!shop.root.join("wt-free-1").exists());
-    ensure!(now.ok(&["ready"])? == "No ready tasks.\n");
+    let ready = now.ok(&["ready"])?;
+    ensure!(
+        ready.starts_with("No ready tasks.\n") && ready.contains("`workctl ready --all` says why"),
+        "{ready}"
+    );
     ensure!(now.ok(&["ready", "--all"])?.contains(detail));
     ensure!(now.ok(&["summary"])?.contains("config | "));
     let task = server.task("FREE-1")?;

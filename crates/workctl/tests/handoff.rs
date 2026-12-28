@@ -500,6 +500,47 @@ fn a_moved_checkout_is_recognized_without_its_branch() -> Result<()> {
     Ok(())
 }
 
+/// Git knows the new place, but nothing that Git lists connects it with the task.
+// @spec WCTL-HAND-001
+#[test]
+fn a_moved_checkout_with_a_detached_head_is_mentioned_from_elsewhere() -> Result<()> {
+    for case in ["detached", "rebase without a lease file"] {
+        let (lab, identity) = Lab::claimed()?;
+        let tree = lab.tree();
+        commit(&tree, "demo/greeting.txt", "ours\n")?;
+        if case == "detached" {
+            git(&tree, &["checkout", "-q", "--detach"])?;
+        } else {
+            commit(&lab.repo, "demo/greeting.txt", "theirs\n")?;
+            let out = command::at(Some(&tree), "git")
+                .args(["rebase", "main"])
+                .output()?;
+            ensure!(!out.status.success(), "{out:?}");
+            fs::remove_file(tree.join(".worktree-lease.json"))?;
+        }
+        write(&tree, "demo/forgotten.txt", "forgotten\n")?;
+        let moved = lab.root.join("moved");
+        fs::rename(&tree, &moved)?;
+        git(&moved, &["worktree", "repair"])?;
+        // Somebody else's worktree with a detached HEAD is not taken for it.
+        let other = lab.root.join("another");
+        git(
+            &lab.repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &other.to_string_lossy(),
+            ],
+        )?;
+        let text = check_ok(&lab.finish(&identity, T0, &[])?).with_context(|| case.to_owned())?;
+        check_parts(&text, &["Note: `../moved`", "was not inspected"])?;
+        ensure!(!text.contains("another"), "{text}");
+    }
+    Ok(())
+}
+
 // @spec WCTL-HAND-002
 #[test]
 fn a_commit_that_the_target_already_has_needs_an_override() -> Result<()> {

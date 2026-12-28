@@ -250,9 +250,6 @@ fn an_older_ledger_is_read_as_it_is_and_upgraded_by_the_first_write() -> Result<
     bench.add("T-1")?;
     bench.make_old()?;
     let before = bench.bytes()?;
-    // Four commands that only read are missing here, because they still open the ledger with
-    // `open_ledger` and so upgrade it: `status`, `context`, `integrate status` and `verify-write`.
-    // Add each one when its module calls `read_ledger`.
     for args in [
         &["ready", "--all"][..],
         &["explain", "T-1"],
@@ -263,10 +260,18 @@ fn an_older_ledger_is_read_as_it_is_and_upgraded_by_the_first_write() -> Result<
         &["trust"],
         &["gc-worktrees"],
         &["recover", "T-1"],
+        &["status"],
+        &["context", "T-1"],
+        &["integrate", "status"],
+        &["integrate", "status", "T-1"],
     ] {
         bench.ok(args)?;
         ensure!(bench.bytes()? == before, "{args:?} changed the ledger");
     }
+    // There is nothing to verify on `main`, and finding that out changes nothing either.
+    let out = bench.run(&["verify-write"])?;
+    ensure!(out.status.code() == Some(1), "{out:?}");
+    ensure!(bench.bytes()? == before, "verify-write changed the ledger");
     ensure!(bench.format()? == 0);
 
     bench.ok(&["claim", "T-1", "--agent", "a"])?;
@@ -279,6 +284,49 @@ fn an_older_ledger_is_read_as_it_is_and_upgraded_by_the_first_write() -> Result<
     ] {
         ensure!(bench.has_column(table, column)?, "{table}.{column}");
     }
+    Ok(())
+}
+
+/// The first reviews had no identity and none of the later columns.
+// @spec WCTL-VER-003, WCTL-INT-010
+#[test]
+fn reviews_and_claims_of_an_older_ledger_are_shown_and_checked_without_an_upgrade() -> Result<()> {
+    let bench = Bench::new()?;
+    bench.ok(&["init"])?;
+    for id in ["T-1", "T-2", "T-3"] {
+        bench.add(id)?;
+    }
+    bench.ok(&["claim", "T-3", "--agent", "a"])?;
+    bench.make_old()?;
+    bench.db()?.execute_batch(
+        "CREATE TABLE integration_leases (
+             task_id TEXT PRIMARY KEY, agent TEXT NOT NULL, fence INTEGER NOT NULL,
+             task_fence INTEGER NOT NULL, source_branch TEXT NOT NULL, source_oid TEXT NOT NULL,
+             base_oid TEXT NOT NULL, candidate_oid TEXT NOT NULL, expires_at INTEGER NOT NULL,
+             phase TEXT NOT NULL, attempt INTEGER NOT NULL);
+         INSERT INTO integration_leases
+             VALUES ('T-1', 'rita', 1, 1, 'task/t-1', 's', 'b', 'c', 9, 'claimed', 0);
+         UPDATE tasks SET state = 'in_review', fence_token = 1 WHERE id IN ('T-1', 'T-2');
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )?;
+    let before = bench.bytes()?;
+    let shown = bench.ok(&["integrate", "status"])?;
+    ensure!(
+        shown.contains("T-1 | task=in_review | phase=claimed | lease=expired | agent=rita")
+            && shown.contains("self_review=-")
+            && shown.contains("T-2 | task=in_review | phase=unclaimed"),
+        "{shown}"
+    );
+    let out = command::at(Some(&bench.root.join("wt-t-3")), WORKCTL)
+        .arg("verify-write")
+        .env("WORKCTL_CLAIM", IDENTITY)
+        .output()?;
+    let error = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        !out.status.success() && error.contains("older version"),
+        "{error}"
+    );
+    ensure!(bench.bytes()? == before);
     Ok(())
 }
 
@@ -369,7 +417,8 @@ impl Drop for Server {
     }
 }
 
-fn status_line(address: &str, path: &str) -> Result<String> {
+/// Returns everything that the dashboard sends: the status line, the headers and the body.
+fn reply(address: &str, path: &str) -> Result<String> {
     let mut stream = TcpStream::connect(address)?;
     write!(
         stream,
@@ -377,7 +426,7 @@ fn status_line(address: &str, path: &str) -> Result<String> {
     )?;
     let mut reply = String::new();
     stream.read_to_string(&mut reply)?;
-    Ok(reply.lines().next().unwrap_or_default().to_owned())
+    Ok(reply)
 }
 
 fn start_dashboard(repo: &Path) -> Result<(Server, String)> {
@@ -400,10 +449,16 @@ fn a_running_dashboard_stops_reading_a_ledger_that_was_upgraded() -> Result<()> 
     let bench = Bench::new()?;
     bench.ok(&["init"])?;
     let (_server, address) = start_dashboard(&bench.repo)?;
-    ensure!(status_line(&address, "/api/state")?.contains("200"));
+    ensure!(reply(&address, "/api/state")?.starts_with("HTTP/1.1 200"));
     bench.db()?.pragma_update(None, "user_version", 2)?;
     let before = bench.bytes()?;
-    ensure!(status_line(&address, "/api/state")?.contains("503"));
+    for path in ["/api/state", "/api/tasks/T-1"] {
+        let reply = reply(&address, path)?;
+        ensure!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        for part in ["format 2", "format 1", "`workctl update`"] {
+            ensure!(reply.contains(part), "{reply}");
+        }
+    }
     ensure!(bench.bytes()? == before);
     Ok(())
 }

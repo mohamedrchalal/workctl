@@ -1,20 +1,26 @@
 //! SQLite WAL task queue, fenced worktree leases, and write verification for `workctl`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::config::DbConfig;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::{Checkout, LEASE_FILE, Observations, validate_task_id};
 use crate::config::ClaimRules;
 use crate::fixture::{FaultPoint, fault};
-use crate::git::{changed_files, current_branch, git_common_dir, read_text_file, repo_root};
+use crate::git::{
+    changed_files, current_branch, git_common_dir, merge_head, read_text_file, repo_root,
+    staged_against,
+};
 use crate::integration;
+use crate::integration_git::is_ancestor;
 use crate::lease::{ClaimIdentity, WorktreeLease};
 use crate::readiness::{
     ReadinessBlocker, TaskReadiness, evaluate_task, format_blocker_line, format_claim_rejection,
@@ -27,6 +33,14 @@ use crate::scope::{check_scopes, violations};
 /// misread or damage a ledger, and `workctl version --json` prints it.
 // @spec WCTL-VER-001
 pub const LEDGER_FORMAT: i64 = 1;
+
+/// How long a command waits for another one that is writing, as long as for the lease lock.
+///
+/// A publication holds the write lock while Git moves the branch and updates its checkout. With a
+/// slow hook or a large checkout that takes many seconds, and a short wait would make the renewal
+/// of another agent fail although nothing is wrong with its claim.
+// @spec WCTL-INT-012
+const WRITE_WAIT: Duration = Duration::from_secs(60);
 
 /// Task row stored in `<git-common-dir>/workctl.db`.
 #[derive(Debug, Clone)]
@@ -88,7 +102,7 @@ fn ledger_format(conn: &Connection) -> Result<i64> {
 /// Refuses a ledger that a newer version wrote. This version would miss the rules behind columns
 /// that it does not know.
 // @spec WCTL-VER-002
-fn check_format(conn: &Connection) -> Result<()> {
+pub fn check_format(conn: &Connection) -> Result<()> {
     let found = ledger_format(conn)?;
     ensure!(
         found <= LEDGER_FORMAT,
@@ -106,16 +120,44 @@ pub fn open_db(git_common_dir: &Path) -> Result<Connection> {
     let db_path = git_common_dir.join("workctl.db");
     let conn = Connection::open(&db_path)
         .with_context(|| format!("failed to open {}", db_path.display()))?;
+    // Before anything else, so that the first upgrade of an older ledger waits as long as any other
+    // change.
+    conn.busy_timeout(WRITE_WAIT)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     check_format(&conn)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;",
     )
+    .map_err(explain_wait)
     .context("failed to configure SQLite WAL pragmas")?;
     Ok(conn)
+}
+
+/// Starts a transaction that writes, and says in plain words if the wait for another one was too
+/// long.
+// @spec WCTL-INT-012
+pub fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(explain_wait)
+}
+
+/// Like [`begin`] for an upgrade, which runs before anything else can have started a transaction on
+/// this connection.
+fn begin_upgrade(conn: &Connection) -> Result<Transaction<'_>> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(explain_wait)
+}
+
+fn explain_wait(error: rusqlite::Error) -> anyhow::Error {
+    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+        anyhow!(
+            "another workctl command is still writing to the ledger after {}s, probably a publication that waits for Git; try again",
+            WRITE_WAIT.as_secs()
+        )
+    } else {
+        error.into()
+    }
 }
 
 /// Opens `<git-common-dir>/workctl.db` in strictly read-only mode if it already exists. An older
@@ -153,7 +195,7 @@ fn upgrade(conn: &Connection) -> Result<()> {
     if ledger_format(conn)? == LEDGER_FORMAT {
         return create_tables(conn);
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = begin_upgrade(conn)?;
     // Another process may have upgraded the ledger while this one waited for the write lock.
     check_format(&tx)?;
     create_tables(&tx)?;
@@ -239,7 +281,7 @@ pub fn add_missing_columns(conn: &Connection, table: &str, columns: &[(&str, &st
     if !conn.is_autocommit() {
         return add_columns(conn, table, columns);
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let tx = begin_upgrade(conn)?;
     check_format(&tx)?;
     add_columns(&tx, table, columns)?;
     tx.commit()?;
@@ -255,7 +297,8 @@ fn add_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Resu
     Ok(())
 }
 
-fn missing_columns<'a>(
+/// Returns those of `columns` that `table` lacks. A table that does not exist lacks all of them.
+pub fn missing_columns<'a>(
     conn: &Connection,
     table: &str,
     columns: &[(&'a str, &'a str)],
@@ -279,7 +322,7 @@ pub fn add_task(conn: &mut Connection, spec: &NewTaskSpec) -> Result<()> {
     let now = now_epoch_secs()?;
     let scopes_json = serde_json::to_string(&spec.scope_paths)?;
     let deps_json = serde_json::to_string(&spec.depends_on)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let clash: Option<String> = tx
         .query_row(
             "SELECT id FROM tasks WHERE lower(id) = lower(?1) ORDER BY id <> ?1 LIMIT 1",
@@ -471,7 +514,7 @@ pub fn commit_grant(
     recheck: impl FnOnce(&TaskRecord, &[TaskRecord]) -> Result<Checkout>,
 ) -> Result<i64> {
     let id = &grant.lease.task_id;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
     let all = list_tasks(&tx)?;
     let task = all
@@ -640,7 +683,7 @@ pub fn heartbeat_task(
     agent: &str,
     identity: &ClaimIdentity,
 ) -> Result<i64> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
     let task = held_task(&tx, "heartbeat", id, agent, identity)?;
     let expires_at = now + claim_rules(&tx, &task)?.lease_secs;
@@ -667,11 +710,13 @@ pub fn heartbeat_task(
     Ok(expires_at)
 }
 
-/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment.
+/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment. Only reads
+/// the ledger.
 // @spec WCTL-LEASE-001, WCTL-LEASE-004, WCTL-SCOPE-002, WCTL-HOTSPOT-001, WCTL-CFG-004
 pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Result<usize> {
     let branch = current_branch()?;
-    if rules::target(Some(conn))?.protects(&branch) {
+    let target = rules::target(Some(conn))?;
+    if target.protects(&branch) {
         bail!(
             "direct commits or pushes to `{branch}` are forbidden; claim a task via `workctl claim <ID> --agent <name>`"
         );
@@ -695,9 +740,30 @@ pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Res
 
     let identity = ClaimIdentity::from_caller(claim)?;
     let task = validate_active_lease(conn, &lease, &branch, &identity)?;
-    let files = changed_files(staged)?;
+    let mut files = changed_files(staged)?;
+    if staged && let Some(landed) = merged_from_target(&root, &target)? {
+        // Whatever is the same there was changed by others, reviewed and published.
+        let own: BTreeSet<String> = staged_against(&landed)?.into_iter().collect();
+        files.retain(|file| own.contains(file));
+    }
     validate_file_scopes(&task, &claim_rules(conn, &task)?, &files)?;
     Ok(files.len())
+}
+
+/// Returns the commit that is being merged if it has landed on the target branch.
+///
+/// A commit that this branch has already is not one that Git would merge. Somebody could name one to
+/// bring back old versions of files that are not theirs.
+// @spec WCTL-SCOPE-002
+fn merged_from_target(root: &Path, target: &rules::Target) -> Result<Option<String>> {
+    let Some(merged) = merge_head()? else {
+        return Ok(None);
+    };
+    let Some(tip) = rules::target_tip(root, target)? else {
+        return Ok(None);
+    };
+    let landed = is_ancestor(&merged, &tip)? && !is_ancestor(&merged, "HEAD")?;
+    Ok(landed.then_some(merged))
 }
 
 fn validate_active_lease(
@@ -915,5 +981,41 @@ mod tests {
         assert!(upgrade(&conn).is_err());
         assert_eq!(ledger_format(&conn)?, LEDGER_FORMAT + 1);
         Ok(())
+    }
+
+    /// The upgrade of an older ledger comes before any other change, so it needs the same patience.
+    // @spec WCTL-INT-012, WCTL-VER-003
+    #[test]
+    fn a_ledger_that_stays_locked_is_explained_also_during_an_upgrade() -> Result<()> {
+        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("workctl-locked-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let outcome = refusals_while_locked(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let (wait_millis, refusals) = outcome?;
+        assert_eq!(u128::try_from(wait_millis)?, WRITE_WAIT.as_millis());
+        for refusal in refusals {
+            let refusal = refusal.context("two transactions held the write lock")?;
+            assert!(refusal.contains("still writing"), "{refusal}");
+        }
+        Ok(())
+    }
+
+    /// Returns how long a new connection waits, and how it explains that it waited too long.
+    fn refusals_while_locked(dir: &Path) -> Result<(i64, [Option<String>; 2])> {
+        let mut writer = open_db(dir)?;
+        let mut waiting = open_db(dir)?;
+        let wait = waiting.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        waiting.busy_timeout(Duration::ZERO)?;
+        let _held = begin(&mut writer)?;
+        let text = |error: anyhow::Error| error.to_string();
+        Ok((
+            wait,
+            [
+                begin(&mut waiting).err().map(text),
+                upgrade(&waiting).err().map(text),
+            ],
+        ))
     }
 }

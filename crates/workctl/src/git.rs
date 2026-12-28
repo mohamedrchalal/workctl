@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 
@@ -151,10 +151,48 @@ pub fn current_branch() -> Result<String> {
 /// addition, and every change type counts.
 // @spec WCTL-SCOPE-002, WCTL-SCOPE-003
 pub fn changed_files(staged: bool) -> Result<Vec<String>> {
-    let mut args = vec!["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"];
-    if staged {
-        args.push("--cached");
-    }
+    list_changed(if staged { &["--cached"] } else { &[] })
+}
+
+/// Lists the paths whose staged version differs from `commit`.
+// @spec WCTL-SCOPE-002
+pub fn staged_against(commit: &str) -> Result<Vec<String>> {
+    list_changed(&["--cached", commit, "--"])
+}
+
+/// Returns the commit that a merge in progress brings in. Git can merge several at once. Then no
+/// single one says what the result should be, so there is no answer.
+// @spec WCTL-SCOPE-002
+pub fn merge_head() -> Result<Option<String>> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "MERGE_HEAD",
+    ];
+    let heads = match fs::read_to_string(run_git(None, &args)?) {
+        Ok(heads) => heads,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("the merge in progress cannot be read"),
+    };
+    let mut heads = heads.split_whitespace();
+    let only = heads.next().map(str::to_owned);
+    Ok(only.filter(|_| heads.next().is_none()))
+}
+
+/// Settings of the repository can hide submodules or everything outside the current folder, so both
+/// are asked for.
+fn list_changed(what: &[&str]) -> Result<Vec<String>> {
+    let mut args = vec![
+        "diff",
+        "--name-only",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "-z",
+    ];
+    args.extend_from_slice(what);
     let output = git_output(None, &args)?;
     checked_git_output(&output, &args)?;
     output

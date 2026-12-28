@@ -1,8 +1,9 @@
 //! `workctl add`, `status` and `context`: registering tasks and printing them for people.
 
 use anyhow::Result;
+use serde_json::Value;
 
-use crate::db::{NewTaskSpec, add_task, get_task_context, open_ledger};
+use crate::db::{EventRecord, NewTaskSpec, add_task, get_task_context, open_ledger, read_ledger};
 use crate::git::repo_root;
 use crate::output::say;
 use crate::readiness::{self, ReadinessStatus, TaskReadiness};
@@ -59,8 +60,9 @@ fn lease_label(task: &TaskReadiness) -> String {
 }
 
 /// Runs `workctl status`.
+// @spec WCTL-VER-003
 pub fn run_status() -> Result<()> {
-    let conn = open_ledger()?;
+    let conn = read_ledger()?;
     let (_, tasks) = readiness::evaluate_queue(&conn, &repo_root()?)?;
     if tasks.is_empty() {
         say!("No tasks registered.")?;
@@ -89,13 +91,35 @@ pub fn run_status() -> Result<()> {
     Ok(())
 }
 
-/// Runs `workctl context`.
+/// Returns why the task was reopened last, if nobody has finished it since. Whoever works on it now
+/// has to know that first.
+fn reopen_reason(events: &[EventRecord]) -> Option<String> {
+    let last = events
+        .iter()
+        .rfind(|event| matches!(event.event_type.as_str(), "task_reopened" | "task_finished"))?;
+    if last.event_type != "task_reopened" {
+        return None;
+    }
+    let payload: Value = serde_json::from_str(&last.payload).ok()?;
+    let reason = payload["reason"].as_str()?.trim();
+    (!reason.is_empty()).then(|| reason.to_owned())
+}
+
+/// Runs `workctl context`. What somebody needs to go on comes first: why the task came back, and
+/// what the last holder handed over.
+// @spec WCTL-VER-003
 pub fn run_context(args: &ContextArgs) -> Result<()> {
-    let conn = open_ledger()?;
+    let conn = read_ledger()?;
     let (task, events) = get_task_context(&conn, &args.id)?;
     say!("Task: {} — {}", task.id, task.title)?;
-    say!("  segment:       {}", task.segment)?;
     say!("  state:         {}", task.state)?;
+    if let Some(reason) = reopen_reason(&events) {
+        say!("  reopened:      {reason}")?;
+    }
+    if let Some(summary) = &task.summary {
+        say!("  summary:       {summary}")?;
+    }
+    say!("  segment:       {}", task.segment)?;
     say!("  allow_hotspot: {}", task.allow_hotspot)?;
     say!("  scope_paths:   {}", task.scope_paths.join(", "))?;
     say!(
@@ -113,9 +137,6 @@ pub fn run_context(args: &ContextArgs) -> Result<()> {
         "  worktree_path: {}",
         task.worktree_path.as_deref().unwrap_or("-")
     )?;
-    if let Some(summary) = &task.summary {
-        say!("  summary:       {summary}")?;
-    }
     say!("Events ({}):", events.len())?;
     for ev in events {
         say!(

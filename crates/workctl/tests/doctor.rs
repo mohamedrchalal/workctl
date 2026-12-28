@@ -394,6 +394,30 @@ fn detects_expired_claimed_leases_unintegrated_reviews_and_expired_integrations(
     })
 }
 
+/// Every finished task waits for a while, so that is nothing to warn about.
+// @spec WCTL-DOC-002, WCTL-DOC-003
+#[test]
+fn a_task_that_only_waits_for_a_review_is_listed_without_a_warning() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-1", "t-1.txt", "")?;
+        ok(repo, WORKCTL, &["claim", "T-1", "--agent", "author"])?;
+        commit_task_file(&repo.with_file_name("wt-t-1"), "T-1", "rev\n")?;
+        let claim = identity::of(repo, "T-1")?;
+        let finish = ["finish", "T-1", "--agent", "author", "--summary", "done"];
+        ok(repo, WORKCTL, &[&finish[..], &["--claim", &claim]].concat())?;
+
+        let json = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json", "--strict"])?)?;
+        ensure!(json["schema_version"] == 2, "{json:#}");
+        ensure!(
+            json["healthy"] == true && json["warning_count"] == 0,
+            "{json:#}"
+        );
+        let waiting = &json["leases"]["unintegrated_in_review_tasks"];
+        ensure!(waiting[0]["task_id"] == "T-1", "{json:#}");
+        Ok(())
+    })
+}
+
 // @spec WCTL-DOC-001
 #[test]
 fn doctor_is_strictly_read_only_preserving_db_mtime_contents_and_missing_db() -> Result<()> {

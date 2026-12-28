@@ -562,12 +562,18 @@ fn build_recovery_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
 // @spec WCTL-LEASE-007
 fn build_branch_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
     let found = checkout.unrecorded.as_ref()?;
+    let place = checkout
+        .observed_path
+        .as_ref()
+        .map_or_else(String::new, |path| {
+            format!(" and is checked out at `{}`", path.display())
+        });
     Some(ReadinessBlocker::Recovery {
         code: UNRECORDED_BRANCH.to_owned(),
         resumable: false,
         changes: checkout.changes,
         detail: format!(
-            "the ledger has no record of branch `{}`, which has {}",
+            "the ledger has no record of branch `{}`, which has {}{place}",
             checkout.expected_branch,
             found.describe()
         ),
@@ -846,7 +852,7 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             agent.as_deref().unwrap_or("-")
         ),
         ReadinessBlocker::Recovery { code, detail, .. } if code == UNRECORDED_BRANCH => format!(
-            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed. If they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch",
+            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed. If they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch, and also move or remove the checkout that has it, if there is one",
             eval.id
         ),
         ReadinessBlocker::Recovery { detail, .. } => format!(
@@ -858,6 +864,34 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             eval.id
         ),
     }
+}
+
+/// Tells which tasks nobody reviews at the moment, although they were submitted.
+// @spec WCTL-SUM-001, WCTL-READY-002
+#[must_use]
+pub fn awaiting_review(tasks: &[TaskReadiness]) -> Vec<&TaskReadiness> {
+    let waits = |task: &&TaskReadiness| {
+        task.state == "in_review"
+            && !task.blockers.iter().any(|blocker| {
+                matches!(
+                    blocker,
+                    ReadinessBlocker::State {
+                        lease_expires_at: Some(_),
+                        ..
+                    }
+                )
+            })
+    };
+    tasks.iter().filter(waits).collect()
+}
+
+/// Counts the tasks in state `ready` that cannot be claimed now, because something else is in the
+/// way.
+// @spec WCTL-SUM-001, WCTL-READY-002
+#[must_use]
+pub fn count_blocked_ready(tasks: &[TaskReadiness]) -> usize {
+    let blocked = |task: &&TaskReadiness| task.state == "ready" && !task.claimable;
+    tasks.iter().filter(blocked).count()
 }
 
 /// Formats `workctl ready [--all]` text output.
@@ -896,7 +930,7 @@ pub fn format_ready_text(tasks: &[TaskReadiness], include_all: bool) -> Result<S
 fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
     let claimable: Vec<&TaskReadiness> = tasks.iter().filter(|eval| eval.claimable).collect();
     if claimable.is_empty() {
-        return Ok("No ready tasks.\n".to_owned());
+        return format_nothing_claimable(tasks);
     }
     let mut out = String::new();
     for eval in claimable {
@@ -918,6 +952,31 @@ fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
         )
         .context("failed to format ready row")?;
         write_warning_rows(&mut out, eval)?;
+    }
+    Ok(out)
+}
+
+/// Says what an agent without a claimable task can do instead: remove what blocks one, or review.
+// @spec WCTL-READY-002
+fn format_nothing_claimable(tasks: &[TaskReadiness]) -> Result<String> {
+    let mut out = "No ready tasks.\n".to_owned();
+    match count_blocked_ready(tasks) {
+        0 => {}
+        1 => writeln!(
+            out,
+            "1 task in state ready is blocked. `workctl ready --all` says why."
+        )?,
+        count => writeln!(
+            out,
+            "{count} tasks in state ready are blocked. `workctl ready --all` says why."
+        )?,
+    }
+    let waiting: Vec<&str> = awaiting_review(tasks)
+        .iter()
+        .map(|task| task.id.as_str())
+        .collect();
+    if !waiting.is_empty() {
+        writeln!(out, "Waiting for a review: {}", waiting.join(", "))?;
     }
     Ok(out)
 }

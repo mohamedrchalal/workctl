@@ -14,8 +14,10 @@ use crate::readiness::in_read_snapshot;
 
 #[derive(Debug, clap::Args)]
 pub struct TimelineArgs {
+    /// Show only the events of this task, like `--task`.
+    id: Option<String>,
     /// Filter events to a specific task ID.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "id")]
     task: Option<String>,
     /// Filter events to a specific agent name.
     #[arg(long)]
@@ -350,7 +352,7 @@ pub fn format_timeline_json(report: &TimelineReport) -> Result<String> {
 // @spec WCTL-LOG-003
 pub fn run(args: &TimelineArgs) -> Result<()> {
     let filter = TimelineFilter {
-        task_id: args.task.clone(),
+        task_id: args.id.as_ref().or(args.task.as_ref()).cloned(),
         agent: args.agent.clone(),
         event_type: args.event.clone(),
         limit: args.limit,

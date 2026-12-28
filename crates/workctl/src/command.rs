@@ -4,9 +4,29 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Variables in which agents and reviewers hand over their identities. See `--claim` and `--review`.
+const IDENTITIES: [&str; 2] = ["WORKCTL_CLAIM", "WORKCTL_REVIEW"];
+
+/// A path where no file can be, because `/dev/null` is not a folder. Git reports nothing about a
+/// missing graft file, but prints advice about any that it can open, even an empty one.
+const NO_FILE: &str = "/dev/null/none";
+
 /// Constructs a child command in the selected checkout or the current directory.
+///
+/// No child gets the caller's identities. Checks and build commands run code of the candidate, which
+/// could otherwise renew, release or publish in the caller's name. The same goes for hooks and
+/// filters that Git starts.
+///
+/// Git reads the objects that a commit really names. Somebody can register a replacement for one
+/// (`git replace`), and then Git would show other files than those that a publication lands. The older
+/// `info/grafts` does the same to the parents of a commit, and would let work look as if it contained
+/// the target branch.
+// @spec WCTL-CHECK-001, WCTL-LOCK-001, WCTL-INT-005, WCTL-CFG-003
 pub fn at(cwd: Option<&Path>, program: &str) -> Command {
     let mut command = Command::new(program);
+    for variable in IDENTITIES {
+        command.env_remove(variable);
+    }
     if let Some(dir) = cwd {
         command.current_dir(dir);
         // Hooks and the Windows launcher can export the caller's repository paths.
@@ -34,5 +54,30 @@ pub fn at(cwd: Option<&Path>, program: &str) -> Command {
             }
         }
     }
+    if program == "git" {
+        command
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", NO_FILE);
+    }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // @spec WCTL-CHECK-001, WCTL-LOCK-001
+    #[test]
+    fn no_child_gets_an_identity() {
+        for (cwd, program) in [(None, "git"), (Some(Path::new(".")), "just")] {
+            let child = at(cwd, program);
+            for name in IDENTITIES {
+                // Without a value, the variable is taken out of the environment.
+                let removed = child
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none());
+                assert!(removed, "{program} gets {name}");
+            }
+        }
+    }
 }

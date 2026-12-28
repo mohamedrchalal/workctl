@@ -412,6 +412,220 @@ fn a_replacement_object_cannot_hide_a_change() -> Result<()> {
     Ok(())
 }
 
+/// The rules come from the base of the review. A replacement for that commit could name none.
+// @spec WCTL-INT-005, WCTL-CFG-003
+#[test]
+fn a_replacement_object_cannot_change_the_rules() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "**", false)?;
+    let tree = desk.submit("T-1", |tree| {
+        write(&tree.join("guarded/a.txt"), "changed\n")
+    })?;
+    git(&desk.repo, &["switch", "-qc", "weak"])?;
+    let weak = CONFIG.replace("guarded/**", "nothing");
+    write(&desk.repo.join("workctl.toml"), &weak)?;
+    git(&desk.repo, &["commit", "-qam", "weak rules"])?;
+    git(&desk.repo, &["switch", "-q", "main"])?;
+    let weak = git(&desk.repo, &["commit-tree", "weak^{tree}", "-m", "weak"])?;
+    git(&desk.repo, &["replace", "main", &weak])?;
+    ensure!(
+        git(&desk.repo, &["show", "main:workctl.toml"])?.contains("nothing"),
+        "the replacement changes nothing"
+    );
+    let review = desk.review("T-1", "rita", None)?;
+    desk.refused_unchanged(review.command(&tree, "verify"), &["`guarded/a.txt`"])?;
+    Ok(())
+}
+
+/// A graft changes the parents that Git sees. A candidate without the newest work of the target would
+/// look like its descendant, and the publication would drop that work.
+// @spec WCTL-INT-001, WCTL-INT-003
+#[test]
+fn a_graft_cannot_make_a_candidate_contain_the_target() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "new\n"))?;
+    git(
+        &desk.repo,
+        &["commit", "-q", "--allow-empty", "-m", "newer work"],
+    )?;
+    let (main, source) = (desk.main()?, git(&desk.repo, &["rev-parse", "task/t-1"])?);
+    let grafts = desk.repo.join(".git/info/grafts");
+    write(&grafts, &format!("{source} {main}\n"))?;
+    let contains = ["merge-base", "--is-ancestor", "main", "task/t-1"];
+    ensure!(
+        git(&desk.repo, &contains).is_ok(),
+        "the graft changes nothing"
+    );
+    let claim = ["integrate", "claim", "T-1", "--agent", "rita"];
+    refused(
+        workctl(&desk.repo, &claim),
+        &["candidate does not contain current main"],
+    )?;
+    ensure!(desk.main()? == main);
+    Ok(())
+}
+
+/// A check runs the candidate's code, which must not act in the name of whoever started it.
+// @spec WCTL-CHECK-001, WCTL-LOCK-001
+#[test]
+fn checks_and_builds_cannot_read_the_identities() -> Result<()> {
+    // Git runs an alias with `!` in a shell, on every system.
+    const SHOW: [&str; 4] = ["git", "-c", "alias.probe=!env", "probe"];
+    let checks = format!("checks = [{SHOW:?}]\n");
+    let desk = Desk::new(&format!(
+        "schema_version = 1\nprofile = \"generic\"\n{checks}"
+    ))?;
+    desk.add("T-1", "docs/**", false)?;
+    let tree = desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "new\n"))?;
+    let review = desk.review("T-1", "rita", None)?;
+    let mut build = workctl(&tree, &["exec-build", "--"]);
+    build.args(SHOW).env("WORKCTL_REVIEW", &review.identity);
+    for mut command in [review.command(&tree, "verify"), build] {
+        command
+            .env("WORKCTL_CLAIM", "f1-secret")
+            .env("WORKCTL_FROM_THE_TEST", "1");
+        let shown = succeeded(&command.output()?, "show the environment")?;
+        ensure!(shown.contains("WORKCTL_FROM_THE_TEST=1"), "{shown}");
+        for secret in [
+            "WORKCTL_CLAIM",
+            "WORKCTL_REVIEW",
+            "f1-secret",
+            &review.identity,
+        ] {
+            ensure!(!shown.contains(secret), "a child reads `{secret}`");
+        }
+    }
+    Ok(())
+}
+
+// @spec WCTL-INT-001
+#[test]
+fn a_review_claim_names_what_it_pinned_and_the_next_command() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    let tree = desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "new\n"))?;
+    let (base, source) = (desk.main()?, git(&tree, &["rev-parse", "HEAD"])?);
+    let claim = ["integrate", "claim", "T-1", "--agent", "rita"];
+    let shown = ok(workctl(&desk.repo, &claim))?;
+    for part in [
+        format!("source:    {source} (task/t-1)"),
+        format!("base:      {base} (main)"),
+        format!("candidate: {source}"),
+        "workctl integrate verify T-1 --agent rita".to_owned(),
+    ] {
+        ensure!(shown.contains(&part), "missing `{part}` in: {shown}");
+    }
+    Ok(())
+}
+
+// @spec WCTL-INT-001
+#[test]
+fn the_status_of_reviews_starts_with_what_is_open() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    let status = |id: &[&str]| {
+        ok(workctl(
+            &desk.repo,
+            &[&["integrate", "status"], id].concat(),
+        ))
+    };
+    ensure!(status(&[])? == "No integration reviews.\n");
+    for id in ["T-1", "T-2", "T-3", "T-4"] {
+        desk.add(id, &format!("{id}/**"), false)?;
+    }
+    for id in ["T-1", "T-2", "T-3"] {
+        let file = format!("{id}/a.txt");
+        desk.submit(id, |tree| write(&tree.join(file), "new\n"))?;
+    }
+    git(&desk.repo, &["merge", "-q", "--no-ff", "task/t-1"])?;
+    let review = desk.review("T-1", "rita", Some("main"))?;
+    ok(workctl(&desk.repo, &["mark-done", "T-1"]))?;
+    refused(review.command(&desk.repo, "heartbeat"), &[])?;
+    desk.review("T-3", "rita", Some("task/t-3"))
+        .err()
+        .context("the target has moved on")?;
+    git(&desk.checkout("T-3"), &["merge", "-q", "--no-ff", "main"])?;
+    let candidate = git(&desk.checkout("T-3"), &["rev-parse", "HEAD"])?;
+    git(&desk.checkout("T-3"), &["reset", "-q", "--hard", "HEAD~1"])?;
+    desk.review("T-3", "rita", Some(&candidate))?;
+
+    let shown = status(&[])?;
+    let order: Vec<&str> = shown.lines().filter_map(|line| line.get(..3)).collect();
+    ensure!(order == ["T-3", "T-2", "T-1"], "{shown}");
+    let open = status(&["T-3"])?;
+    ensure!(
+        open.lines().count() == 1 && open.contains("T-3 |"),
+        "{open}"
+    );
+    ensure!(
+        open.contains(" | ends=20") && open.contains("Z (in "),
+        "{open}"
+    );
+    ensure!(status(&["T-1"])?.contains(" | ended=20"));
+
+    // Nobody works on a review whose time is over, so the task waits like any other. A reopened one
+    // does not even wait, and its review does not end in the future.
+    desk.sql("UPDATE integration_leases SET expires_at = 1000 WHERE task_id = 'T-3'")?;
+    desk.review("T-2", "rita", None).err().context("too old")?;
+    let order = |shown: &str| -> Vec<String> {
+        let ids = shown.lines().filter_map(|line| line.get(..3));
+        ids.map(str::to_owned).collect()
+    };
+    let shown = status(&[])?;
+    ensure!(order(&shown) == ["T-2", "T-3", "T-1"], "{shown}");
+    ensure!(shown.contains("lease=expired") && shown.contains(" | ended=1970-01-01T00:16:40Z"));
+    desk.review("T-3", "rita", Some(&candidate))?;
+    ensure!(order(&status(&[])?) == ["T-3", "T-2", "T-1"]);
+    ok(workctl(
+        &desk.repo,
+        &["reopen", "T-3", "--force", "--reason", "more to do"],
+    ))?;
+    let shown = status(&[])?;
+    ensure!(order(&shown) == ["T-2", "T-1", "T-3"], "{shown}");
+    let reopened = status(&["T-3"])?;
+    ensure!(
+        reopened.contains("lease=stale") && reopened.trim_end().ends_with(" | ended=-"),
+        "{reopened}"
+    );
+    ensure!(status(&["T-4"])?.contains("No integration review of T-4, which is ready"));
+    refused(
+        workctl(&desk.repo, &["integrate", "status", "T-9"]),
+        &["`T-9` not found"],
+    )?;
+    Ok(())
+}
+
+/// Whoever takes a task again has to know first why it came back.
+// @spec WCTL-LEASE-003
+#[test]
+fn the_context_starts_with_the_reason_and_the_handoff() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "new\n"))?;
+    let context = || ok(workctl(&desk.repo, &["context", "T-1"]));
+    ensure!(!context()?.contains("reopened:"));
+    ok(workctl(
+        &desk.repo,
+        &["reopen", "T-1", "--reason", "the title is wrong"],
+    ))?;
+    let shown = context()?;
+    let top: Vec<&str> = shown.lines().skip(1).take(3).map(str::trim).collect();
+    ensure!(
+        top == [
+            "state:         ready",
+            "reopened:      the title is wrong",
+            "summary:       done"
+        ],
+        "{shown}"
+    );
+    ensure!(ok(workctl(&desk.repo, &["show", "T-1"]))? == shown);
+
+    // A new submission answers it.
+    desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "newer\n"))?;
+    ensure!(!context()?.contains("reopened:"));
+    Ok(())
+}
+
 // @spec WCTL-INT-003, WCTL-INT-005, WCTL-INT-006
 #[test]
 fn an_override_is_recorded_and_covers_exactly_the_stored_paths() -> Result<()> {
@@ -915,6 +1129,55 @@ fn mark_done_reports_what_a_manual_merge_brought_in() -> Result<()> {
         done["violations"] == json!({"protected": [], "out_of_scope": ["t-4.txt"]}),
         "{done}"
     );
+    Ok(())
+}
+
+/// Each of these reviews started from a base that has nothing to do with the landing. A comparison
+/// with it would blame the task for the work of others.
+// @spec WCTL-INT-004, WCTL-INT-007
+#[test]
+fn mark_done_ignores_the_review_of_another_submission_or_target() -> Result<()> {
+    for case in ["submission", "target"] {
+        let desk = Desk::new(CONFIG)?;
+        desk.add("T-1", "docs/**", false)?;
+        git(&desk.repo, &["branch", "develop"])?;
+        let landing = if case == "target" { "develop" } else { "main" };
+        let others_land = || -> Result<()> {
+            git(&desk.repo, &["switch", "-q", landing])?;
+            write(&desk.repo.join("others.txt"), "others\n")?;
+            git(&desk.repo, &["add", "."])?;
+            git(&desk.repo, &["commit", "-qm", "others"])?;
+            Ok(())
+        };
+        let edit = |tree: &Path| -> Result<()> {
+            git(tree, &["merge", "-q", landing])?;
+            write(&tree.join("docs/b.txt"), "mine\n")
+        };
+        if case == "target" {
+            others_land()?;
+            desk.submit("T-1", edit)?;
+        } else {
+            desk.submit("T-1", |tree| write(&tree.join("docs/a.txt"), "first\n"))?;
+        }
+        let review = desk.review("T-1", "rita", None)?;
+        ok(review.command(&desk.repo, "release"))?;
+        if case == "target" {
+            ok(workctl(&desk.repo, &["init", "--target", "develop"]))?;
+        } else {
+            ok(workctl(&desk.repo, &["reopen", "T-1", "--reason", "more"]))?;
+            others_land()?;
+            desk.submit("T-1", edit)?;
+        }
+        git(&desk.repo, &["merge", "-q", "--no-ff", "task/t-1"])?;
+        let shown = ok(workctl(&desk.repo, &["mark-done", "T-1"]))?;
+        ensure!(shown.trim() == "Marked T-1 as done", "{case}: {shown}");
+        let done = desk.event("task_done")?;
+        ensure!(
+            done["scope_check"] == "compared"
+                && done["violations"] == json!({"protected": [], "out_of_scope": []}),
+            "{case}: {done}"
+        );
+    }
     Ok(())
 }
 

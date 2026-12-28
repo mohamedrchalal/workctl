@@ -246,6 +246,10 @@ fn filters_chronologically_by_task_agent_event_and_limit() -> Result<()> {
             &["timeline", "--task", "T-1", "--json"],
         )?)?;
         assert_events_match(&t1, 4, "task_id", "T-1")?;
+        let short = parse_json(&ok(repo, WORKCTL, &["timeline", "T-1", "--json"])?)?;
+        ensure!(short == t1, "{short:#}");
+        let both = run(repo, WORKCTL, &["timeline", "T-1", "--task", "T-2"])?;
+        ensure!(both.status.code() == Some(2), "{both:?}");
 
         let alpha = parse_json(&ok(
             repo,

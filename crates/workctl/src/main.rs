@@ -21,6 +21,7 @@ mod integration;
 mod integration_cli;
 mod integration_git;
 mod integration_identity;
+mod integration_scope;
 mod lease;
 mod output;
 mod readiness;
@@ -75,7 +76,8 @@ enum Command {
     Summary,
     /// Serve a read-only supervisor dashboard on loopback.
     Dashboard(dashboard::DashboardArgs),
-    /// Inspect full metadata and event history for a task.
+    /// Inspect full metadata and event history for a task. `show` is the same command.
+    #[command(alias = "show")]
     Context(tasks::ContextArgs),
     /// Claim a task in its own worktree, `../wt-<id>` by default, and print your claim identity.
     Claim(lease::ClaimArgs),

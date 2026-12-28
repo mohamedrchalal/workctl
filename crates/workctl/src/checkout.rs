@@ -8,13 +8,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::command;
 use crate::db::TaskRecord;
-use crate::gc::{WorktreeEntry, WorktreeRole, list_worktrees, same_path};
+use crate::gc::{WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, same_path};
 use crate::git::{checked_git_output, complete_git_output, git_output, hash_bytes, run_git};
 use crate::lease::WorktreeLease;
 use crate::readiness::is_active_task_claim;
@@ -512,6 +512,23 @@ impl RepoLayout {
         (path.is_absolute() && fs::symlink_metadata(&path).is_ok()).then_some(path)
     }
 
+    /// Finds a checkout of `task` that is registered at an unexpected place and has a detached
+    /// HEAD, so that its branch does not give it away. The lease file moves with the folder, and a
+    /// rebase or bisect notes the branch that it started on.
+    // @spec WCTL-HAND-001
+    pub fn detached_elsewhere(&self, task: &TaskRecord, branch: &str) -> Option<&Path> {
+        let belongs = |root: &Path| {
+            matches!(peek_lease_file(root), LeaseFile::Present(lease) if lease.task_id == task.id)
+                || paused_branch_at(root).is_ok_and(|paused| paused.as_deref() == Some(branch))
+        };
+        self.worktrees
+            .iter()
+            .filter(|entry| entry.role == WorktreeRole::Linked)
+            .filter(|entry| entry.head == WorktreeHead::Detached)
+            .map(|entry| entry.path.as_path())
+            .find(|root| belongs(root))
+    }
+
     /// Formats `path` relative to the primary checkout when it is a sibling or inside it.
     #[must_use]
     pub fn display(&self, path: &Path) -> String {
@@ -570,15 +587,12 @@ impl RepoLayout {
         };
         // Most tasks have no branch yet, and this answers them without starting Git. It may only say
         // no if Git would, so a name that might be the same is left to Git.
-        if !self.task_branches.contains(&fold_case(&full)) {
+        if !self.task_branches.contains(&without_case(&full)) {
             return Ok(None);
         }
-        let args = ["rev-parse", "--verify", "--quiet", &full];
-        let output = git_output(Some(&self.start), &args)?;
-        if output.status.code() == Some(1) {
+        let Some(tip) = self.tip_in_any_case(&full)? else {
             return Ok(None);
-        }
-        let tip = checked_git_output(&output, &args)?;
+        };
         let base = rules.base();
         let found = run_git(
             Some(&self.start),
@@ -593,6 +607,29 @@ impl RepoLayout {
             },
             ids,
         }))
+    }
+
+    /// Returns the commit of a branch, also if only a branch in other letter case is there that would
+    /// share its file. Creating the branch would hide the commits of the other one.
+    // @spec WCTL-LEASE-007
+    fn tip_in_any_case(&self, full: &str) -> Result<Option<String>> {
+        let tip = find_commit(&self.common_dir, full)?;
+        if tip.is_some() || !branch_files_ignore_case(&self.common_dir)? {
+            return Ok(tip);
+        }
+        let stored = list_branches(&self.common_dir)?;
+        let mut similar = stored
+            .lines()
+            .filter(|name| without_case(name) == without_case(full));
+        let Some(name) = similar.next() else {
+            return Ok(None);
+        };
+        if let Some(other) = similar.next() {
+            bail!(
+                "`{name}` and `{other}` would be the same branch on this disk; rename one of them"
+            );
+        }
+        find_commit(&self.common_dir, name)
     }
 
     /// Lists the newest commits for a refusal. Subjects are other people's text, so they are cut
@@ -720,7 +757,7 @@ impl RepoLayout {
         checkout
     }
 
-    fn explain_absence(&self, mut checkout: Checkout, path: &Path) -> Checkout {
+    fn explain_absence(&self, checkout: Checkout, path: &Path) -> Checkout {
         if self.worktrees.iter().any(|entry| entry.path == path) {
             let detail = format!(
                 "Git has a worktree registered at `{}`, but the directory is missing; restore it or run `git worktree repair` if it moved, or `git worktree prune` if it is gone for good",
@@ -728,22 +765,47 @@ impl RepoLayout {
             );
             return checkout.refuse(Problem::new("missing_checkout", detail));
         }
-        let holder = self
-            .worktrees
-            .iter()
-            .find(|entry| entry.branch_name() == Some(checkout.expected_branch.as_str()));
-        if let Some(entry) = holder {
-            let detail = format!(
-                "branch `{}` is checked out at `{}`, expected `{}`",
-                checkout.expected_branch,
-                self.display(&entry.path),
-                self.display(path)
-            );
-            checkout.observed_path = Some(entry.path.clone());
-            checkout.observed_branch = Some(checkout.expected_branch.clone());
-            return checkout.refuse(Problem::new("branch_checked_out_elsewhere", detail));
+        for entry in &self.worktrees {
+            let Some(held) = entry.branch_name() else {
+                continue;
+            };
+            match same_branch(&self.common_dir, held, &checkout.expected_branch) {
+                Ok(true) => return self.held_elsewhere(checkout, path, entry, held),
+                Ok(false) => {}
+                Err(error) => {
+                    let detail = format!(
+                        "it is not known whether `{held}`, which is checked out at `{}`, is the branch `{}`: {error:#}",
+                        self.display(&entry.path),
+                        checkout.expected_branch
+                    );
+                    return checkout.refuse(Problem::new("unreadable_branch", detail));
+                }
+            }
         }
         checkout
+    }
+
+    fn held_elsewhere(
+        &self,
+        mut checkout: Checkout,
+        path: &Path,
+        entry: &WorktreeEntry,
+        held: &str,
+    ) -> Checkout {
+        let spelled = if held == checkout.expected_branch {
+            String::new()
+        } else {
+            format!(" as `{held}`, which is the same branch on this disk")
+        };
+        let detail = format!(
+            "branch `{}` is checked out at `{}`{spelled}, expected `{}`",
+            checkout.expected_branch,
+            self.display(&entry.path),
+            self.display(path)
+        );
+        checkout.observed_path = Some(entry.path.clone());
+        checkout.observed_branch = Some(held.to_owned());
+        checkout.refuse(Problem::new("branch_checked_out_elsewhere", detail))
     }
 
     /// Proves that `path` is a linked worktree of this repository and returns its Git directory.
@@ -827,21 +889,79 @@ impl RepoLayout {
 /// patterns with letter case.
 // @spec WCTL-LEASE-007
 fn list_task_branches(cwd: &Path) -> Result<BTreeSet<String>> {
-    let names = run_git(
-        Some(cwd),
-        &["for-each-ref", "--format=%(refname)", "refs/heads/"],
-    )?;
-    Ok(names
+    Ok(list_branches(cwd)?
         .lines()
-        .map(fold_case)
+        .map(without_case)
         .filter(|name| name.starts_with("refs/heads/task/"))
         .collect())
 }
 
+/// Full names of all branches as Git stores them, one per line.
+fn list_branches(cwd: &Path) -> Result<String> {
+    let args = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
+    run_git(Some(cwd), &args)
+}
+
 /// Makes names equal that a file system without letter case could take for the same one. Going
 /// through upper case also covers the few letters outside ASCII that have an ASCII counterpart.
-fn fold_case(name: &str) -> String {
+fn without_case(name: &str) -> String {
     name.to_uppercase().to_lowercase()
+}
+
+/// Returns `true` if both names can lead to one branch in this repository.
+///
+/// Git keeps a branch in a file of the same name. Where file names ignore letter case, `Task/app-1`
+/// and `task/app-1` share that file, and whoever writes one of them moves the other. That is so
+/// even while neither name leads to the other: `git gc` packs branches into a list that is compared
+/// with letter case, but the next write creates the file, which counts more than the list.
+// @spec WCTL-LEASE-007, WCTL-GC-003
+pub fn same_branch(common_dir: &Path, left: &str, right: &str) -> Result<bool> {
+    if left == right {
+        return Ok(true);
+    }
+    if without_case(left) != without_case(right) {
+        return Ok(false);
+    }
+    if branch_files_ignore_case(common_dir)? {
+        return Ok(true);
+    }
+    // One folder can differ from the rest. Two branches that are both listed are two, even with
+    // the same commit.
+    let names = [left, right].map(|name| format!("refs/heads/{name}"));
+    let stored = list_branches(common_dir)?;
+    if names
+        .iter()
+        .all(|name| stored.lines().any(|one| one == name))
+    {
+        return Ok(false);
+    }
+    let [left, right] = names;
+    let tip = find_commit(common_dir, &left)?;
+    Ok(tip.is_some() && tip == find_commit(common_dir, &right)?)
+}
+
+/// Returns `true` if two branch names that differ only in letter case share a file. A Git directory
+/// always has a folder `refs`, so the disk itself can answer. `core.ignorecase` could be wrong.
+// @spec WCTL-LEASE-007
+fn branch_files_ignore_case(common_dir: &Path) -> Result<bool> {
+    // The newer reftable format keeps no file per branch, and this one only marks it.
+    if common_dir.join("refs/heads").is_file() {
+        return Ok(false);
+    }
+    common_dir
+        .join("REFS")
+        .try_exists()
+        .context("Git's folder of branches cannot be read")
+}
+
+/// Returns the commit that Git opens for the full name of a branch, or `None` if there is none.
+fn find_commit(cwd: &Path, full: &str) -> Result<Option<String>> {
+    let args = ["rev-parse", "--verify", "--quiet", full];
+    let output = git_output(Some(cwd), &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked_git_output(&output, &args).map(Some)
 }
 
 /// Cuts a line short and escapes what could control a terminal. Quotes and backslashes are harmless.
@@ -1058,6 +1178,86 @@ fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
     .into_iter()
     .find(|(marker, _)| git_dir.join(marker).exists())
     .map(|(_, name)| name)
+    .or_else(|| paused_sequence(git_dir))
+}
+
+/// A cherry-pick or revert of several commits that stopped at a conflict leaves no other trace once
+/// that conflict is committed. The commits that are still to come are on Git's list. One that cannot
+/// be read is still a list.
+// @spec WCTL-REC-001, WCTL-HAND-001
+fn paused_sequence(git_dir: &Path) -> Option<&'static str> {
+    match fs::read_to_string(git_dir.join("sequencer/todo")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(todo) if todo.trim_start().starts_with("revert") => Some("revert"),
+        Ok(_) | Err(_) => Some("cherry-pick"),
+    }
+}
+
+/// Returns the branch that a rebase or bisect in the checkout at `root` detached HEAD from.
+// @spec WCTL-HAND-001
+pub fn paused_branch_at(root: &Path) -> Result<Option<String>> {
+    let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
+    paused_branch(Path::new(&git_dir))
+}
+
+fn paused_branch(git_dir: &Path) -> Result<Option<String>> {
+    for (note, prefix) in [
+        ("rebase-merge/head-name", "refs/heads/"),
+        ("rebase-apply/head-name", "refs/heads/"),
+        ("BISECT_START", ""),
+    ] {
+        if let Some(text) = read_note(&git_dir.join(note))? {
+            return Ok(text.trim().strip_prefix(prefix).map(str::to_owned));
+        }
+    }
+    Ok(None)
+}
+
+/// Finds a checkout with a rebase or bisect in progress that needs `branch` later, to return to it
+/// or to move it along. Git's own notes are read, so a checkout that cannot be reached counts too.
+// @spec WCTL-GC-003
+pub fn paused_user(common_dir: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let mut git_dirs = vec![common_dir.to_path_buf()];
+    match fs::read_dir(common_dir.join("worktrees")) {
+        Ok(entries) => {
+            for entry in entries {
+                git_dirs.push(entry?.path());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Git's list of worktrees cannot be read"),
+    }
+    for git_dir in git_dirs {
+        let mut needed: Vec<String> = paused_branch(&git_dir)?.into_iter().collect();
+        // With `--update-refs`, a rebase also moves the branches below the one it rebases.
+        let others = read_note(&git_dir.join("rebase-merge/update-refs"))?.unwrap_or_default();
+        needed.extend(
+            others
+                .lines()
+                .filter_map(|line| line.strip_prefix("refs/heads/"))
+                .map(str::to_owned),
+        );
+        for name in needed {
+            if same_branch(common_dir, &name, branch)? {
+                let link = read_note(&git_dir.join("gitdir"))?;
+                let root = link.as_deref().map(|link| Path::new(link.trim()));
+                return Ok(Some(
+                    root.and_then(Path::parent)
+                        .map_or(git_dir, Path::to_path_buf),
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Reads one of the small files in which Git remembers something, if it is there.
+fn read_note(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
+    }
 }
 
 #[cfg(test)]
@@ -1112,9 +1312,28 @@ mod tests {
             "TASK/s\u{212a}-1",
             "ta\u{17f}k/sk-1",
         ] {
-            assert_eq!(fold_case(name), "task/sk-1", "{name}");
+            assert_eq!(without_case(name), "task/sk-1", "{name}");
         }
-        assert_ne!(fold_case("task/sk-10"), "task/sk-1");
+        assert_ne!(without_case("task/sk-10"), "task/sk-1");
+    }
+
+    /// A disk with letter case and a Git directory without one file per branch keep them apart.
+    // @spec WCTL-LEASE-007
+    #[test]
+    fn only_branches_in_files_of_their_own_can_be_mixed_up_by_the_disk() -> Result<()> {
+        let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
+        let name = format!("workctl-branch-files-{}-{stamp}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir_all(dir.join("refs/heads"))?;
+        fs::write(dir.join("probe"), "")?;
+        let ignores = dir.join("PROBE").exists();
+        let files = branch_files_ignore_case(&dir);
+        fs::remove_dir(dir.join("refs/heads"))?;
+        fs::write(dir.join("refs/heads"), "this repository uses reftable\n")?;
+        let list = branch_files_ignore_case(&dir);
+        fs::remove_dir_all(&dir)?;
+        assert_eq!((files?, list?), (ignores, false));
+        Ok(())
     }
 
     // @spec WCTL-LEASE-006
