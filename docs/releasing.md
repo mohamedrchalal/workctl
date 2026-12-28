@@ -1,6 +1,6 @@
 # Releasing
 
-`.github/workflows/release.yml` turns a version tag into a draft release. Nobody can install or update to it until a person publishes the draft.
+`.github/workflows/release.yml` turns a version tag into a draft release. Nobody can install or update to it until a person publishes the draft. If there is a signing key, that person signs the draft first, on their own computer.
 
 ## Before the first release
 
@@ -9,6 +9,25 @@
 3. **Get CI green on Linux and macOS.** workctl has only ever run on Windows. See the [portability plan](portability-test-plan.md).
 4. In the repository settings, turn on **release immutability**, so that a published tag or file cannot be replaced, and protect `main` and `v*` tags. Not every plan offers these for private repositories.
 5. Check your Actions budget. Private repositories pay for minutes beyond the included ones, and macOS and Windows cost more than Linux.
+6. **Decide about a signing key**, described in the next section. You can publish without one, but automatic updates stay off until there is one.
+
+The first release is 0.2.0. Every build before it calls itself 0.1.0.
+
+## The signing key
+
+The checksums in a release come from the same place as its binaries. Somebody who takes over the GitHub account can replace both. A [minisign](https://jedisct1.github.io/minisign/) signature of `SHA256SUMS` closes that gap, because the key for it is never on GitHub. `crates/workctl/release-key.pub` holds the public half and is compiled into the binary. The file is empty until the owner creates a key.
+
+Only the owner creates the key:
+
+1. Install minisign on your own computer and run this in a folder outside every repository. It asks for a password. Use a strong one.
+
+   ```sh
+   minisign -G -p workctl.pub -s workctl.key
+   ```
+2. Keep `workctl.key` off GitHub: not in a repository, not as an Actions secret, not in a workflow. Whoever can read it there can sign as you, and the signature proves nothing. Keep a copy offline, and the password somewhere else.
+3. Replace the content of `crates/workctl/release-key.pub` with that of `workctl.pub`, both lines. Commit it, and make the next release with it. `cargo test` fails if the key is damaged.
+
+From that release on, installed copies refuse a release without a valid signature, so every later release must be signed. Copies from before still update without one.
 
 ## Every release
 
@@ -16,9 +35,41 @@
 2. Merge to `main` and wait for CI.
 3. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 4. The workflow checks the tag, repeats CI, builds and tests five binaries, installs each one with the real installer, and creates a draft with checksums.
-5. Try the draft's binaries, then publish it as the latest release. From then on, automatic updates pick it up.
+5. Download the draft to your computer, check it, and try the binary for your system:
+
+   ```sh
+   gh release download v0.2.0 --repo mohamedrchalal/workctl --dir workctl-0.2.0
+   cd workctl-0.2.0
+   sha256sum --check SHA256SUMS     # macOS: shasum -a 256 -c SHA256SUMS
+   ```
+6. **If there is a signing key, sign the draft before you publish it.** With release immutability you cannot add the signature later, and copies with a key would refuse the release.
+
+   ```sh
+   minisign -S -s <PATH TO>/workctl.key -m SHA256SUMS -x SHA256SUMS.minisig -t "workctl 0.2.0"
+   minisign -V -p <CHECKOUT>/crates/workctl/release-key.pub -m SHA256SUMS -x SHA256SUMS.minisig
+   gh release upload v0.2.0 SHA256SUMS.minisig --repo mohamedrchalal/workctl
+   ```
+
+   Keep `-x`: updates look for exactly this name, and newer versions of minisign choose another one for some keys. One signature is enough, because `SHA256SUMS` lists every other file.
+7. Publish the draft as the latest release. From then on, automatic updates pick it up.
+
+Your signature says that you approve these files. It does not say that GitHub built them from the tagged commit. In a public repository, check that with `gh attestation verify <FILE> --repo mohamedrchalal/workctl` before you sign.
 
 For the first release, also remove the "not available yet" notes in the README and in [Installing](installing.md).
+
+## Replacing the key
+
+A copy trusts only the key it was built with. So the release that brings the new key must still be signed with the old one:
+
+1. Create the new key as above and put its public half into `crates/workctl/release-key.pub`.
+2. Release that version and sign it with the **old** key. The second command in step 6 fails for this one release, because it checks with the new key. Use the old public key there.
+3. Sign every later release with the new key. Destroy the old one when nobody needs it.
+
+Copies that skipped the version from step 2 refuse everything after it, and do not update by themselves any more. They need `workctl update --to <THAT VERSION>` first, and then `workctl update`. Name that version in the release notes from then on.
+
+**If the key is lost**, copies that trust it cannot update any more. Put a new key into the next release and ask people to delete `workctl` from `~/.workctl/bin` and run the installer again.
+
+**If the key was stolen**, do the same, and say so publicly. Do not rely on a release signed with the old key, because the thief can make one too.
 
 ## If a release is bad
 

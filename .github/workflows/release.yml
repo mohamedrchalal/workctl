@@ -1,5 +1,6 @@
-# Builds, tests and drafts a release for a tag such as v0.2.0. A person publishes the draft;
-# until then nobody can install it. See docs/releasing.md.
+# Builds, tests and drafts a release for a tag such as v0.2.0. A person signs the draft on their own
+# computer, if there is a signing key, and publishes it; until then nobody can install it. The key
+# never comes here: whoever controls this workflow must not be able to sign. See docs/releasing.md.
 name: Release
 
 on:
@@ -136,3 +137,14 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "workctl $VERSION" --generate-notes
+      - name: Say what is left to do
+        run: |
+          {
+            echo "The draft of workctl $VERSION is ready. Nobody can install it before it is published."
+            echo
+            if grep -q '[^[:space:]]' crates/workctl/release-key.pub; then
+              echo "**Sign it first.** Add \`SHA256SUMS.minisig\` to the draft, as docs/releasing.md describes. Installed copies refuse the release without it."
+            else
+              echo "There is no signing key, so updates check the files for damage only. docs/releasing.md describes how to create one."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

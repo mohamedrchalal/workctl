@@ -1,5 +1,5 @@
-//! Updates, pins and rollbacks in a disposable install directory. The release is a local folder,
-//! so nothing here uses the network.
+//! Updates, pins, rollbacks and repairs in a disposable install directory. The release is a local
+//! folder, so nothing here uses the network.
 
 #[path = "support/command.rs"]
 mod command;
@@ -7,25 +7,67 @@ mod command;
 mod folder;
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process::Output;
+use std::process::{Child, Command, Output};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
+use minisign::{KeyAlgorithm, KeyPair};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
+/// A release build with the owner's key installs nothing that a test can make.
+const CAN_INSTALL: bool = cfg!(debug_assertions) || include_str!("../release-key.pub").is_empty();
 
 struct Shelf {
     root: PathBuf,
+    /// Signs what is published from now on, and is the key that the copies trust.
+    key: Option<KeyPair>,
+}
+
+/// Launches a program that this test has just written. On Unix it is "busy" for a moment if another
+/// test starts a program at the same time, because that one inherits the open file until it runs.
+fn launch<T>(mut start: impl FnMut() -> std::io::Result<T>) -> Result<T> {
+    for _ in 0..50 {
+        match start() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result.context("failed to launch a program"),
+        }
+    }
+    anyhow::bail!("the program stays busy")
+}
+
+fn output(command: &mut Command) -> Result<Output> {
+    launch(|| command.output())
+}
+
+/// Stops a program that a test started, whatever happens.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 impl Drop for Shelf {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// A version that automatic updates may install.
+#[cfg(debug_assertions)]
+fn next_in_series() -> Result<String> {
+    let (series, _) = INSTALLED.rsplit_once('.').context("three numbers")?;
+    Ok(format!("{series}.999"))
 }
 
 fn asset(version: &str) -> String {
@@ -48,11 +90,29 @@ impl Shelf {
     fn new() -> Result<Self> {
         // The path becomes part of a URL, so it has no spaces.
         let root = folder::create("workctl-update")?;
-        let shelf = Self { root };
-        fs::create_dir(shelf.root.join("bin"))?;
-        fs::copy(WORKCTL, shelf.bin("workctl"))?;
-        shelf.set(&json!({}))?;
+        let shelf = Self { root, key: None };
+        shelf.reset()?;
         Ok(shelf)
+    }
+
+    /// The same, for copies that trust a key.
+    fn signed() -> Result<Self> {
+        let mut shelf = Self::new()?;
+        shelf.key = Some(KeyPair::generate_unencrypted_keypair(
+            KeyAlgorithm::Ed25519,
+        )?);
+        Ok(shelf)
+    }
+
+    /// Makes the install directory as it is after the first installation.
+    fn reset(&self) -> Result<()> {
+        let bin = self.root.join("bin");
+        if bin.exists() {
+            fs::remove_dir_all(&bin)?;
+        }
+        fs::create_dir(&bin)?;
+        fs::copy(WORKCTL, self.bin("workctl"))?;
+        self.set(&json!({}))
     }
 
     fn bin(&self, name: &str) -> PathBuf {
@@ -71,33 +131,60 @@ impl Shelf {
         Ok(serde_json::from_slice(&text)?)
     }
 
-    /// Publishes a small program that calls itself `named` as release `version`, the latest one.
-    fn publish(&self, version: &str, named: &str) -> Result<()> {
+    /// Compiles a program from the body of its `main`.
+    fn compile(&self, body: &str, to: &PathBuf) -> Result<()> {
+        // Not beside the target: Windows compilers put a file for debuggers there too.
         let source = self.root.join("program.rs");
-        fs::write(
-            &source,
-            format!("fn main() {{ println!(\"workctl {named}\"); }}"),
-        )?;
-        let release = self.root.join(format!("release/download/v{version}"));
-        fs::create_dir_all(&release)?;
-        let program = release.join(asset(version));
+        let built = self.root.join(format!("program{EXE}"));
+        fs::write(&source, format!("fn main() {{ {body} }}"))?;
         let out = command::at(Some(&self.root), "rustc")
             .args(["--edition", "2024", "-o"])
-            .args([&program, &source])
+            .args([&built, &source])
             .output()?;
         ensure!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        fs::copy(&built, to)?;
+        Ok(())
+    }
+
+    /// Publishes a small program that calls itself `named` as release `version`, the latest one.
+    fn publish(&self, version: &str, named: &str) -> Result<()> {
+        self.publish_program(version, &format!("println!(\"workctl {named}\");"))
+    }
+
+    fn publish_program(&self, version: &str, body: &str) -> Result<()> {
+        let release = self.release(version);
+        fs::create_dir_all(&release)?;
+        let program = release.join(asset(version));
+        self.compile(body, &program)?;
         let sums = format!("{}  {}\n", hash(&fs::read(&program)?), asset(version));
         fs::write(release.join("SHA256SUMS"), &sums)?;
+        if let Some(key) = &self.key {
+            self.sign(version, key, &sums)?;
+        }
         fs::create_dir_all(self.root.join("release/latest/download"))?;
         fs::write(self.root.join("release/latest/download/SHA256SUMS"), sums)?;
         Ok(())
     }
 
-    fn run(&self, name: &str, args: &[&str]) -> Result<Output> {
+    fn release(&self, version: &str) -> PathBuf {
+        self.root.join(format!("release/download/v{version}"))
+    }
+
+    /// Puts a signature of `sums` into a release.
+    fn sign(&self, version: &str, key: &KeyPair, sums: &str) -> Result<()> {
+        let signature = minisign::sign(None, &key.sk, sums.as_bytes(), None, None)?;
+        Ok(fs::write(
+            self.release(version).join("SHA256SUMS.minisig"),
+            signature.to_string(),
+        )?)
+    }
+
+    /// Prepares an installed copy that knows only the local release.
+    fn command(&self, name: &str) -> Command {
         let release = self
             .root
             .join("release")
@@ -105,12 +192,41 @@ impl Shelf {
             .replace('\\', "/");
         let url = format!("file:///{}", release.trim_start_matches('/'));
         let program = self.bin(name);
-        command::at(Some(&self.root), &program.to_string_lossy())
-            .args(args)
+        let key = self.key.as_ref().map(|key| key.pk.to_base64());
+        let mut command = command::at(Some(&self.root), &program.to_string_lossy());
+        command
             .env("WORKCTL_RELEASE_URL", url)
-            .env("GIT_CEILING_DIRECTORIES", &self.root)
-            .output()
-            .with_context(|| format!("launch {name} {args:?}"))
+            // Whatever key this was built with. Only debug builds listen to it.
+            .env("WORKCTL_FIXTURE_RELEASE_KEY", key.unwrap_or_default())
+            .env("GIT_CEILING_DIRECTORIES", &self.root);
+        command
+    }
+
+    fn run(&self, name: &str, args: &[&str]) -> Result<Output> {
+        output(self.command(name).args(args))
+    }
+
+    /// Runs a command that a crash ends at `point`. Returns whether it got there.
+    #[cfg(debug_assertions)]
+    fn crash(&self, name: &str, args: &[&str], point: &str) -> Result<bool> {
+        let mut command = self.command(name);
+        let out = output(command.args(args).env("WORKCTL_FIXTURE_FAULT", point))?;
+        ensure!(
+            matches!(out.status.code(), Some(0 | 86)),
+            "{point}: {out:?}"
+        );
+        Ok(out.status.code() == Some(86))
+    }
+
+    /// Names a binary that is the copy under test, whichever name it has at the moment.
+    #[cfg(debug_assertions)]
+    fn survivor(&self) -> Result<&'static str> {
+        for name in ["workctl", "workctl-previous", "workctl-older"] {
+            if self.bin(name).exists() && self.version(name)? == INSTALLED {
+                return Ok(name);
+            }
+        }
+        anyhow::bail!("no copy of {INSTALLED} is left")
     }
 
     fn ok(&self, args: &[&str]) -> Result<String> {
@@ -120,13 +236,27 @@ impl Shelf {
     }
 
     fn refused(&self, args: &[&str], part: &str) -> Result<()> {
-        let out = self.run("workctl", args)?;
+        self.refused_by("workctl", args, part)
+    }
+
+    fn refused_by(&self, name: &str, args: &[&str], part: &str) -> Result<()> {
+        let out = self.run(name, args)?;
         let error = String::from_utf8_lossy(&out.stderr);
         ensure!(
             out.status.code() == Some(1) && error.contains(part),
             "{args:?} should be refused with `{part}`: {error}"
         );
         Ok(())
+    }
+
+    fn names(&self) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.root.join("bin"))? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            found.push(name.trim_end_matches(EXE).to_owned());
+        }
+        found.sort();
+        Ok(found)
     }
 
     fn version(&self, name: &str) -> Result<String> {
@@ -138,15 +268,9 @@ impl Shelf {
 
     /// Nothing but these files may be left in the install directory.
     fn holds(&self, expected: &[&str]) -> Result<()> {
-        let mut found = Vec::new();
-        for entry in fs::read_dir(self.root.join("bin"))? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            // Windows keeps a binary that was running until the next update.
-            if !name.starts_with("workctl-old-") {
-                found.push(name.trim_end_matches(EXE).to_owned());
-            }
-        }
-        found.sort();
+        let mut found = self.names()?;
+        // Windows keeps a binary that was running until the next update.
+        found.retain(|name| !name.starts_with("workctl-old-"));
         ensure!(found == expected, "{found:?}");
         Ok(())
     }
@@ -155,6 +279,9 @@ impl Shelf {
 // @spec WCTL-UPD-001, WCTL-UPD-002, WCTL-UPD-003
 #[test]
 fn an_update_keeps_the_previous_version_and_can_be_undone() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
     let shelf = Shelf::new()?;
     shelf.publish("9.9.9", "9.9.9")?;
     let shown = shelf.ok(&["update", "--check"])?;
@@ -164,6 +291,11 @@ fn an_update_keeps_the_previous_version_and_can_be_undone() -> Result<()> {
     shelf.ok(&["update"])?;
     ensure!(shelf.version("workctl")? == "9.9.9");
     ensure!(shelf.version("workctl-previous")? == INSTALLED);
+
+    // Also from the previous version, an installed one is not installed again.
+    let out = shelf.run("workctl-previous", &["update"])?;
+    let shown = String::from_utf8_lossy(&out.stdout);
+    ensure!(shown.contains("9.9.9 is up to date"), "{out:?}");
 
     // The new version may be too broken to undo itself, so the previous one can do it.
     let out = shelf.run("workctl-previous", &["update", "--rollback"])?;
@@ -183,6 +315,9 @@ fn an_update_keeps_the_previous_version_and_can_be_undone() -> Result<()> {
 // @spec WCTL-UPD-001
 #[test]
 fn a_download_that_is_not_what_the_release_says_is_never_installed() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
     let shelf = Shelf::new()?;
     shelf.publish("9.9.8", "1.2.3")?;
     shelf.refused(&["update"], "calls itself 1.2.3")?;
@@ -210,17 +345,44 @@ fn a_download_that_is_not_what_the_release_says_is_never_installed() -> Result<(
     shelf.holds(&["update.json", "update.lock", "workctl"])
 }
 
-// @spec WCTL-UPD-003
+// @spec WCTL-UPD-003, WCTL-UPD-007
 #[test]
 fn a_chosen_version_is_installed_and_kept() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
     let shelf = Shelf::new()?;
     shelf.publish("0.0.1", "0.0.1")?;
     shelf.publish("9.9.9", "9.9.9")?;
     shelf.refused(&["update", "--to", "7.7.7"], "could not be downloaded")?;
     ensure!(shelf.settings()?["pin"].is_null());
-    shelf.ok(&["update", "--to", "v0.0.1"])?;
+    let shown = shelf.ok(&["update", "--to", "v0.0.1"])?;
+    ensure!(
+        shown.contains("0.0.1 does not report a ledger format"),
+        "{shown}"
+    );
     ensure!(shelf.version("workctl")? == "0.0.1");
     ensure!(shelf.settings()?["pin"] == "0.0.1");
+
+    // Going back is also a change of version. The same format needs no word.
+    shelf.reset()?;
+    let format = shelf.ok(&["version", "--json"])?;
+    let format: Value = serde_json::from_str(&format)?;
+    let format = format["ledger_format"].as_i64().context("a format")?;
+    for (reports, part) in [(format, None), (format + 1, Some("raises the format"))] {
+        let report = json!({"version": "9.9.8", "ledger_format": reports}).to_string();
+        let body = format!(
+            "if std::env::args().nth(1).as_deref() == Some(\"version\") {{ println!(\"{{}}\", {report:?}); }} else {{ println!(\"workctl 9.9.8\"); }}"
+        );
+        shelf.compile(&body, &shelf.bin("workctl-previous"))?;
+        let shown = shelf.ok(&["update", "--rollback"])?;
+        ensure!(
+            part.map_or_else(|| !shown.contains("Note"), |part| shown.contains(part)),
+            "{shown}"
+        );
+        ensure!(shelf.version("workctl")? == "9.9.8", "it is not refused");
+        shelf.reset()?;
+    }
     Ok(())
 }
 
@@ -235,15 +397,11 @@ fn a_copy_that_the_installer_did_not_make_is_left_alone() -> Result<()> {
 }
 
 // @spec WCTL-UPD-004
+#[cfg(debug_assertions)] // Automatic updates need a signature, and only debug builds accept ours.
 #[test]
 fn automatic_updates_are_opt_in_daily_and_stay_in_the_series() -> Result<()> {
-    let shelf = Shelf::new()?;
-    let mut parts = INSTALLED.split('.');
-    let (major, minor) = (
-        parts.next().context("major")?,
-        parts.next().context("minor")?,
-    );
-    let next = format!("{major}.{minor}.999");
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
     let init = ["init", "--create-repo"];
 
     shelf.publish(&next, &next)?;
@@ -272,12 +430,390 @@ fn automatic_updates_are_opt_in_daily_and_stay_in_the_series() -> Result<()> {
 }
 
 // @spec WCTL-UPD-004
+#[cfg(debug_assertions)]
 #[test]
 fn a_failed_automatic_update_does_not_fail_the_command() -> Result<()> {
-    let shelf = Shelf::new()?;
+    let shelf = Shelf::signed()?;
     shelf.set(&json!({"auto": true}))?;
     let shown = shelf.ok(&["init", "--create-repo"])?;
     ensure!(shown.contains("automatic update did not happen"), "{shown}");
     ensure!(shelf.version("workctl")? == INSTALLED);
+    Ok(())
+}
+
+// @spec WCTL-UPD-011
+#[cfg(debug_assertions)]
+#[test]
+fn a_copy_with_a_key_installs_only_signed_releases() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let key = shelf.key.as_ref().context("a key")?;
+    let next = next_in_series()?;
+    shelf.publish(&next, &next)?;
+    let sums = fs::read_to_string(shelf.release(&next).join("SHA256SUMS"))?;
+    let shown = shelf.ok(&["update", "--check"])?;
+    ensure!(shown.contains("signature  valid"), "{shown}");
+
+    let unchanged = |part: &str| -> Result<()> {
+        shelf.refused(&["update"], part)?;
+        shelf.refused(&["update", "--to", &next], part)?;
+        ensure!(shelf.settings()?["pin"].is_null());
+        shelf.set(&json!({"auto": true}))?;
+        let shown = shelf.ok(&["init", "--create-repo"])?;
+        ensure!(shown.contains("no valid signature"), "{shown}");
+        shelf.set(&json!({}))?;
+        let shown = shelf.ok(&["update", "--check"])?;
+        ensure!(shown.contains("signature  refused"), "{shown}");
+        ensure!(shelf.version("workctl")? == INSTALLED);
+        shelf.holds(&["update.json", "update.lock", "workctl"])
+    };
+    let other = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519)?;
+    shelf.sign(&next, &other, &sums)?;
+    unchanged("another key")?;
+    shelf.sign(&next, key, "the list of another release")?;
+    unchanged("does not belong")?;
+    fs::write(shelf.release(&next).join("SHA256SUMS.minisig"), "<html>")?;
+    unchanged("not one that minisign makes")?;
+    fs::remove_file(shelf.release(&next).join("SHA256SUMS.minisig"))?;
+    unchanged("no valid signature")?;
+
+    shelf.sign(&next, key, &sums)?;
+    let shown = shelf.ok(&["update"])?;
+    ensure!(!shown.contains("damage only"), "{shown}");
+    ensure!(shelf.version("workctl")? == next);
+    Ok(())
+}
+
+// @spec WCTL-UPD-012
+#[test]
+fn a_copy_without_a_key_checks_for_damage_only_and_never_updates_by_itself() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
+    let shelf = Shelf::new()?;
+    let (series, _) = INSTALLED.rsplit_once('.').context("three numbers")?;
+    let next = format!("{series}.999");
+    shelf.publish(&next, &next)?;
+    shelf.refused(&["update", "--auto", "on"], "has no signing key")?;
+    ensure!(shelf.settings()?["auto"].is_null());
+
+    // Turned on by an earlier version.
+    shelf.set(&json!({"auto": true}))?;
+    let init = ["init", "--create-repo"];
+    let shown = shelf.ok(&init)?;
+    ensure!(shown.contains("has no signing key"), "{shown}");
+    ensure!(shelf.version("workctl")? == INSTALLED);
+    let shown = shelf.ok(&init)?;
+    ensure!(!shown.contains("signing key"), "once a day: {shown}");
+    let shown = shelf.ok(&["update", "--check"])?;
+    ensure!(shown.contains("on, but idle"), "{shown}");
+    shelf.ok(&["update", "--auto", "off"])?;
+
+    let shown = shelf.ok(&["update"])?;
+    ensure!(shown.contains("checked for damage only"), "{shown}");
+    ensure!(shelf.version("workctl")? == next);
+    Ok(())
+}
+
+// @spec WCTL-UPD-010
+#[test]
+fn a_damaged_settings_file_names_the_way_out_and_affects_only_updates() -> Result<()> {
+    let shelf = Shelf::new()?;
+    let settings = shelf.root.join("bin").join("update.json");
+    fs::write(&settings, "{\"auto\": tru")?;
+    let actions: [&[&str]; 6] = [
+        &[],
+        &["--check"],
+        &["--to", INSTALLED],
+        &["--rollback"],
+        &["--unpin"],
+        &["--auto", "off"],
+    ];
+    for action in actions {
+        let args = [&["update"], action].concat();
+        shelf.refused(&args, "update.json is damaged: ")?;
+        shelf.refused(&args, "run the installer again")?;
+    }
+    shelf.ok(&["init", "--create-repo"])?;
+
+    // The way out that the message names.
+    fs::write(&settings, "{}")?;
+    shelf.ok(&["update", "--unpin"])?;
+    fs::remove_file(&settings)?;
+    fs::create_dir(&settings)?;
+    shelf.refused(&["update", "--unpin"], "update.json cannot be read")
+}
+
+/// Stops an update after every step, and the repair as well, on the first and on later updates.
+// @spec WCTL-UPD-005, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_update_stopped_at_any_step_is_repaired_by_whichever_copy_is_left() -> Result<()> {
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    let before = shelf.root.join("before");
+    shelf.compile("println!(\"workctl 0.0.1\");", &before)?;
+    for point in [
+        "update-previous-aside",
+        "update-current-kept",
+        "update-installed",
+    ] {
+        for (later, stop_repair) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{point}, later {later}, repair stopped {stop_repair}");
+            shelf.reset()?;
+            if later {
+                fs::copy(&before, shelf.bin("workctl-previous"))?;
+            }
+            ensure!(shelf.crash("workctl", &["update"], point)?, "{case}");
+            let finished = point == "update-installed";
+            let open = later || point == "update-current-kept";
+            if stop_repair {
+                let args = ["update", "--check"];
+                let stopped = shelf.crash(shelf.survivor()?, &args, "update-repair-step")?;
+                ensure!(stopped == open, "{case}");
+            }
+
+            let out = shelf.run(shelf.survivor()?, &["update", "--check"])?;
+            let shown = String::from_utf8_lossy(&out.stdout);
+            ensure!(out.status.success(), "{case}: {out:?}");
+            if open && !stop_repair {
+                let outcome = if finished { "finished" } else { "undone" };
+                let expected = format!("An interrupted update was {outcome}");
+                ensure!(shown.contains(&expected), "{case}: {shown}");
+            }
+            let (now, previous) = match (finished, later) {
+                (true, _) => ("9.9.9", Some(INSTALLED)),
+                (false, true) => (INSTALLED, Some("0.0.1")),
+                (false, false) => (INSTALLED, None),
+            };
+            ensure!(shelf.version("workctl")? == now, "{case}");
+            let mut expected = vec!["update.json", "update.lock", "workctl"];
+            if let Some(previous) = previous {
+                ensure!(shelf.version("workctl-previous")? == previous, "{case}");
+                expected.push("workctl-previous");
+            }
+            shelf.holds(&expected).context(case)?;
+        }
+    }
+    Ok(())
+}
+
+// @spec WCTL-UPD-002, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn a_rollback_does_not_go_back_twice_after_a_repair() -> Result<()> {
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    let rollback = ["update", "--rollback"];
+    shelf.crash("workctl", &["update"], "update-current-kept")?;
+    shelf.refused_by("workctl-previous", &rollback, "nothing was rolled back")?;
+    ensure!(shelf.version("workctl")? == INSTALLED);
+    shelf.refused(&rollback, "no previous version")?;
+
+    shelf.compile(
+        "println!(\"workctl 0.0.1\");",
+        &shelf.bin("workctl-previous"),
+    )?;
+    shelf.crash("workctl", &["update"], "update-current-kept")?;
+    shelf.refused_by("workctl-previous", &rollback, "to go back further")?;
+    ensure!(shelf.version("workctl")? == INSTALLED);
+    shelf.ok(&rollback)?;
+    ensure!(shelf.version("workctl")? == "0.0.1");
+    ensure!(shelf.version("workctl-previous")? == INSTALLED);
+
+    // The new version is in place here, so there is something to go back from.
+    shelf.reset()?;
+    shelf.compile(
+        "println!(\"workctl 0.0.1\");",
+        &shelf.bin("workctl-previous"),
+    )?;
+    shelf.crash("workctl", &["update"], "update-installed")?;
+    let out = shelf.run("workctl-previous", &rollback)?;
+    ensure!(out.status.success(), "{out:?}");
+    ensure!(shelf.version("workctl")? == INSTALLED);
+    ensure!(shelf.version("workctl-previous")? == "9.9.9");
+    Ok(())
+}
+
+// @spec WCTL-UPD-006
+#[test]
+fn a_check_does_not_repair_what_another_process_may_be_doing() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    fs::rename(shelf.bin("workctl"), shelf.bin("workctl-previous"))?;
+    let lock = fs::File::create(shelf.root.join("bin/update.lock"))?;
+    lock.lock()?;
+    let check = ["update", "--check"];
+    let out = shelf.run("workctl-previous", &check)?;
+    ensure!(out.status.success(), "{out:?}");
+    ensure!(!shelf.bin("workctl").exists());
+    shelf.refused_by("workctl-previous", &["update"], "another update is running")?;
+    drop(lock);
+    let out = shelf.run("workctl-previous", &check)?;
+    let shown = String::from_utf8_lossy(&out.stdout);
+    ensure!(shown.contains("workctl-previous became workctl"), "{out:?}");
+    shelf.holds(&["update.json", "update.lock", "workctl"])
+}
+
+/// A dashboard can run for days, and an update must not wait for it.
+// @spec WCTL-UPD-005, WCTL-UPD-006
+#[test]
+fn a_replaced_copy_that_is_still_running_does_not_block_updates() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    shelf.compile(
+        "if std::env::args().count() > 1 { std::thread::sleep(std::time::Duration::from_secs(600)); }",
+        &shelf.bin("workctl-previous"),
+    )?;
+    let mut dashboard = shelf.command("workctl-previous");
+    let running = Running(launch(|| dashboard.arg("wait").spawn())?);
+    // Without fault points, in a release build, this is an update that nothing interrupts.
+    let mut update = shelf.command("workctl");
+    update
+        .arg("update")
+        .env("WORKCTL_FIXTURE_FAULT", "update-installed");
+    let out = output(&mut update)?;
+    ensure!(
+        shelf.bin("workctl-older").exists() == cfg!(debug_assertions),
+        "{out:?}"
+    );
+    for _ in 0..2 {
+        let out = shelf.run("workctl-previous", &["update", "--rollback"])?;
+        ensure!(out.status.success(), "{out:?}");
+        shelf.ok(&["update", "--unpin"])?;
+        shelf.ok(&["update"])?;
+        ensure!(shelf.version("workctl")? == "9.9.9");
+        ensure!(shelf.version("workctl-previous")? == INSTALLED);
+        shelf.holds(&["update.json", "update.lock", "workctl", "workctl-previous"])?;
+    }
+    let aside = shelf.names()?.len() - 4;
+    ensure!(aside == usize::from(cfg!(windows)), "{:?}", shelf.names()?);
+
+    drop(running);
+    shelf.run("workctl-previous", &["update", "--unpin"])?;
+    ensure!(shelf.names()?.len() == 4, "{:?}", shelf.names()?);
+    Ok(())
+}
+
+// @spec WCTL-UPD-009
+#[test]
+fn update_actions_at_the_same_time_do_not_share_files() -> Result<()> {
+    if !CAN_INSTALL {
+        return Ok(());
+    }
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    let bin = shelf.root.join("bin");
+    // From a check that is running, and from two processes that died.
+    for name in ["update-1.sums", "update-2.sums"] {
+        fs::write(bin.join(name), "busy")?;
+    }
+    let old = SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+    fs::File::options()
+        .write(true)
+        .open(bin.join("update-2.sums"))?
+        .set_modified(old)?;
+    fs::write(shelf.bin("workctl-new-3"), "half a download")?;
+
+    let mut checks = Vec::new();
+    for _ in 0..6 {
+        let mut check = shelf.command("workctl");
+        check.args(["update", "--check"]);
+        checks.push(std::thread::spawn(move || output(&mut check)));
+    }
+    shelf.ok(&["update"])?;
+    for check in checks {
+        let out = check.join().ok().context("a check panicked")??;
+        ensure!(out.status.success(), "{out:?}");
+    }
+    ensure!(shelf.version("workctl")? == "9.9.9");
+    ensure!(fs::read(bin.join("update-1.sums"))? == b"busy");
+    shelf.holds(&[
+        "update-1.sums",
+        "update.json",
+        "update.lock",
+        "workctl",
+        "workctl-previous",
+    ])
+}
+
+// @spec WCTL-UPD-008
+#[cfg(debug_assertions)]
+#[test]
+fn an_automatic_update_that_takes_too_long_leaves_the_installed_version() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
+    shelf.publish_program(
+        &next,
+        "std::thread::sleep(std::time::Duration::from_secs(600));",
+    )?;
+    shelf.set(&json!({"auto": true}))?;
+    let mut init = shelf.command("workctl");
+    init.args(["init", "--create-repo"])
+        .env("WORKCTL_FIXTURE_UPDATE_SECS", "6");
+    let out = output(&mut init)?;
+    let shown = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{out:?}");
+    ensure!(shown.contains("automatic update did not happen"), "{shown}");
+    // Not the 30 seconds that the start of a program may take when a person waits for it. How long
+    // the command took says little here, because other tests keep the machine busy.
+    let within = (1..=6).any(|secs| shown.contains(&format!("no answer within {secs} seconds")));
+    ensure!(within || shown.contains("it took too long"), "{shown}");
+    ensure!(shelf.version("workctl")? == INSTALLED);
+    shelf.holds(&["update.json", "update.lock", "workctl"])?;
+    // Not again with the next command.
+    ensure!(shelf.settings()?["checked_at"] != 0);
+    let shown = shelf.ok(&["init", "--create-repo"])?;
+    ensure!(!shown.contains("automatic update"), "{shown}");
+    Ok(())
+}
+
+/// `gh` can start other programs, such as a helper for the login. They must end as well.
+// @spec WCTL-UPD-008
+#[cfg(debug_assertions)]
+#[test]
+fn the_time_limit_also_ends_what_the_github_cli_started() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    // Windows looks for programs beside workctl first, and `PATH` does the same here for Unix.
+    shelf.compile("std::process::exit(1);", &shelf.bin("curl"))?;
+    // The helper writes for as long as it lives.
+    let gh = "let place = std::env::var_os(\"FAKE_GH_SIGN\").unwrap();
+        if std::env::args().nth(1).as_deref() == Some(\"helper\") {
+            for beat in 1..6000 {
+                std::fs::write(&place, format!(\"{beat}\")).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        } else {
+            let me = std::env::current_exe().unwrap();
+            std::process::Command::new(me).arg(\"helper\").spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(600));
+        }";
+    shelf.compile(gh, &shelf.bin("gh"))?;
+    shelf.set(&json!({"auto": true}))?;
+    let mut path = vec![shelf.root.join("bin")];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").context("PATH")?,
+    ));
+    let sign = shelf.root.join("sign-of-life");
+    let mut init = shelf.command("workctl");
+    init.args(["init", "--create-repo"])
+        .env_remove("WORKCTL_RELEASE_URL")
+        .env("PATH", std::env::join_paths(path)?)
+        // Nothing would answer, should the real `curl` run after all.
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("FAKE_GH_SIGN", &sign)
+        .env("WORKCTL_FIXTURE_UPDATE_SECS", "10");
+    let out = output(&mut init)?;
+    let shown = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "{out:?}");
+    ensure!(shown.contains("with the GitHub CLI (no answer"), "{shown}");
+    let last = fs::read(&sign).context("the helper never ran")?;
+    std::thread::sleep(Duration::from_secs(2));
+    ensure!(fs::read(&sign)? == last, "the helper is still running");
     Ok(())
 }
