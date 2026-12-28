@@ -3,17 +3,21 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 
-use crate::checkout::{ChangedFile, Checkout, CheckoutStatus, RepoLayout};
+use crate::checkout::{
+    ChangedFile, Checkout, CheckoutStatus, LeaseFile, RepoLayout, peek_lease_file,
+};
 use crate::db::{
     TaskRecord, append_event, blockers_since_expiry, fetch_task, held_task, list_tasks,
     now_epoch_secs, open_ledger,
 };
+use crate::gc::same_path;
 use crate::git::{current_branch, repo_root, run_git};
 use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
@@ -62,12 +66,17 @@ pub struct ReopenArgs {
 /// Runs `workctl finish`.
 pub fn run_finish(args: &FinishArgs) -> Result<()> {
     let identity = args.identity.read()?;
-    let left = finish_task(&mut open_ledger()?, args, &identity)?;
+    let found = finish_task(&mut open_ledger()?, args, &identity)?;
     say!("Marked {} as in_review", args.id)?;
-    if let Some(left) = left {
-        say!("Not part of the submission:{}", left.describe()?)?;
+    match found {
+        Inspection::Complete => Ok(()),
+        Inspection::Unfinished(left) => {
+            say!("Not part of the submission:{}", left.describe()?)
+        }
+        Inspection::Missing(place) => say!(
+            "Note: `{place}` is gone, but Git still has it registered as a worktree. If somebody moved it, changes that are not committed there are not part of the submission"
+        ),
     }
-    Ok(())
 }
 
 /// Runs `workctl reopen`.
@@ -168,6 +177,16 @@ fn observe_legacy_submission(
     Ok(())
 }
 
+/// What `finish` found where the task's checkout should be.
+#[derive(Debug)]
+enum Inspection {
+    /// Nothing that a commit could still add.
+    Complete,
+    /// The folder at this place is gone, but Git still has it registered.
+    Missing(String),
+    Unfinished(Unfinished),
+}
+
 /// Work in the task's checkout that the submitted commit does not contain.
 #[derive(Debug)]
 struct Unfinished {
@@ -197,21 +216,31 @@ impl Unfinished {
     }
 }
 
-/// Inspects the task's checkout. Returns `None` if there is nothing that a commit could still add,
-/// and fails if nobody can say.
+/// Inspects the task's checkout, and fails if nobody can say what it holds.
 // @spec WCTL-HAND-001
-fn unfinished_work(conn: &Connection, task: &TaskRecord) -> Result<Option<Unfinished>> {
+fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> {
     let here = repo_root()?;
     let layout = RepoLayout::discover(&here, conn)?;
     let checkout = layout.inspect(task, &list_tasks(conn)?);
-    let known = match checkout.status {
-        CheckoutStatus::Absent | CheckoutStatus::Clean => return Ok(None),
-        CheckoutStatus::Dirty => true,
-        CheckoutStatus::Unsafe if was_removed(&checkout)? => return Ok(None),
-        CheckoutStatus::Unsafe => is_detached_for_now(&checkout)?,
-    };
+    let place = checkout
+        .expected_path
+        .as_deref()
+        .map_or_else(String::new, |path| layout.display(path));
+    let missing = is_missing(&checkout);
+    if missing || checkout.status == CheckoutStatus::Absent {
+        ensure!(
+            !is_moved_checkout(&here, task, &checkout)?,
+            "cannot finish `{0}` from this folder. It is the checkout of `{0}`, which belongs at `{place}`. Move it back and run `git worktree repair` in it. No option skips this",
+            task.id
+        );
+        return Ok(if missing {
+            Inspection::Missing(place)
+        } else {
+            Inspection::Complete
+        });
+    }
     ensure!(
-        known,
+        checkout.resumable() || is_detached_for_now(&checkout)?,
         "cannot finish `{}`, because its checkout cannot be checked for uncommitted work: {}. No option skips this",
         task.id,
         checkout
@@ -219,21 +248,25 @@ fn unfinished_work(conn: &Connection, task: &TaskRecord) -> Result<Option<Unfini
             .as_ref()
             .map_or("unknown state", |problem| problem.detail.as_str())
     );
-    Ok(Some(Unfinished {
-        place: checkout
-            .expected_path
-            .as_deref()
-            .map_or_else(String::new, |path| layout.display(path)),
+    let left = Unfinished {
+        place,
         files: checkout.files(),
-        operation: checkout.operation,
-    }))
+        operation: match checkout.operation {
+            Some(operation) => Some(operation),
+            None => paused_sequence(&checkout)?,
+        },
+    };
+    Ok(if left.files.is_empty() && left.operation.is_none() {
+        Inspection::Complete
+    } else {
+        Inspection::Unfinished(left)
+    })
 }
 
-/// Tells a deleted checkout, which Git may still have registered, from one that is out of reach.
-/// A missing parent folder can be a drive that is not connected, and a caller whose own checkout is
-/// on the task's branch moved the folder by hand.
+/// Tells a deleted checkout that Git still has registered from one that is out of reach. A missing
+/// parent folder can be a drive that is not connected.
 // @spec WCTL-HAND-001
-fn was_removed(checkout: &Checkout) -> Result<bool> {
+fn is_missing(checkout: &Checkout) -> bool {
     let missing = checkout
         .problem
         .as_ref()
@@ -243,7 +276,61 @@ fn was_removed(checkout: &Checkout) -> Result<bool> {
         .as_deref()
         .and_then(Path::parent)
         .is_some_and(Path::is_dir);
-    Ok(missing && parent_exists && current_branch()? != checkout.expected_branch)
+    missing && parent_exists
+}
+
+/// Returns `true` if the caller stands in the task's checkout, although it is not where it belongs.
+///
+/// The branch alone does not show that, because a rebase detaches HEAD. Git's registration names
+/// the old place until `git worktree repair` runs, and the lease file moves with the folder.
+// @spec WCTL-HAND-001
+fn is_moved_checkout(here: &Path, task: &TaskRecord, checkout: &Checkout) -> Result<bool> {
+    if current_branch()? == checkout.expected_branch {
+        return Ok(true);
+    }
+    if matches!(peek_lease_file(here), LeaseFile::Present(lease) if lease.task_id == task.id) {
+        return Ok(true);
+    }
+    let git_dir = run_git(Some(here), &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(&git_dir);
+    // The primary checkout has no such file.
+    let Ok(registered) = fs::read_to_string(git_dir.join("gitdir")) else {
+        return Ok(false);
+    };
+    let registered = git_dir.join(registered.trim());
+    let (Some(registered), Some(expected)) =
+        (registered.parent(), checkout.expected_path.as_deref())
+    else {
+        return Ok(false);
+    };
+    // The folder itself does not exist, so only its parent can be compared as a path.
+    Ok(registered.file_name() == expected.file_name()
+        && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
+}
+
+/// A cherry-pick or revert of several commits that stopped at a conflict leaves no other trace once
+/// that conflict is committed. The commits that are still to come are on Git's list.
+// @spec WCTL-HAND-001
+fn paused_sequence(checkout: &Checkout) -> Result<Option<&'static str>> {
+    let Some(root) = checkout.observed_path.as_deref() else {
+        return Ok(None);
+    };
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "sequencer/todo",
+    ];
+    let todo = match fs::read_to_string(run_git(Some(root), &args)?) {
+        Ok(todo) => todo,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Git's list of commits to apply cannot be read"),
+    };
+    Ok(Some(if todo.trim_start().starts_with("revert") {
+        "revert"
+    } else {
+        "cherry-pick"
+    }))
 }
 
 /// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
@@ -309,8 +396,8 @@ fn landed_in(conn: &Connection, oid: &str) -> Result<Option<String>> {
     Ok(is_ancestor(oid, &tip)?.then_some(target.branch))
 }
 
-/// Transitions a claimed task to `in_review`, pinning the submitted branch and commit. Returns the
-/// work that `--allow-dirty` left out of it.
+/// Transitions a claimed task to `in_review`, pinning the submitted branch and commit. Returns
+/// what the caller should know about its checkout.
 ///
 /// The checkout is inspected before the transaction, because Git can take long and every other
 /// agent would wait. A file that is written after the inspection is therefore not noticed, as if it
@@ -322,13 +409,15 @@ fn finish_task(
     conn: &mut Connection,
     args: &FinishArgs,
     identity: &ClaimIdentity,
-) -> Result<Option<Unfinished>> {
+) -> Result<Inspection> {
     let id = &args.id;
     // Somebody else's checkout is not inspected for a caller who does not hold the task.
     let task = finishable(conn, args, identity, now_epoch_secs()?)?;
     let inspected_oid = task_branch_oid(&task)?;
-    let unfinished = unfinished_work(conn, &task)?;
-    if let Some(left) = unfinished.as_ref().filter(|_| !args.allow_dirty) {
+    let found = inspect_checkout(conn, &task)?;
+    if let Inspection::Unfinished(left) = &found
+        && !args.allow_dirty
+    {
         bail!(
             "`{id}` has work in `{}` that is not committed:{}\nCommit it and finish again, or pass --allow-dirty to submit without it",
             left.place,
@@ -355,7 +444,7 @@ fn finish_task(
         "source_branch": task.branch,
         "submitted_oid": submitted_oid,
     });
-    if let Some(left) = &unfinished {
+    if let Inspection::Unfinished(left) = &found {
         payload["uncommitted"] = json!(left.files);
         if let Some(operation) = left.operation {
             payload["operation"] = json!(operation);
@@ -379,7 +468,7 @@ fn finish_task(
         now,
     )?;
     tx.commit()?;
-    Ok(unfinished)
+    Ok(found)
 }
 
 /// Returns the review of `task` that somebody is working on at `now`.

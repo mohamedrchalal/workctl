@@ -449,12 +449,7 @@ struct StoredRules {
 /// an earlier fence behind. Both had the built-in rules.
 // @spec WCTL-CFG-006
 fn claim_rules(conn: &Connection, task: &TaskRecord) -> Result<ClaimRules> {
-    let raw: Option<String> = conn.query_row(
-        "SELECT claim_rules FROM tasks WHERE id = ?1",
-        params![task.id],
-        |row| row.get(0),
-    )?;
-    let Some(raw) = raw else {
+    let Some(raw) = claim_column(conn, "claim_rules", &task.id)? else {
         return Ok(ClaimRules::builtin());
     };
     let stored: StoredRules = serde_json::from_str(&raw)
@@ -607,12 +602,19 @@ pub(super) fn held_task(
 }
 
 fn check_identity(conn: &Connection, task: &TaskRecord, identity: &ClaimIdentity) -> Result<()> {
-    let stored: Option<String> = conn.query_row(
-        "SELECT claim_token FROM tasks WHERE id = ?1",
-        params![task.id],
-        |row| row.get(0),
-    )?;
+    let stored = claim_column(conn, "claim_token", &task.id)?;
     identity.check(task, stored.as_deref())
+}
+
+/// Reads what a claim stored in a column that an older ledger lacks. There, no claim stored it.
+/// `verify-write` can therefore check a commit without upgrading the ledger.
+// @spec WCTL-VER-003
+fn claim_column(conn: &Connection, column: &str, id: &str) -> Result<Option<String>> {
+    if !missing_columns(conn, "tasks", &[(column, "TEXT")])?.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!("SELECT {column} FROM tasks WHERE id = ?1");
+    Ok(conn.query_row(&sql, params![id], |row| row.get(0))?)
 }
 
 /// Returns what stops the holder of an expired lease from going on, or nothing while the lease is
@@ -871,6 +873,25 @@ mod tests {
         conn.execute_batch("ALTER TABLE integration_leases DROP COLUMN review_token")?;
         upgrade(&conn)?;
         assert!(columns(&conn, "integration_leases")?.contains(&"review_token".to_owned()));
+        Ok(())
+    }
+
+    // @spec WCTL-VER-003, WCTL-CFG-006
+    #[test]
+    fn a_claim_in_an_older_ledger_is_read_without_its_columns() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        create_tables(&conn)?;
+        conn.execute_batch(
+            "INSERT INTO tasks (id, segment, title, state, scope_paths, depends_on, agent, fence_token, created_at, updated_at)
+             VALUES ('T-1', 's', 't', 'claimed', '[]', '[]', 'a', 1, 1, 1);
+             ALTER TABLE tasks DROP COLUMN claim_token;
+             ALTER TABLE tasks DROP COLUMN claim_rules;",
+        )?;
+        let task = fetch_task(&conn, "T-1")?.context("task")?;
+        assert_eq!(claim_rules(&conn, &task)?, ClaimRules::builtin());
+        let identity = ClaimIdentity::from_caller(Some("f1-00000000000000000000000000000000"))?;
+        let refused = check_identity(&conn, &task, &identity).map_err(|error| error.to_string());
+        assert!(refused.is_err_and(|why| why.contains("older version")));
         Ok(())
     }
 

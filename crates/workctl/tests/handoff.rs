@@ -324,6 +324,43 @@ fn an_operation_in_progress_is_unfinished_work() -> Result<()> {
 
 // @spec WCTL-HAND-001
 #[test]
+fn a_sequence_that_paused_between_two_commits_is_unfinished_work() -> Result<()> {
+    for operation in ["cherry-pick", "revert"] {
+        let (lab, identity) = Lab::claimed()?;
+        let tree = lab.tree();
+        // The first commit of the sequence conflicts and the second one would apply.
+        let source = if operation == "revert" {
+            &tree
+        } else {
+            commit(&tree, "demo/greeting.txt", "ours\n")?;
+            &lab.repo
+        };
+        commit(source, "demo/second.txt", "second\n")?;
+        commit(source, "demo/greeting.txt", "theirs\n")?;
+        let oid = |rev: &str| git(source, &["rev-parse", rev]);
+        let (greeting, second) = (oid("HEAD")?, oid("HEAD~1")?);
+        if operation == "revert" {
+            commit(&tree, "demo/greeting.txt", "ours\n")?;
+        }
+        let out = command::at(Some(&tree), "git")
+            .args([operation, &greeting, &second])
+            .output()?;
+        ensure!(!out.status.success(), "{out:?}");
+        write(&tree, "demo/greeting.txt", "both\n")?;
+        git(&tree, &["commit", "-qam", "resolved"])?;
+        ensure!(git(&tree, &["status", "--porcelain", "--untracked-files=no"])?.is_empty());
+
+        let error = lab.refuse(&identity, T0, &[])?;
+        let shown = format!("a {operation} in progress");
+        check_parts(&error, &[&shown, "--allow-dirty"])?;
+        check_ok(&lab.finish(&identity, T0, &["--allow-dirty"])?)?;
+        ensure!(lab.payload("task_finished")?["operation"] == operation);
+    }
+    Ok(())
+}
+
+// @spec WCTL-HAND-001
+#[test]
 fn a_checkout_that_is_not_on_the_tasks_branch_cannot_be_overridden() -> Result<()> {
     let (lab, identity) = Lab::claimed()?;
     let tree = lab.tree();
@@ -379,7 +416,12 @@ fn a_removed_checkout_has_nothing_uncommitted() -> Result<()> {
             fs::remove_file(tree.join(".worktree-lease.json"))?;
             git(&lab.repo, &["worktree", "remove", &tree.to_string_lossy()])?;
         }
-        check_ok(&lab.finish(&identity, T0, &[])?)?;
+        // Git cannot tell a deleted folder from one that somebody moved, so the holder hears of it.
+        let text = check_ok(&lab.finish(&identity, T0, &[])?)?;
+        ensure!(
+            text.contains("`../wt-demo-1` is gone") == registered,
+            "{text}"
+        );
     }
     Ok(())
 }
@@ -412,6 +454,49 @@ fn a_checkout_that_is_only_out_of_reach_is_not_taken_for_a_removed_one() -> Resu
     lab.refuse(&identity, T0, &["--allow-dirty"])?;
     fs::rename(lab.root.join("unplugged"), lab.root.join("drive"))?;
     check_ok(&lab.finish(&identity, T0, &[])?)?;
+    Ok(())
+}
+
+// @spec WCTL-HAND-001
+#[test]
+fn a_moved_checkout_is_recognized_without_its_branch() -> Result<()> {
+    for case in ["rebase", "no lease file", "repaired"] {
+        let (lab, identity) = Lab::claimed()?;
+        let tree = lab.tree();
+        commit(&tree, "demo/greeting.txt", "ours\n")?;
+        if case == "rebase" {
+            commit(&lab.repo, "demo/greeting.txt", "theirs\n")?;
+            let out = command::at(Some(&tree), "git")
+                .args(["rebase", "main"])
+                .output()?;
+            ensure!(!out.status.success(), "{out:?}");
+        } else {
+            git(&tree, &["checkout", "-q", "--detach"])?;
+        }
+        write(&tree, "demo/forgotten.txt", "forgotten\n")?;
+        let moved = lab.root.join("moved");
+        fs::rename(&tree, &moved)?;
+        match case {
+            "no lease file" => fs::remove_file(moved.join(".worktree-lease.json"))?,
+            // Git knows the new place now, but the ledger does not.
+            "repaired" => drop(git(&moved, &["worktree", "repair"])?),
+            _ => {}
+        }
+        let options = ["--allow-dirty", "--allow-empty"];
+        let error = error_of(&Lab::finish_in(&moved, &identity, T0, &options)?)
+            .with_context(|| case.to_owned())?;
+        check_parts(&error, &["`../wt-demo-1`", "git worktree repair"])?;
+        ensure!(lab.state("DEMO-1")? == "claimed");
+
+        // The advice works, and the forgotten file is seen again.
+        fs::rename(&moved, &tree)?;
+        git(&tree, &["worktree", "repair"])?;
+        if case != "rebase" {
+            git(&tree, &["checkout", "-q", "task/demo-1"])?;
+        }
+        let error = lab.refuse(&identity, T0, &[])?;
+        check_parts(&error, &["demo/forgotten.txt"])?;
+    }
     Ok(())
 }
 
@@ -503,6 +588,31 @@ fn an_expired_claim_finishes_only_if_nothing_blocks_it() -> Result<()> {
     // Nobody took the task over and the other lease has expired as well.
     check_ok(&lab.finish(&identity, 2 * LATER - T0, &[])?)?;
     ensure!(lab.state("DEMO-1")? == "in_review");
+    Ok(())
+}
+
+// @spec WCTL-HAND-003
+#[test]
+fn a_claim_during_the_inspection_stops_an_expired_finish() -> Result<()> {
+    let (lab, identity) = Lab::claimed()?;
+    let tree = lab.tree();
+    commit(&tree, ".gitattributes", "demo/greeting.txt filter=race\n")?;
+    lab.add("DEMO-2", "demo/greeting.txt")?;
+    // Git runs this filter while `finish` inspects the checkout, because the file looks touched.
+    // Nothing blocked DEMO-1 before that, so only a decision inside the transaction can refuse.
+    let script = format!(
+        "cat; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX; cd '{}' && '{}' claim DEMO-2 --agent agent-b >/dev/null 2>&1",
+        lab.repo.display(),
+        Path::new(WORKCTL).display()
+    )
+    .replace('\\', "/");
+    git(&tree, &["config", "filter.race.clean", &script])?;
+    write(&tree, "demo/greeting.txt", "hello\n")?;
+    ensure!(lab.state("DEMO-2")? == "ready");
+
+    let error = error_of(&lab.finish(&identity, LATER, &[])?)?;
+    check_parts(&error, &["expired", "[scope] DEMO-2", "agent-b"])?;
+    ensure!(lab.state("DEMO-1")? == "claimed" && lab.state("DEMO-2")? == "claimed");
     Ok(())
 }
 

@@ -250,6 +250,9 @@ fn an_older_ledger_is_read_as_it_is_and_upgraded_by_the_first_write() -> Result<
     bench.add("T-1")?;
     bench.make_old()?;
     let before = bench.bytes()?;
+    // Four commands that only read are missing here, because they still open the ledger with
+    // `open_ledger` and so upgrade it: `status`, `context`, `integrate status` and `verify-write`.
+    // Add each one when its module calls `read_ledger`.
     for args in [
         &["ready", "--all"][..],
         &["explain", "T-1"],
@@ -257,6 +260,7 @@ fn an_older_ledger_is_read_as_it_is_and_upgraded_by_the_first_write() -> Result<
         &["doctor"],
         &["timeline"],
         &["config"],
+        &["trust"],
         &["gc-worktrees"],
         &["recover", "T-1"],
     ] {
