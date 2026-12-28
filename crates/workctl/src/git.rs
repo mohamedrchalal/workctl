@@ -146,18 +146,17 @@ pub fn current_branch() -> Result<String> {
     run_git(None, &["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
-/// Lists staged file paths (or working-tree changed files if `staged` is false), exactly as Git
-/// reports them. A scope is compared with the literal path. Renames are reported as a removal plus an
-/// addition, and every change type counts.
+/// Lists staged file paths, exactly as Git reports them. A scope is compared with the literal path.
+/// Renames are reported as a removal plus an addition, and every change type counts.
 // @spec WCTL-SCOPE-002, WCTL-SCOPE-003
-pub fn changed_files(staged: bool) -> Result<Vec<String>> {
-    list_changed(if staged { &["--cached"] } else { &[] })
+pub fn staged_files() -> Result<Vec<String>> {
+    list_staged(&[])
 }
 
 /// Lists the paths whose staged version differs from `commit`.
 // @spec WCTL-SCOPE-002
 pub fn staged_against(commit: &str) -> Result<Vec<String>> {
-    list_changed(&["--cached", commit, "--"])
+    list_staged(&[commit, "--"])
 }
 
 /// Returns the commit that a merge in progress brings in. Git can merge several at once. Then no
@@ -182,9 +181,10 @@ pub fn merge_head() -> Result<Option<String>> {
 
 /// Settings of the repository can hide submodules or everything outside the current folder, so both
 /// are asked for.
-fn list_changed(what: &[&str]) -> Result<Vec<String>> {
+fn list_staged(against: &[&str]) -> Result<Vec<String>> {
     let mut args = vec![
         "diff",
+        "--cached",
         "--name-only",
         "--no-renames",
         "--no-ext-diff",
@@ -192,7 +192,7 @@ fn list_changed(what: &[&str]) -> Result<Vec<String>> {
         "--ignore-submodules=none",
         "-z",
     ];
-    args.extend_from_slice(what);
+    args.extend_from_slice(against);
     let output = git_output(None, &args)?;
     checked_git_output(&output, &args)?;
     output

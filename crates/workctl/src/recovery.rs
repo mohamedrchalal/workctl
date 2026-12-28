@@ -235,24 +235,24 @@ fn suggest(
             command: argv(&["workctl", "config"]),
         };
     }
-    if let ([ReadinessBlocker::Recovery { .. }], Some(_)) =
+    if let ([ReadinessBlocker::Recovery { .. }], Some(found)) =
         (verdict.blockers.as_slice(), &checkout.unrecorded)
     {
         // The task's own checkout would go to the same place, and a renamed branch stays in it.
-        let otherwise = checkout.observed_path.as_ref().map_or_else(
-            || "rename the branch".to_owned(),
-            |path| {
+        let place = checkout
+            .observed_path
+            .as_ref()
+            .map_or_else(String::new, |path| {
                 format!(
-                    "rename the branch and move or remove its checkout at `{}`, which is in the way as well",
+                    " and move or remove its checkout at `{}`, which is in the way as well",
                     path.display()
                 )
-            },
-        );
+            });
         return SuggestedAction {
             code: "adopt_branch",
             detail: format!(
-                "Look at the commits on `{}` first. If they belong to this task, claim it with them. If not, {otherwise}.",
-                checkout.expected_branch
+                "Look at the commits on `{0}` first. If they belong to this task, claim it with them. If not, rename `{0}`{place}.",
+                found.branch
             ),
             command: argv(&[
                 "workctl",

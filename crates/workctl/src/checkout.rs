@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -146,6 +146,9 @@ pub enum LeaseFile {
 /// them part of the submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrecordedCommits {
+    /// The branch as Git spells it, which can differ from the task's name for it in letter case. Git
+    /// finds a branch that it keeps in a list only by this name.
+    pub branch: String,
     /// Branch or revision that lacks them.
     pub base: String,
     /// Their object IDs, newest first.
@@ -529,10 +532,13 @@ impl RepoLayout {
             .find(|root| belongs(root))
     }
 
-    /// Formats `path` relative to the primary checkout when it is a sibling or inside it.
+    /// Formats `path` relative to the primary checkout when it is a sibling or inside it. The
+    /// primary checkout itself is `.`.
     #[must_use]
     pub fn display(&self, path: &Path) -> String {
-        let shown = if let Ok(inside) = path.strip_prefix(&self.primary_root) {
+        let shown = if path == self.primary_root {
+            PathBuf::from(".")
+        } else if let Ok(inside) = path.strip_prefix(&self.primary_root) {
             inside.to_path_buf()
         } else if let Some(beside) = self
             .primary_root
@@ -568,7 +574,8 @@ impl RepoLayout {
         match self.unrecorded_commits(&branch) {
             Ok(found) => checkout.unrecorded = found,
             Err(error) if checkout.status != CheckoutStatus::Unsafe => {
-                let detail = format!("the commits on `{branch}` cannot be listed: {error:#}");
+                let detail =
+                    format!("the commits on the task's branch cannot be listed: {error:#}");
                 return checkout.refuse(Problem::new("unreadable_branch", detail));
             }
             Err(_) => {}
@@ -590,16 +597,17 @@ impl RepoLayout {
         if !self.task_branches.contains(&without_case(&full)) {
             return Ok(None);
         }
-        let Some(tip) = self.tip_in_any_case(&full)? else {
+        let base = rules.base();
+        let Some((stored, tip)) = self.find_in_any_case(&full, &base)? else {
             return Ok(None);
         };
-        let base = rules.base();
         let found = run_git(
             Some(&self.start),
             &["rev-list", "--date-order", &tip, "--not", &base, "--"],
         )?;
         let ids: Vec<String> = found.lines().map(str::to_owned).collect();
         Ok((!ids.is_empty()).then(|| UnrecordedCommits {
+            branch: short_name(&stored).to_owned(),
             base: if rules.commit.is_some() {
                 rules.target.branch.clone()
             } else {
@@ -609,27 +617,65 @@ impl RepoLayout {
         }))
     }
 
-    /// Returns the commit of a branch, also if only a branch in other letter case is there that would
-    /// share its file. Creating the branch would hide the commits of the other one.
+    /// Returns the full name that Git has for a branch, and its commit. A branch in other letter case
+    /// that would share its file counts, because creating the branch would hide the commits of the
+    /// other one.
+    ///
+    /// All spellings are listed first: Git answers for the exact name even if its list has another
+    /// one with other commits. That is refused only if commits would be hidden, which neither the
+    /// target nor the branch that a claim continues has. A claim itself leaves two spellings when it
+    /// creates its branch beside one from the list, and may be interrupted then.
     // @spec WCTL-LEASE-007
-    fn tip_in_any_case(&self, full: &str) -> Result<Option<String>> {
-        let tip = find_commit(&self.common_dir, full)?;
-        if tip.is_some() || !branch_files_ignore_case(&self.common_dir)? {
-            return Ok(tip);
+    fn find_in_any_case(&self, full: &str, base: &str) -> Result<Option<(String, String)>> {
+        let opened = find_commit(&self.common_dir, full)?;
+        if !branch_files_ignore_case(&self.common_dir)? {
+            return Ok(opened.map(|tip| (full.to_owned(), tip)));
         }
-        let stored = list_branches(&self.common_dir)?;
-        let mut similar = stored
+        let args = [
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/heads/",
+        ];
+        let stored = run_git(Some(&self.common_dir), &args)?;
+        let mut similar: Vec<(&str, &str)> = stored
             .lines()
-            .filter(|name| without_case(name) == without_case(full));
-        let Some(name) = similar.next() else {
-            return Ok(None);
+            .filter_map(|line| line.split_once(' '))
+            .filter(|(_, name)| without_case(name) == without_case(full))
+            .collect();
+        // What the name leads to comes first. A claim continues that and nothing else.
+        similar.sort_by_key(|(tip, name)| (opened.as_deref() != Some(*tip), *name != full));
+        let usable = match &opened {
+            Some(tip) => {
+                ensure!(
+                    similar.first().is_some_and(|(first, _)| first == tip),
+                    "`{}` changed while it was being read; try again",
+                    short_name(full)
+                );
+                1
+            }
+            None => similar.len(),
         };
-        if let Some(other) = similar.next() {
-            bail!(
-                "`{name}` and `{other}` would be the same branch on this disk; rename one of them"
-            );
+        for (tip, name) in similar.iter().take(usable) {
+            if !self.hides_commits(&similar, tip, base)? {
+                return Ok(Some(((*name).to_owned(), (*tip).to_owned())));
+            }
         }
-        find_commit(&self.common_dir, name)
+        ensure!(similar.is_empty(), "{}", explain_mix_up(&similar, full));
+        Ok(None)
+    }
+
+    /// Returns `true` if a branch in `similar` has commits that neither `kept` nor `base` has.
+    // @spec WCTL-LEASE-007
+    fn hides_commits(&self, similar: &[(&str, &str)], kept: &str, base: &str) -> Result<bool> {
+        let others = similar.iter().map(|(tip, _)| *tip);
+        let others: Vec<&str> = others.filter(|tip| *tip != kept).collect();
+        if others.is_empty() {
+            return Ok(false);
+        }
+        let mut args = vec!["rev-list", "--max-count=1"];
+        args.extend(others);
+        args.extend(["--not", base, kept, "--"]);
+        Ok(!run_git(Some(&self.start), &args)?.is_empty())
     }
 
     /// Lists the newest commits for a refusal. Subjects are other people's text, so they are cut
@@ -795,11 +841,10 @@ impl RepoLayout {
         let spelled = if held == checkout.expected_branch {
             String::new()
         } else {
-            format!(" as `{held}`, which is the same branch on this disk")
+            format!(", the same as `{}` on this disk,", checkout.expected_branch)
         };
         let detail = format!(
-            "branch `{}` is checked out at `{}`{spelled}, expected `{}`",
-            checkout.expected_branch,
+            "branch `{held}`{spelled} is checked out at `{}`, expected `{}`",
             self.display(&entry.path),
             self.display(path)
         );
@@ -900,6 +945,33 @@ fn list_task_branches(cwd: &Path) -> Result<BTreeSet<String>> {
 fn list_branches(cwd: &Path) -> Result<String> {
     let args = ["for-each-ref", "--format=%(refname)", "refs/heads/"];
     run_git(Some(cwd), &args)
+}
+
+/// Shortens the full name of a branch to the one that people use.
+fn short_name(full: &str) -> &str {
+    full.strip_prefix("refs/heads/").unwrap_or(full)
+}
+
+/// Says how to untangle branches that share a file. Git can take one for the other there: renaming
+/// or deleting the one in its list also moves the file of the other, and the commits that nobody
+/// named are lost. So each gets a new name by its commit first. The branch that Git opens leads the
+/// list, because then it can delete both.
+// @spec WCTL-LEASE-007
+fn explain_mix_up(similar: &[(&str, &str)], full: &str) -> String {
+    let each = |show: &dyn Fn(usize, &str, &str) -> String| {
+        let shown = similar.iter().enumerate();
+        let shown: Vec<String> = shown
+            .map(|(at, (tip, name))| show(at + 1, tip, short_name(name)))
+            .collect();
+        shown.join(" and ")
+    };
+    format!(
+        "{} would be the same branch on this disk, and one has commits that the other lacks. Do not rename or delete them yet, because that can lose commits. First keep the commits under new names: {}. Then move or remove the checkout that has an old name, if there is one, and delete the old names one at a time: {}. If one was the work for this task, `git branch -m <NEW-NAME> {}` gives it back",
+        each(&|_, tip, name| format!("`{name}` ({tip})")),
+        each(&|at, tip, _| format!("`git branch <NEW-NAME-{at}> {tip}`")),
+        each(&|_, _, name| format!("`git branch -D {name}`")),
+        short_name(full)
+    )
 }
 
 /// Makes names equal that a file system without letter case could take for the same one. Going

@@ -7,10 +7,10 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 
 use crate::config::{CONFIG_FILE, Checks, show_command};
-use crate::db::{open_db_readonly, open_ledger};
+use crate::db::{begin, open_db_readonly, open_ledger};
 use crate::git::{git_common_dir, hash_bytes, repo_root};
 use crate::output::{self, say};
 use crate::rules::{self, Rules, setting, store_setting};
@@ -141,7 +141,7 @@ pub fn show(conn: Option<&Connection>, root: &Path, rules: &Rules) -> Result<Str
 /// Approves the commands in force if they are still the ones behind `expected`.
 // @spec WCTL-TRUST-002, WCTL-TRUST-003
 pub fn accept(conn: &mut Connection, root: &Path, expected: &str) -> Result<usize> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let rules = rules::load(Some(&tx), root)?;
     let Checks::Repository(commands) = &rules.config.checks else {
         bail!("this repository supplies no commands, so there is nothing to approve");
@@ -178,4 +178,37 @@ pub fn run(args: &TrustArgs) -> Result<()> {
         output::report(&show(conn.as_ref(), &root, &rules)?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use anyhow::Context;
+
+    use super::*;
+    use crate::db::open_db;
+
+    // @spec WCTL-TRUST-002, WCTL-INT-012
+    #[test]
+    fn an_approval_explains_that_another_command_is_writing() -> Result<()> {
+        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
+        let name = format!("workctl-trust-{}-{stamp}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir)?;
+        let refusal = accept_while_locked(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let refusal = refusal?.context("the approval did not wait for the other transaction")?;
+        assert!(refusal.contains("still writing"), "{refusal}");
+        Ok(())
+    }
+
+    fn accept_while_locked(dir: &Path) -> Result<Option<String>> {
+        let mut writer = open_db(dir)?;
+        let mut waiting = open_db(dir)?;
+        waiting.busy_timeout(Duration::ZERO)?;
+        let _held = begin(&mut writer)?;
+        let refused = accept(&mut waiting, dir, "digest").err();
+        Ok(refused.map(|error| error.to_string()))
+    }
 }

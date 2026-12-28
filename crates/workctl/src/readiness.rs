@@ -404,6 +404,18 @@ fn active_holder_for_task<'a>(
     })
 }
 
+/// Returns the review of `task` that somebody is working on at `now`.
+// @spec WCTL-INT-008
+pub fn find_live_review(
+    conn: &Connection,
+    task: &TaskRecord,
+    now: i64,
+) -> Result<Option<OpenIntegrationLease>> {
+    let open = load_open_integration_leases(conn)?;
+    let by_task = open.iter().map(|il| (il.task_id.as_str(), il)).collect();
+    Ok(live_integration_for_task(task, &by_task, now).cloned())
+}
+
 pub(crate) fn live_integration_for_task<'a>(
     task: &TaskRecord,
     open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
@@ -568,13 +580,21 @@ fn build_branch_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
         .map_or_else(String::new, |path| {
             format!(" and is checked out at `{}`", path.display())
         });
+    let alias = if found.branch == checkout.expected_branch {
+        String::new()
+    } else {
+        format!(
+            "is the same as `{}` on this disk and ",
+            checkout.expected_branch
+        )
+    };
     Some(ReadinessBlocker::Recovery {
         code: UNRECORDED_BRANCH.to_owned(),
         resumable: false,
         changes: checkout.changes,
         detail: format!(
-            "the ledger has no record of branch `{}`, which has {}{place}",
-            checkout.expected_branch,
+            "the ledger has no record of branch `{}`, which {alias}has {}{place}",
+            found.branch,
             found.describe()
         ),
     })
@@ -852,7 +872,7 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             agent.as_deref().unwrap_or("-")
         ),
         ReadinessBlocker::Recovery { code, detail, .. } if code == UNRECORDED_BRANCH => format!(
-            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed. If they belong to this task, claim it with `--adopt-branch` and they become part of the submission. If not, rename the branch, and also move or remove the checkout that has it, if there is one",
+            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed",
             eval.id
         ),
         ReadinessBlocker::Recovery { detail, .. } => format!(
