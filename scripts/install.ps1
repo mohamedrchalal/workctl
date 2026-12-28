@@ -43,8 +43,67 @@ function Install-Workctl {
         if (-not (Test-Run 'gh' $arguments)) { throw "workctl installer: could not download $Asset" }
     }
 
+    # The PATH of the user or of the system (machine), as it is stored. Tests name a folder with two
+    # files instead of the registry.
+    function Get-StoredPath([string]$Owner) {
+        if ($env:WORKCTL_INSTALLER_PATHS) {
+            $file = Join-Path $env:WORKCTL_INSTALLER_PATHS $Owner
+            if (Test-Path -LiteralPath $file) { return [IO.File]::ReadAllText($file) }
+            return ''
+        }
+        $key = if ($Owner -eq 'user') {
+            [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
+        } else {
+            [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment')
+        }
+        if (-not $key) { return '' }
+        # Not expanded, so that entries such as %USERPROFILE%\bin stay as they are.
+        try { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }
+        finally { $key.Close() }
+    }
+
+    function Set-StoredUserPath([string]$Value) {
+        if ($env:WORKCTL_INSTALLER_PATHS) {
+            [IO.File]::WriteAllText((Join-Path $env:WORKCTL_INSTALLER_PATHS 'user'), $Value)
+            return
+        }
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        try {
+            $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { 'ExpandString' }
+            $key.SetValue('Path', $Value, $kind)
+        }
+        finally { $key.Close() }
+        # Setting any variable this way tells running programs that the environment changed.
+        [Environment]::SetEnvironmentVariable('WORKCTL_INSTALLER', $null, 'User')
+    }
+
+    # The registry belongs to the account, whatever USERPROFILE says. With another home directory,
+    # as in a test, the installation is not the account's and must not end up in its PATH.
+    function Test-OwnHome {
+        if ($env:WORKCTL_INSTALLER_PATHS) { return $true }
+        "$env:USERPROFILE".TrimEnd('\') -eq [Environment]::GetFolderPath('UserProfile').TrimEnd('\')
+    }
+
+    function Get-Folder([string]$Entry) {
+        [Environment]::ExpandEnvironmentVariables($Entry.Trim().Trim('"')).Replace('/', '\').TrimEnd('\')
+    }
+
+    # The first workctl in each folder of a PATH, in order.
+    function Find-Copy([string]$Paths) {
+        $endings = @("$env:PATHEXT" -split ';' | Where-Object { $_ }) + '.ps1'
+        foreach ($entry in ($Paths -split ';')) {
+            $folder = Get-Folder $entry
+            if (-not $folder) { continue }
+            foreach ($ending in $endings) {
+                $file = "$folder\workctl$ending"
+                if ([IO.File]::Exists($file)) { $file; break }
+            }
+        }
+    }
+
     $home_ = if ($env:WORKCTL_HOME) { $env:WORKCTL_HOME } else { Join-Path $env:USERPROFILE '.workctl' }
-    $bin = Join-Path $home_ 'bin'
+    # A complete path, because it goes into PATH.
+    $bin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $home_ 'bin'))
     $target = Join-Path $bin 'workctl.exe'
     if (Test-Path -LiteralPath $target) {
         throw "workctl installer: $target exists already; use 'workctl update', or 'workctl update --to <VERSION>'"
@@ -84,25 +143,36 @@ function Install-Workctl {
     }
     Write-Output "Installed workctl $version in $bin"
 
-    if (($env:Path -split ';') -contains $bin) { return }
-    if ($env:WORKCTL_NO_MODIFY_PATH) {
-        Write-Output "Add $bin to your PATH to use it."
-        return
-    }
-    # Read and written through the registry, so that entries such as %USERPROFILE%\bin stay as they are.
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    try {
-        $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
-        if (($path -split ';') -notcontains $bin) {
-            $joined = (@($path.TrimEnd(';'), $bin) | Where-Object { $_ }) -join ';'
-            $key.SetValue('Path', $joined, 'ExpandString')
-            # Setting any variable this way tells running programs that the environment changed.
-            [Environment]::SetEnvironmentVariable('WORKCTL_INSTALLER', $null, 'User')
+    if (-not $env:WORKCTL_NO_MODIFY_PATH -and (Test-OwnHome)) {
+        $path = Get-StoredPath 'user'
+        $entries = @($path -split ';')
+        # First, so that a copy from Cargo or another tool does not run in its place.
+        if ((Get-Folder $entries[0]) -ne $bin) {
+            $rest = @($entries | Where-Object { (Get-Folder $_) -ne $bin })
+            $verb = if ($rest.Count -lt $entries.Count) { 'Moved' } else { 'Added' }
+            Set-StoredUserPath $(if ($path) { (@($bin) + $rest) -join ';' } else { $bin })
+            Write-Output "$verb $bin to the front of your user PATH."
         }
+        # For the rest of this session, if the script runs in it.
+        if (@(Find-Copy $env:Path)[0] -ne $target) { $env:Path = "$bin;$env:Path" }
     }
-    finally { $key.Close() }
-    $env:Path = "$env:Path;$bin"
-    Write-Output "Added $bin to your user PATH. It works here now, and in terminals you open from now on."
+
+    # A new terminal gets the system's PATH first and then the user's.
+    $stored = (Get-StoredPath 'machine') + ';' + (Get-StoredPath 'user')
+    $named = @($target)
+    foreach ($copy in (Find-Copy "$stored;$env:Path")) {
+        if ($named -contains $copy) { continue }
+        $named += $copy
+        Write-Output "Another workctl is on your PATH: $copy"
+    }
+    $first = @(Find-Copy $stored)[0]
+    if (-not $first) {
+        Write-Output "Add $bin to your PATH to use it."
+    } elseif ($first -eq $target) {
+        Write-Output "A new terminal will run $first"
+    } else {
+        Write-Output "A new terminal will run $first, not the copy that was just installed. Remove that one, or put $bin before its folder on your PATH. The system's PATH comes before yours."
+    }
 }
 
 Install-Workctl
