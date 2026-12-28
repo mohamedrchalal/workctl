@@ -6,16 +6,16 @@
 
 1. **Choose a license** and add its text. `Cargo.toml` says `MIT OR Apache-2.0`, but the repository has no license file and the README says it is undecided. The licenses of the bundled Rust crates should be shipped too. Those of the dashboard fonts already are.
 2. **Decide who should be able to download.** While the repository is private, installing takes access and a GitHub login.
-3. **Get CI green on Linux and macOS.** workctl has only ever run on Windows. See the [portability plan](portability-test-plan.md).
+3. **Get CI green on Linux and macOS.** The workflows have never run. workctl has been tested on Windows, and on Linux only in a local container on x86_64. It has never been compiled or run on macOS or on arm64. See the [portability plan](portability-test-plan.md).
 4. In the repository settings, turn on **release immutability**, so that a published tag or file cannot be replaced, and protect `main` and `v*` tags. Not every plan offers these for private repositories.
 5. Check your Actions budget. Private repositories pay for minutes beyond the included ones, and macOS and Windows cost more than Linux.
-6. **Decide about a signing key**, described in the next section. You can publish without one, but automatic updates stay off until there is one.
+6. **Decide about a signing key**, described in the next section. You can publish without one. Then nobody can have automatic updates, and a manual update shows only that the download is not damaged, not who made it.
 
-The first release is 0.2.0. Every build before it calls itself 0.1.0.
+The first release is 0.2.0. Every build before it calls itself 0.1.0. Those builds do not know the number of the ledger format and can write to a ledger that 0.2.0 has upgraded, so ask people to replace them.
 
 ## The signing key
 
-The checksums in a release come from the same place as its binaries. Somebody who takes over the GitHub account can replace both. A [minisign](https://jedisct1.github.io/minisign/) signature of `SHA256SUMS` closes that gap, because the key for it is never on GitHub. `crates/workctl/release-key.pub` holds the public half and is compiled into the binary. The file is empty until the owner creates a key.
+The checksums in a release come from the same place as its binaries. Somebody who takes over the GitHub account can replace both. A [minisign](https://jedisct1.github.io/minisign/) signature of `SHA256SUMS` closes that gap, because the key for it is never on GitHub. `crates/workctl/release-key.pub` holds the public half and is compiled into the binary. **The file is empty today.** Until the owner has created a key and made a release with it, `workctl update` says that it checked for damage only, `update --auto on` is refused, and no copy updates by itself.
 
 Only the owner creates the key:
 
@@ -27,7 +27,7 @@ Only the owner creates the key:
 2. Keep `workctl.key` off GitHub: not in a repository, not as an Actions secret, not in a workflow. Whoever can read it there can sign as you, and the signature proves nothing. Keep a copy offline, and the password somewhere else.
 3. Replace the content of `crates/workctl/release-key.pub` with that of `workctl.pub`, both lines. Commit it, and make the next release with it. `cargo test` fails if the key is damaged.
 
-From that release on, installed copies refuse a release without a valid signature, so every later release must be signed. Copies from before still update without one.
+From that release on, installed copies refuse a release without a valid signature, so every later release must be signed. Copies from before still update without one. They cannot check the release that brings the key either, so people who want to be sure check that one [by hand](installing.md#what-the-checks-prove).
 
 ## Every release
 
@@ -51,7 +51,7 @@ From that release on, installed copies refuse a release without a valid signatur
    ```
 
    Keep `-x`: updates look for exactly this name, and newer versions of minisign choose another one for some keys. One signature is enough, because `SHA256SUMS` lists every other file.
-7. Publish the draft as the latest release. From then on, automatic updates pick it up.
+7. Publish the draft as the latest release. From then on, `workctl update` finds it. Copies with a signing key and automatic updates install it by themselves, if it is of the same series.
 
 Your signature says that you approve these files. It does not say that GitHub built them from the tagged commit. In a public repository, check that with `gh attestation verify <FILE> --repo mohamedrchalal/workctl` before you sign.
 
@@ -73,4 +73,4 @@ Copies that skipped the version from step 2 refuse everything after it, and do n
 
 ## If a release is bad
 
-Publish a fixed version with a higher number. Users can go back at once with `workctl update --rollback`, and stay there until they unpin. To stop new downloads in the meantime, mark an older release as the latest. That does not move anyone back.
+Publish a fixed version with a higher number. Users can go back at once with `workctl update --rollback`, and stay there until they unpin. If the bad version raised the ledger format, the version before refuses every ledger that it has upgraded, so in that case the fix has to come forward. To stop new downloads in the meantime, mark an older release as the latest. That does not move anyone back.

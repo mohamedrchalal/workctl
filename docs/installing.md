@@ -4,7 +4,9 @@
 
 ## Install
 
-The installer downloads the binary for your system, checks it against the release's `SHA256SUMS`, starts it once, and puts it in `~/.workctl/bin`. It adds that directory to your `PATH`. You need neither Rust nor a compiler.
+The installer downloads the binary for your system, checks it against the release's `SHA256SUMS`, starts it once, and puts it in `~/.workctl/bin`. You need neither Rust nor a compiler.
+
+It puts that directory at the front of your `PATH`, so that a copy from Cargo or another tool does not run in its place. On Windows it changes the `PATH` of your user account; the one of the system still comes first. On Linux and macOS it adds a line to the profile that your shell already reads. Then it names every other `workctl` that it finds on your `PATH`, and says which one a new terminal will run. It does not replace an installed copy: that is what `workctl update` is for.
 
 | System | Binary |
 | --- | --- |
@@ -45,26 +47,38 @@ workctl update                 # install the latest version
 workctl update --to 0.2.1      # install this version and stay on it
 workctl update --rollback      # go back to the version before, and stay on it
 workctl update --unpin         # stop staying on one version
-workctl update --auto on       # update by itself; off by default, and only with a signing key
+workctl update --auto on       # update by itself; off by default, and refused without a signing key
 ```
 
 A new binary replaces the old one only if its checksum matches, it starts, and it names the expected version. A copy that was built with a signing key also requires a valid signature. Otherwise nothing changes. The old one stays beside it as `workctl-previous`. If a new version does not even start, run `~/.workctl/bin/workctl-previous update --rollback`.
 
-**Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference and can damage them.
+**Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference: it can open a newer ledger and damage it. Expect that of every copy that calls itself 0.1.0, and do not use one in a clone where a newer one has worked.
 
-**Automatic updates** happen between tasks, after `init` or `finish`, at most once a day. They need a copy that can check who signed a release. Copies without a signing key refuse `--auto on`, and that is every copy until the project has a key. An automatic update ends within 30 seconds: after 20 it stops waiting, and uses the rest to end the programs it started. If that is not enough, the installed version stays, and the next attempt is a day later. They stay within a series: from 0.2.1 to 0.2.9 but not to 0.3.0, and from 1.2 to 1.9 but not to 2.0. A new series may change the ledger, and old and new binaries must not share one, so you choose that moment yourself. A failed update prints a note and does not affect your command.
+**Automatic updates do not work yet.** They need releases that are signed, and a copy that was built with the public key to check them. The project has no key so far: `crates/workctl/release-key.pub` is empty, every copy refuses `--auto on`, and a copy in which it was already on installs nothing and says so once a day. The owner has to [create a key and make a release with it](releasing.md#the-signing-key) first.
+
+With a key, they happen between tasks, after `init` or `finish`, at most once a day. An automatic update ends within 30 seconds: after 20 it stops waiting, and uses the rest to end the programs it started. If that is not enough, the installed version stays, and the next attempt is a day later. While you stay on one version, there are none. They stay within a series: from 0.2.1 to 0.2.9 but not to 0.3.0, and from 1.2 to 1.9 but not to 2.0. A new series may change the ledger, and old and new binaries must not share one, so you choose that moment yourself. A failed update prints a note and does not affect your command.
 
 A copy that you built or installed another way never updates itself.
 
 ### If something went wrong
 
-**An update was interrupted.** The next `workctl update` command of any kind repairs it and says what it did. On Windows, `workctl` can be missing after an interruption. Then start the repair from the previous copy:
+**An update was interrupted.** The next `workctl update` command of any kind repairs it, and says what it did and which version `workctl` is now. `workctl update --check` does that and installs nothing. On Windows, `workctl` can be missing after an interruption. Then start the repair from the previous copy:
 
 ```powershell
 & "$HOME\.workctl\bin\workctl-previous.exe" update --check
 ```
 
-If the repair undoes an update, `--rollback` stops there instead of going back one more version. It also stops if the interrupted command had already put the previous version back, because that can have been the same rollback. The message says which version `workctl` is now. Run `--rollback` again if you want the other one, or `workctl update --to <VERSION>` to stay on this one.
+workctl notes in `update.json` what it is about to install, so it knows afterwards how the change ended:
+
+| Interrupted | What to do |
+| --- | --- |
+| `workctl update` | Run it again. |
+| `update --to` or `--rollback` | Run the same command again. If the version was already in place, that confirms it, and `workctl` stays on it. It never goes back a second step. |
+| You changed your mind | `workctl update --unpin`, or `--to` another version. |
+
+`--rollback` after an interrupted `update` or `--to` that did not happen changes nothing and fails, because `workctl` still is the version from before. The message names it. Run `--rollback` again if you want the one before that. After `--unpin`, or after another version was installed, a `--rollback` always counts as a new one.
+
+Only if a version from before these notes was interrupted, workctl may be unable to tell a rollback from an update. `--rollback` then stops and names both ways on.
 
 **`update.json` is damaged.** The message names the file and the problem. Correct it, or replace its content with `{}`, which means no pin and no automatic updates. You can also delete `workctl` from the directory and run the installer again. Everything except `workctl update` works in the meantime.
 
@@ -78,7 +92,7 @@ If the repair undoes an update, `--rollback` stops there instead of going back o
 | Signature | `workctl update`, in copies built with a signing key | The owner approved the release, with a key that is not on GitHub. |
 | Build attestation, only if the repository is public | you, with `gh attestation verify <FILE> --repo mohamedrchalal/workctl` | GitHub built the file from this repository. |
 
-**There is no signing key yet.** Until there is one, `workctl update` checks for damage only, and says so. `workctl update --check` shows whether your copy has a key and whether the latest release is signed.
+**There is no signing key yet.** Until there is one, `workctl update` checks for damage only, and says so. `workctl update --check` shows whether your copy has a key and, if it has one, whether the signature of the latest release is valid.
 
 **The installers never check a signature.** A shell has no means to do that without another program, so the first installation relies on GitHub and the checksum. Once releases are signed, you can check the first one yourself with [minisign](https://jedisct1.github.io/minisign/), before you run anything. Take `release-key.pub` from a place you trust, such as a checkout you already have, and not from the release:
 
@@ -93,4 +107,4 @@ The binaries are not signed for Windows or notarized for macOS.
 
 ## Uninstall
 
-Delete `~/.workctl` and remove `~/.workctl/bin` from your `PATH`. Ledgers stay in each repository's Git directory.
+Delete `~/.workctl` and remove `~/.workctl/bin` from your `PATH`. Ledgers stay in each repository's Git directory. So does a commit hook from `workctl init --hook`. Without any workctl it still refuses commits in task checkouts, and lets all others pass with a note. To remove it, delete the `pre-commit` file that the note names.
