@@ -171,16 +171,24 @@ impl Desk {
     /// Claims a task for `ada`, lets `edit` change its checkout, commits that and submits it.
     fn submit(&self, id: &str, edit: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
         let shown = ok(workctl(&self.repo, &["claim", id, "--agent", "ada"]))?;
-        let tree = self.root.join(format!("wt-{}", id.to_lowercase()));
+        let tree = self.checkout(id);
         edit(&tree)?;
+        self.finish(id, "ada", &identity_in(&shown, "WORKCTL_CLAIM")?)?;
+        Ok(tree)
+    }
+
+    fn checkout(&self, id: &str) -> PathBuf {
+        self.root.join(format!("wt-{}", id.to_lowercase()))
+    }
+
+    /// Commits everything in the checkout of a claimed task and submits it.
+    fn finish(&self, id: &str, agent: &str, claim: &str) -> Result<()> {
+        let tree = self.checkout(id);
         git(&tree, &["add", "-A"])?;
         git(&tree, &["commit", "-qm", id])?;
-        let mut finish = workctl(&self.repo, &["finish", id, "--agent", "ada"]);
-        finish
-            .args(["--summary", "done", "--claim"])
-            .arg(identity_in(&shown, "WORKCTL_CLAIM")?);
-        ok(finish)?;
-        Ok(tree)
+        let mut finish = workctl(&self.repo, &["finish", id, "--agent", agent]);
+        finish.args(["--summary", "done", "--claim", claim]);
+        ok(finish).map(|_| ())
     }
 
     fn review<'a>(
@@ -328,6 +336,79 @@ fn protected_files_need_a_hotspot_task_and_have_no_override() -> Result<()> {
     ok(review.command(&tree, "verify"))?;
     ok(review.command(&desk.repo, "publish"))?;
     ensure!(fs::read(desk.repo.join("guarded/a.txt"))? == b"agreed\n");
+    Ok(())
+}
+
+/// A version that did not compare scopes can leave a review `verified` in the same ledger. Then
+/// publication is the only place that sees the protected files.
+// @spec WCTL-INT-003, WCTL-INT-005, WCTL-INT-006
+#[test]
+fn publication_refuses_protected_files_whatever_the_review_says() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    let unprotected = CONFIG.replace("guarded/**", "nothing");
+    let listed = "phase = 'verified', allowed_reason = 'I say so',
+                  allowed_paths = '[\"guarded/a.txt\",\"workctl.toml\"]'";
+    for (id, config, stored) in [
+        ("T-1", CONFIG, "phase = 'verified'"),
+        ("T-2", CONFIG, listed),
+        // The candidate's own copy protects nothing, and that does not matter.
+        ("T-3", unprotected.as_str(), "phase = 'verified'"),
+        ("T-4", unprotected.as_str(), listed),
+    ] {
+        desk.add(id, "**", false)?;
+        desk.submit(id, |tree| {
+            write(&tree.join("workctl.toml"), config)?;
+            write(&tree.join("guarded/a.txt"), "changed\n")
+        })?;
+        let review = desk.review(id, "rita", None)?;
+        desk.sql(&format!(
+            "UPDATE integration_leases SET {stored} WHERE task_id = '{id}'"
+        ))?;
+        let main = desk.main()?;
+        let error = desk.refused_unchanged(
+            review.command(&desk.repo, "publish"),
+            &["`guarded/a.txt`", "--hotspot"],
+        )?;
+        ensure!(
+            error.contains("`workctl.toml`") == (config != CONFIG),
+            "{id}: {error}"
+        );
+        ensure!(desk.main()? == main, "{id} moved the target");
+        ensure!(
+            fs::read(desk.repo.join("guarded/a.txt"))? == b"guarded\n",
+            "{id} changed the checkout of the target"
+        );
+        // A live review would keep the next task from being claimed.
+        ok(review.command(&desk.repo, "release"))?;
+    }
+    Ok(())
+}
+
+/// Git shows a replacement object instead of the real commit, but publication lands the real one.
+// @spec WCTL-INT-005
+#[test]
+fn a_replacement_object_cannot_hide_a_change() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    let tree = desk.submit("T-1", |tree| {
+        write(&tree.join("docs/a.txt"), "new\n")?;
+        write(&tree.join("stray.txt"), "not agreed\n")
+    })?;
+    let harmless = git(
+        &desk.repo,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "harmless"],
+    )?;
+    git(&desk.repo, &["replace", "task/t-1", &harmless])?;
+    ensure!(
+        git(
+            &desk.repo,
+            &["diff-tree", "-r", "--name-only", "main", "task/t-1"]
+        )?
+        .is_empty(),
+        "the replacement hides nothing"
+    );
+    let review = desk.review("T-1", "rita", None)?;
+    desk.refused_unchanged(review.command(&tree, "verify"), &["`stray.txt`"])?;
     Ok(())
 }
 
@@ -658,6 +739,38 @@ fn a_reviewer_who_held_the_task_is_recorded_and_can_be_refused() -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-INT-010
+#[test]
+fn an_agent_who_took_the_task_over_reviews_its_own_work() -> Result<()> {
+    for allowed in [true, false] {
+        let desk = Desk::new(&format!("self_review = {allowed}\n{CONFIG}"))?;
+        desk.add("T-1", "docs/**", false)?;
+        ok(workctl(&desk.repo, &["claim", "T-1", "--agent", "ada"]))?;
+        write(&desk.checkout("T-1").join("docs/a.txt"), "unfinished\n")?;
+        desk.sql("UPDATE tasks SET lease_expires_at = 1")?;
+        let shown = ok(workctl(&desk.repo, &["recover", "T-1", "--json"]))?;
+        let inspection: Value = serde_json::from_str(&shown)?;
+        let state = inspection["state_digest"].as_str().context("digest")?;
+        let mut resume = workctl(&desk.repo, &["recover", "T-1", "--resume"]);
+        resume.args(["--agent", "bob", "--fence", "1", "--state", state]);
+        resume.args(["--reason", "ada stopped"]);
+        let claim = identity_in(&ok(resume)?, "WORKCTL_CLAIM")?;
+        desk.finish("T-1", "bob", &claim)?;
+
+        if allowed {
+            desk.review("T-1", "bob", None)?;
+            let status = ok(workctl(&desk.repo, &["integrate", "status"]))?;
+            ensure!(status.contains("self_review=yes"), "{status}");
+            ensure!(desk.event("integration_claimed")?["self_review"] == true);
+        } else {
+            let own = workctl(&desk.repo, &["integrate", "claim", "T-1", "--agent", "bob"]);
+            desk.refused_unchanged(own, &["self_review", "`bob`"])?;
+            desk.review("T-1", "rita", None)?;
+        }
+    }
+    Ok(())
+}
+
 // @spec WCTL-INT-011
 #[test]
 fn ignored_files_that_the_checks_can_see_are_counted_and_not_refused() -> Result<()> {
@@ -782,6 +895,50 @@ fn mark_done_reports_what_a_manual_merge_brought_in() -> Result<()> {
     ok(workctl(&desk.repo, &["mark-done", "T-3"]))?;
     let done = desk.event("task_done")?;
     ensure!(done["violations"] == expected("t-3"), "{done}");
+
+    // The review was verified with an override, and somebody merged by hand instead of publishing.
+    desk.add("T-4", "t-4/**", false)?;
+    let tree = desk.submit("T-4", |tree| write(&tree.join("t-4.txt"), "stray\n"))?;
+    let review = desk.review("T-4", "rita", None)?;
+    ok(review.allowing(&tree, "agreed with bob"))?;
+    git(&desk.repo, &["merge", "-q", "--ff-only", "task/t-4"])?;
+    let shown = ok(workctl(&desk.repo, &["mark-done", "T-4"]))?;
+    ensure!(shown.contains("`t-4.txt`"), "{shown}");
+    let published = desk.event("integration_published")?;
+    ensure!(
+        published["detail"] == "reconciled by mark-done",
+        "{published}"
+    );
+    let done = desk.event("task_done")?;
+    ensure!(done["scope_check"] == "compared", "{done}");
+    ensure!(
+        done["violations"] == json!({"protected": [], "out_of_scope": ["t-4.txt"]}),
+        "{done}"
+    );
+    Ok(())
+}
+
+// @spec WCTL-INT-007
+#[test]
+fn mark_done_uses_the_protected_files_from_before_the_landing() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "**", false)?;
+    desk.submit("T-1", |tree| {
+        write(
+            &tree.join("workctl.toml"),
+            &CONFIG.replace("guarded/**", "nothing"),
+        )?;
+        write(&tree.join("guarded/a.txt"), "changed\n")
+    })?;
+    git(&desk.repo, &["merge", "-q", "--no-ff", "task/t-1"])?;
+    let shown = ok(workctl(&desk.repo, &["mark-done", "T-1"]))?;
+    ensure!(shown.contains("`guarded/a.txt`"), "{shown}");
+    let done = desk.event("task_done")?;
+    ensure!(
+        done["violations"]
+            == json!({"protected": ["guarded/a.txt", "workctl.toml"], "out_of_scope": []}),
+        "{done}"
+    );
     Ok(())
 }
 
@@ -804,6 +961,23 @@ fn mark_done_says_when_there_is_nothing_to_compare_with() -> Result<()> {
     let done = desk.event("task_done")?;
     ensure!(done["scope_check"] == "unknown", "{done}");
     ensure!(done.get("violations").is_none(), "{done}");
+
+    // A merge commit exists, but the target was not its first parent.
+    desk.add("T-3", "docs/**", false)?;
+    let tree = desk.submit("T-3", |tree| write(&tree.join("third.txt"), "stray\n"))?;
+    write(&desk.repo.join("since.txt"), "other\n")?;
+    git(&desk.repo, &["add", "."])?;
+    git(&desk.repo, &["commit", "-qm", "other work"])?;
+    git(&tree, &["switch", "-q", "--detach"])?;
+    git(&tree, &["merge", "-q", "--no-ff", "main"])?;
+    let merge = git(&tree, &["rev-parse", "HEAD"])?;
+    git(&desk.repo, &["merge", "-q", "--ff-only", &merge])?;
+    let shown = ok(workctl(&desk.repo, &["mark-done", "T-3"]))?;
+    ensure!(
+        shown.contains("neither a review nor a merge commit shows the target"),
+        "{shown}"
+    );
+    ensure!(desk.event("task_done")?["scope_check"] == "unknown");
 
     // Work within the scope is reported as compared, without a message.
     desk.add("T-2", "docs/**", false)?;

@@ -23,7 +23,7 @@ use crate::integration_identity::{ReviewArg, belongs_to, issue};
 use crate::rules::{self, Rules, Target};
 use crate::trust;
 
-use integration_scope::{Accepted, Change, Landed, read_reason};
+use integration_scope::{Accepted, Change, Landed, Landing, read_reason};
 
 #[path = "integration_scope.rs"]
 mod integration_scope;
@@ -868,30 +868,14 @@ pub fn publish(conn: &mut Connection, id: &str, caller: Reviewer<'_>) -> Result<
     })
 }
 
-/// Compares a submission that somebody merged by hand with the scope of its task. This can take a
-/// while and changes nothing, so it happens before the ledger is locked.
-// @spec WCTL-INT-007
-fn compare_landed(conn: &Connection, id: &str) -> Result<Landed> {
-    let target = rules::target(Some(conn))?.branch;
-    let task = fetch_task(conn, id)?.with_context(|| format!("unknown task {id}"))?;
-    let reviewed = lookup(conn, id)?
-        .filter(|lease| lease.matches_task(&task) && lease.target == target)
-        .map(|lease| lease.base);
-    Ok(Landed::compare(
-        conn,
-        &repo_root()?,
-        id,
-        &target,
-        reviewed.as_deref(),
-    ))
-}
-
 /// Completes a task that somebody merged by hand. Returns what a person should know about it.
+///
+/// The comparison with the scope uses the submission, the review and the target that this
+/// transaction has read. Otherwise the task could be resubmitted in between, and its history would
+/// name the files of another submission.
 // @spec WCTL-INT-004, WCTL-INT-003, WCTL-INT-007
 pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
     pin_legacy_submission(conn, id)?;
-    let landed = compare_landed(conn, id)?;
-    let evidence = landed.evidence();
     let tx = begin(conn)?;
     let task = fetch_task(&tx, id)?.with_context(|| format!("unknown task {id}"))?;
     if task.state == "done" {
@@ -904,8 +888,9 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
     );
     let branch = branch(&task)?;
     let source = reviewed_source(&tx, &task)?;
+    let root = repo_root()?;
     let chosen = rules::target(Some(&tx))?;
-    rules::target_tip(&repo_root()?, &chosen)?;
+    rules::target_tip(&root, &chosen)?;
     let target = chosen.branch;
     let main = branch_tip(&target)?;
     ensure!(
@@ -913,8 +898,20 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
         "submitted revision {source} is not reachable from {target}"
     );
     recover_local_checkout(&target)?;
-    let now = now_epoch_secs()?;
     let mut recorded = lookup(&tx, id)?;
+    let reviewed = recorded
+        .as_ref()
+        .filter(|lease| lease.matches_task(&task) && lease.target == target)
+        .map(|lease| lease.base.as_str());
+    let landing = Landing {
+        source: &source,
+        target: &target,
+        tip: &main,
+        reviewed,
+    };
+    let landed = Landed::compare(&root, &task, landing);
+    let evidence = landed.evidence();
+    let now = now_epoch_secs()?;
     let reconciled = if let Some(lease) = &mut recorded {
         let matches = lease.phase == "verified"
             && lease.matches_task(&task)

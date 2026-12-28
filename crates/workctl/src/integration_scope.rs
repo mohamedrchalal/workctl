@@ -6,15 +6,11 @@
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::config::ClaimRules;
-use crate::db::{TaskRecord, fetch_task};
-use crate::handoff::reviewed_source;
-use crate::integration_git::{
-    base_before_merge, changed_between, is_ancestor, merge_base, resolve,
-};
+use crate::db::TaskRecord;
+use crate::integration_git::{base_before_merge, changed_between, is_ancestor, merge_base};
 use crate::rules::{self, Rules, Target};
 use crate::scope::{Violation, violations};
 
@@ -149,6 +145,17 @@ fn rules_at(root: &Path, target: &str, commit: &str) -> Result<Rules> {
     rules::at_commit(root, target, commit.to_owned())
 }
 
+/// A submission that the target already contains.
+#[derive(Debug, Clone, Copy)]
+pub struct Landing<'a> {
+    pub source: &'a str,
+    pub target: &'a str,
+    /// Commit at the tip of the target.
+    pub tip: &'a str,
+    /// Base of the review of this submission.
+    pub reviewed: Option<&'a str>,
+}
+
 /// Result of comparing work that has already landed. Nothing can be refused any more.
 #[derive(Debug)]
 pub enum Landed {
@@ -162,46 +169,33 @@ pub enum Landed {
 }
 
 impl Landed {
-    /// Compares the submission of `id` with the target as it was before the submission landed.
-    /// `reviewed` is the base and target of the review of this submission. A comparison that fails
-    /// is reported and does not stop the completion.
+    /// Compares the submission of `task` with the target as it was before the submission landed. A
+    /// comparison that fails is reported and does not stop the completion.
     // @spec WCTL-INT-007
-    pub fn compare(
-        conn: &Connection,
-        root: &Path,
-        id: &str,
-        target: &str,
-        reviewed: Option<&str>,
-    ) -> Self {
-        Self::try_compare(conn, root, id, target, reviewed)
+    pub fn compare(root: &Path, task: &TaskRecord, landing: Landing<'_>) -> Self {
+        Self::try_compare(root, task, landing)
             .unwrap_or_else(|error| Self::Unknown(format!("{error:#}")))
     }
 
-    fn try_compare(
-        conn: &Connection,
-        root: &Path,
-        id: &str,
-        target: &str,
-        reviewed: Option<&str>,
-    ) -> Result<Self> {
-        let Some(task) = fetch_task(conn, id)? else {
-            bail!("unknown task {id}");
-        };
-        let source = reviewed_source(conn, &task)?;
-        let Some(base) = base_of(root, &source, target, reviewed)? else {
-            bail!("it landed without a review and without a merge commit");
+    fn try_compare(root: &Path, task: &TaskRecord, landing: Landing<'_>) -> Result<Self> {
+        let Some(base) = landing.base(root)? else {
+            bail!(
+                "neither a review nor a merge commit shows the target as it was before the submission landed"
+            );
         };
         // The target can have moved on since the submission left it. Those changes are not its own.
-        let fork = merge_base(root, &base, &source)?;
-        let paths = changed_between(root, &fork, &source)?;
-        let rules = rules_at(root, target, &base)?.config.claim_rules();
-        let found = violations(&task, &rules, &paths);
+        let fork = merge_base(root, &base, landing.source)?;
+        let paths = changed_between(root, &fork, landing.source)?;
+        // The rules from before the landing count, because the submission can have changed them.
+        let rules = rules_at(root, landing.target, &base)?.config.claim_rules();
+        let found = violations(task, &rules, &paths);
         let report = if found.is_empty() {
             String::new()
         } else {
             format!(
-                "warning: the submission changed files that `{id}` may not change:{}",
-                list(&task, &found)
+                "warning: the submission changed files that `{}` may not change:{}",
+                task.id,
+                list(task, &found)
             )
         };
         Ok(Self::Compared { found, report })
@@ -239,18 +233,16 @@ impl Landed {
     }
 }
 
-/// Finds the target as it was before `source` landed.
-fn base_of(
-    root: &Path,
-    source: &str,
-    target: &str,
-    reviewed: Option<&str>,
-) -> Result<Option<String>> {
-    if let Some(base) = reviewed
-        // A review that was claimed after the merge started from a target that had the work.
-        && !is_ancestor(source, base)?
-    {
-        return Ok(Some(base.to_owned()));
+impl Landing<'_> {
+    /// Finds the target as it was before the submission landed.
+    // @spec WCTL-INT-007
+    fn base(&self, root: &Path) -> Result<Option<String>> {
+        if let Some(base) = self.reviewed
+            // A review that was claimed after the merge started from a target that had the work.
+            && !is_ancestor(self.source, base)?
+        {
+            return Ok(Some(base.to_owned()));
+        }
+        base_before_merge(root, self.source, self.tip)
     }
-    base_before_merge(root, source, &resolve(&format!("refs/heads/{target}"))?)
 }
