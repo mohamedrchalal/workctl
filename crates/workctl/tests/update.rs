@@ -10,6 +10,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output};
+#[cfg(debug_assertions)]
+use std::time::Instant;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
@@ -129,6 +131,12 @@ impl Shelf {
     fn settings(&self) -> Result<Value> {
         let text = fs::read(self.root.join("bin/update.json"))?;
         Ok(serde_json::from_slice(&text)?)
+    }
+
+    /// Makes the version that was installed before the copy under test.
+    #[cfg(debug_assertions)]
+    fn older(&self, to: &PathBuf) -> Result<()> {
+        self.compile("println!(\"workctl 0.0.1\");", to)
     }
 
     /// Compiles a program from the body of its `main`.
@@ -476,7 +484,16 @@ fn a_copy_with_a_key_installs_only_signed_releases() -> Result<()> {
     fs::remove_file(shelf.release(&next).join("SHA256SUMS.minisig"))?;
     unchanged("no valid signature")?;
 
-    shelf.sign(&next, key, &sums)?;
+    // A version of another series is only announced, and that needs a signature as well.
+    shelf.publish("9.9.9", "9.9.9")?;
+    fs::remove_file(shelf.release("9.9.9").join("SHA256SUMS.minisig"))?;
+    shelf.set(&json!({"auto": true}))?;
+    let shown = shelf.ok(&["init", "--create-repo"])?;
+    ensure!(shown.contains("no valid signature"), "{shown}");
+    ensure!(!shown.contains("is available"), "{shown}");
+    shelf.set(&json!({}))?;
+
+    shelf.publish(&next, &next)?;
     let shown = shelf.ok(&["update"])?;
     ensure!(!shown.contains("damage only"), "{shown}");
     ensure!(shelf.version("workctl")? == next);
@@ -551,7 +568,7 @@ fn an_update_stopped_at_any_step_is_repaired_by_whichever_copy_is_left() -> Resu
     let shelf = Shelf::new()?;
     shelf.publish("9.9.9", "9.9.9")?;
     let before = shelf.root.join("before");
-    shelf.compile("println!(\"workctl 0.0.1\");", &before)?;
+    shelf.older(&before)?;
     for point in [
         "update-previous-aside",
         "update-current-kept",
@@ -605,14 +622,15 @@ fn a_rollback_does_not_go_back_twice_after_a_repair() -> Result<()> {
     shelf.publish("9.9.9", "9.9.9")?;
     let rollback = ["update", "--rollback"];
     shelf.crash("workctl", &["update"], "update-current-kept")?;
-    shelf.refused_by("workctl-previous", &rollback, "nothing was rolled back")?;
+    shelf.refused_by(
+        "workctl-previous",
+        &rollback,
+        "there is no previous version",
+    )?;
     ensure!(shelf.version("workctl")? == INSTALLED);
     shelf.refused(&rollback, "no previous version")?;
 
-    shelf.compile(
-        "println!(\"workctl 0.0.1\");",
-        &shelf.bin("workctl-previous"),
-    )?;
+    shelf.older(&shelf.bin("workctl-previous"))?;
     shelf.crash("workctl", &["update"], "update-current-kept")?;
     shelf.refused_by("workctl-previous", &rollback, "to go back further")?;
     ensure!(shelf.version("workctl")? == INSTALLED);
@@ -622,15 +640,106 @@ fn a_rollback_does_not_go_back_twice_after_a_repair() -> Result<()> {
 
     // The new version is in place here, so there is something to go back from.
     shelf.reset()?;
-    shelf.compile(
-        "println!(\"workctl 0.0.1\");",
-        &shelf.bin("workctl-previous"),
-    )?;
+    shelf.older(&shelf.bin("workctl-previous"))?;
     shelf.crash("workctl", &["update"], "update-installed")?;
     let out = shelf.run("workctl-previous", &rollback)?;
     ensure!(out.status.success(), "{out:?}");
     ensure!(shelf.version("workctl")? == INSTALLED);
     ensure!(shelf.version("workctl-previous")? == "9.9.9");
+    Ok(())
+}
+
+/// A rollback that is repeated after an interruption must not lead back to the version that the
+/// user wanted to leave.
+// @spec WCTL-UPD-002, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_interrupted_rollback_that_is_repeated_does_not_swap_back() -> Result<()> {
+    let shelf = Shelf::new()?;
+    let rollback = ["update", "--rollback"];
+    shelf.older(&shelf.bin("workctl-previous"))?;
+    ensure!(shelf.crash("workctl", &rollback, "update-installed")?);
+    ensure!(shelf.version("workctl")? == "0.0.1");
+
+    shelf.refused_by("workctl-previous", &rollback, "`workctl` is 0.0.1")?;
+    ensure!(shelf.version("workctl")? == "0.0.1");
+    ensure!(shelf.version("workctl-previous")? == INSTALLED);
+    ensure!(shelf.settings()?["pin"].is_null());
+
+    // It may have been an update to a version that was rolled back before, so this is possible.
+    let out = shelf.run("workctl-previous", &rollback)?;
+    ensure!(out.status.success(), "{out:?}");
+    ensure!(shelf.version("workctl")? == INSTALLED);
+    Ok(())
+}
+
+/// Without the repair, a swap would begin by replacing the only copy of the version before.
+// @spec WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_automatic_update_first_repairs_an_interrupted_one() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
+    let latest = shelf.root.join("release/latest");
+    let hidden = shelf.root.join("release/hidden");
+    let init = |name: &str| -> Result<String> {
+        shelf.set(&json!({"auto": true}))?;
+        let out = shelf.run(name, &["init", "--create-repo"])?;
+        ensure!(out.status.success(), "{out:?}");
+        Ok(String::from_utf8(out.stderr)?)
+    };
+    shelf.publish(&next, &next)?;
+    let before = shelf.root.join("before");
+    shelf.older(&before)?;
+    // The last state is what Unix leaves at `update-current-kept`: all three, and two are the same.
+    for point in ["update-previous-aside", "update-current-kept", "all three"] {
+        shelf.reset()?;
+        if point == "all three" {
+            fs::copy(shelf.bin("workctl"), shelf.bin("workctl-previous"))?;
+            fs::copy(&before, shelf.bin("workctl-older"))?;
+        } else {
+            fs::copy(&before, shelf.bin("workctl-previous"))?;
+            ensure!(shelf.crash("workctl", &["update"], point)?, "{point}");
+        }
+
+        // Nothing can be downloaded, so only the repair changes the files.
+        fs::rename(&latest, &hidden)?;
+        let shown = init(shelf.survivor()?)?;
+        fs::rename(&hidden, &latest)?;
+        let repaired = shown.contains("note: An interrupted update was undone");
+        ensure!(repaired, "{point}: {shown}");
+        ensure!(shown.contains("did not happen"), "{point}: {shown}");
+        ensure!(shelf.version("workctl")? == INSTALLED, "{point}");
+        ensure!(shelf.version("workctl-previous")? == "0.0.1", "{point}");
+
+        let shown = init("workctl")?;
+        ensure!(!shown.contains("interrupted"), "{point}: {shown}");
+        ensure!(shelf.version("workctl")? == next, "{point}: {shown}");
+        ensure!(shelf.version("workctl-previous")? == INSTALLED, "{point}");
+        shelf.holds(&["update.json", "update.lock", "workctl", "workctl-previous"])?;
+    }
+    Ok(())
+}
+
+/// The usual case: one command repairs and updates.
+// @spec WCTL-UPD-004, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_automatic_update_goes_on_after_the_repair() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
+    shelf.publish(&next, &next)?;
+    shelf.older(&shelf.bin("workctl-previous"))?;
+    shelf.crash("workctl", &["update"], "update-current-kept")?;
+    shelf.set(&json!({"auto": true}))?;
+    let out = shelf.run(shelf.survivor()?, &["init", "--create-repo"])?;
+    let shown = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        shown.contains("An interrupted update was undone"),
+        "{out:?}"
+    );
+    ensure!(shelf.version("workctl")? == next);
+    ensure!(shelf.version("workctl-previous")? == INSTALLED);
     Ok(())
 }
 
@@ -808,12 +917,24 @@ fn the_time_limit_also_ends_what_the_github_cli_started() -> Result<()> {
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .env("FAKE_GH_SIGN", &sign)
         .env("WORKCTL_FIXTURE_UPDATE_SECS", "10");
-    let out = output(&mut init)?;
-    let shown = String::from_utf8_lossy(&out.stderr);
-    ensure!(out.status.success(), "{out:?}");
+    // Into files. With pipes this would wait for a helper that is left, and see it only when it has
+    // ended by itself.
+    let (stdout, stderr) = (shelf.root.join("stdout"), shelf.root.join("stderr"));
+    let started = Instant::now();
+    let status = launch(|| {
+        init.stdout(fs::File::create(&stdout)?)
+            .stderr(fs::File::create(&stderr)?)
+            .status()
+    })?;
+    let took = started.elapsed();
+    let shown = fs::read_to_string(&stderr)?;
+    ensure!(status.success(), "{shown}");
     ensure!(shown.contains("with the GitHub CLI (no answer"), "{shown}");
+    // Far more than the limit, for a busy machine, and far less than the helper would live.
+    ensure!(took < Duration::from_secs(90), "it took {took:?}");
+    std::thread::sleep(Duration::from_millis(500));
     let last = fs::read(&sign).context("the helper never ran")?;
-    std::thread::sleep(Duration::from_secs(2));
+    std::thread::sleep(Duration::from_secs(3));
     ensure!(fs::read(&sign)? == last, "the helper is still running");
     Ok(())
 }

@@ -30,8 +30,9 @@ use program::Budget;
 use release::{Offer, Source, Version, trusted_key};
 
 const AUTOMATIC_INTERVAL_SECS: i64 = 24 * 60 * 60;
-/// An automatic update ends within 30 seconds. The rest is for stopping programs and cleaning up.
-const AUTOMATIC_LIMIT: Duration = Duration::from_secs(26);
+/// An automatic update ends within 30 seconds. It stops waiting for programs after this time. The
+/// rest is for ending them, which takes up to [`program::STOP_LIMIT`], and for cleaning up.
+const AUTOMATIC_LIMIT: Duration = Duration::from_secs(20);
 /// Virus scanners can hold a new program for a while when it first starts.
 const START_LIMIT: Duration = Duration::from_secs(30);
 
@@ -98,7 +99,7 @@ pub fn run(args: &UpdateArgs) -> Result<()> {
         return unpin(&install, settings);
     }
     if args.rollback {
-        ensure_not_undone(&install, repair.as_ref())?;
+        ensure_one_step(source, repair.as_ref())?;
         return roll_back(&install, settings);
     }
     if let Some(wanted) = args.to {
@@ -225,12 +226,11 @@ fn apply(
         if compare_format {
             announce_format(source, &incoming, offer.version)?;
         }
-        // A swap that has begun is never stopped, so it must not begin too late.
-        source.budget.cap(START_LIMIT).map(drop)
+        Ok(())
     };
     let result = prepare()
         .context("nothing was changed")
-        .and_then(|()| source.install.swap(&incoming));
+        .and_then(|()| source.install.swap(&incoming, source.budget));
     if result.is_err() {
         let _ = fs::remove_file(&incoming);
     }
@@ -284,17 +284,36 @@ fn format_note(version: Version, format: Option<i64>) -> Option<String> {
     }
 }
 
-/// Refuses a rollback after the repair has already undone an update. `workctl` is then the version
-/// from before it, and one more step back would be one that nobody asked for. It could also have
-/// been a rollback that was interrupted, and the files do not tell which, so the user decides.
-fn ensure_not_undone(install: &Install, repair: Option<&Repair>) -> Result<()> {
-    if !repair.is_some_and(|repair| repair.undone) {
+/// Refuses a rollback if the repair shows that it could be one step more than was asked for:
+///
+/// - The repair undid a swap, so `workctl` is the version from before it.
+/// - The swap was finished and had already put the previous version back. That can be the rollback
+///   that is repeated now, or an update to a version that was rolled back earlier.
+///
+/// The files do not tell a rollback from an update, so the user decides.
+// @spec WCTL-UPD-002, WCTL-UPD-006
+fn ensure_one_step(source: Source<'_>, repair: Option<&Repair>) -> Result<()> {
+    let Some(repair) = repair else {
+        return Ok(());
+    };
+    if repair.went_back {
+        let state = version_of(source, &source.install.file(CURRENT)).map_or_else(
+            |_| "a version that does not start".to_owned(),
+            |version| {
+                format!("{version}, and `workctl update --to {version}` makes it stay on that")
+            },
+        );
+        bail!(
+            "nothing was rolled back now, because the interrupted command may have been this rollback. `workctl` is {state}. To change to `workctl-previous` instead, run `workctl update --rollback` again"
+        );
+    }
+    if !repair.undone {
         return Ok(());
     }
-    let next = if install.file(PREVIOUS).exists() {
+    let next = if source.install.file(PREVIOUS).exists() {
         "; to go back further, run `workctl update --rollback` again"
     } else {
-        ""
+        ", and there is no previous version to go back to"
     };
     bail!(
         "nothing was rolled back, because `workctl` is again the version from before the interrupted update{next}"
@@ -317,7 +336,7 @@ fn roll_back(install: &Install, mut settings: Settings) -> Result<()> {
     // Copied, because `swap` sets the current version aside under the same name.
     let result = fs::copy(&previous, &incoming)
         .context("failed to copy the previous version")
-        .and_then(|_| install.swap(&incoming));
+        .and_then(|_| install.swap(&incoming, source.budget));
     if result.is_err() {
         let _ = fs::remove_file(&incoming);
     }
@@ -403,6 +422,14 @@ fn try_automatic(notes: &mut Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // @spec WCTL-UPD-008
+    #[test]
+    fn an_automatic_update_has_time_left_to_end_its_programs() {
+        let longest = AUTOMATIC_LIMIT + program::STOP_LIMIT;
+        assert!(longest <= Duration::from_secs(28), "{longest:?}");
+        assert!(program::STOP_LIMIT >= Duration::from_secs(5));
+    }
 
     // @spec WCTL-UPD-007
     #[test]

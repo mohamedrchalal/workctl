@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::install::Install;
 
-/// How long a program that was stopped may take to disappear.
-const STOP_LIMIT: Duration = Duration::from_secs(1);
+/// How long [`run`] may take after its limit to end the program and what it started. This is much
+/// longer than an idle machine needs. A busy one can take seconds just to start `taskkill`.
+pub const STOP_LIMIT: Duration = Duration::from_secs(7);
 
 /// The time that one action may take in total, next to the limits of its steps.
 #[derive(Debug, Clone, Copy)]
@@ -37,10 +38,19 @@ impl Budget {
         ensure!(!left.is_zero(), "it took too long");
         Ok(limit.min(left))
     }
+
+    /// Fails if the time is over.
+    pub fn check(self) -> Result<()> {
+        self.cap(Duration::MAX).map(drop)
+    }
 }
 
 /// Runs a program without a terminal and stops it, with everything that it started, after `limit`.
 /// Returns its output, or why it failed. Output goes through files, so a full pipe cannot block it.
+///
+/// On Windows the program still inherits the output handles of workctl, and safe Rust cannot
+/// prevent that. Whoever reads the output of workctl through a pipe therefore waits for every
+/// program that is left, which is one more reason for [`stop`] to be thorough.
 // @spec WCTL-UPD-008, WCTL-UPD-009
 pub fn run(
     install: &Install,
@@ -54,11 +64,9 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(File::create(&out)?)
         .stderr(File::create(&err)?);
-    #[cfg(unix)]
-    {
-        // A group of its own, so that all of it can be stopped.
-        use std::os::unix::process::CommandExt;
-        program.process_group(0);
+    let tree = budget.end.is_some() || cfg!(windows);
+    if tree {
+        separate(&mut program);
     }
     let ended = program
         .spawn()
@@ -66,7 +74,12 @@ pub fn run(
         .and_then(|mut child| {
             let status = wait(&mut child, limit)?;
             if status.is_none() {
-                stop(&mut child);
+                if tree {
+                    stop(&mut child, killer);
+                } else {
+                    let _ = child.kill();
+                    let _ = wait(&mut child, STOP_LIMIT);
+                }
             }
             Ok(status)
         });
@@ -99,26 +112,64 @@ fn wait(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>> {
 
 /// Ends a program and what it started. `Child::kill` alone would leave, for example, the helper
 /// that `gh` asks for a login.
-fn stop(child: &mut Child) {
-    let mut killer = killer(child.id());
-    killer
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(mut killer) = killer.spawn() {
-        let _ = wait(&mut killer, STOP_LIMIT);
-        let _ = killer.kill();
+///
+/// The program itself must live until `killer` is done, because what it started is found through
+/// it. Nothing here gives up on a `killer` that is still at work: at the limit it is left to finish
+/// by itself.
+// @spec WCTL-UPD-008
+fn stop(child: &mut Child, mut killer: impl FnMut(u32) -> Command) {
+    let started = Instant::now();
+    let left = || STOP_LIMIT.saturating_sub(started.elapsed());
+    loop {
+        let mut killer = killer(child.id());
+        killer
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let ended = killer
+            .spawn()
+            .map_err(anyhow::Error::from)
+            .and_then(|mut killer| wait(&mut killer, left()));
+        match ended {
+            Ok(None) => return,
+            Ok(Some(status)) if status.success() => break,
+            _ => {}
+        }
+        // Without the program there is no way to find the rest.
+        if left().is_zero() || !matches!(child.try_wait(), Ok(None)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     let _ = child.kill();
-    let _ = wait(child, STOP_LIMIT);
+    let _ = wait(child, left());
 }
+
+/// Gives a program a group of its own, so that all of it can be stopped.
+///
+/// Ctrl+C then ends workctl but not the program. That is accepted only for an update with a time
+/// limit. When a person started the update, the program stays in the group of the terminal.
+#[cfg(unix)]
+fn separate(program: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    program.process_group(0);
+}
+
+/// Windows finds what a program started without any preparation.
+#[cfg(not(unix))]
+const fn separate(_program: &mut Command) {}
 
 #[cfg(windows)]
 fn killer(id: u32) -> Command {
+    use std::os::windows::process::CommandExt;
+    const HIGH_PRIORITY_CLASS: u32 = 0x80;
     // By its full path: `PATH` is not needed for a program of the system.
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let mut command = Command::new(std::path::Path::new(&root).join(r"System32\taskkill.exe"));
-    command.args(["/T", "/F", "/PID", &id.to_string()]);
+    command
+        .args(["/T", "/F", "/PID", &id.to_string()])
+        // The update is late already, and often because the machine is busy.
+        .creation_flags(HIGH_PRIORITY_CLASS);
     command
 }
 
@@ -143,6 +194,56 @@ mod tests {
         assert!(budget.cap(step)? <= Duration::from_secs(5));
         assert_eq!(budget.cap(Duration::ZERO)?, Duration::ZERO);
         assert!(Budget::of(Duration::ZERO).cap(step).is_err());
+        assert!(Budget::of(Duration::ZERO).check().is_err());
+        budget.check()?;
+        Budget::UNLIMITED.check()
+    }
+
+    /// Runs a line in the shell of the system.
+    fn shell(line: &str) -> Command {
+        let (program, option) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("/bin/sh", "-c")
+        };
+        let mut command = Command::new(program);
+        command.args([option, line]);
+        command
+    }
+
+    // @spec WCTL-UPD-008
+    #[test]
+    fn a_program_is_ended_with_what_it_started_even_if_that_fails_once_and_is_slow() -> Result<()> {
+        // The shell waits for a second program, which holds the pipe for as long as it lives.
+        let mut program = shell(if cfg!(windows) {
+            "ping -n 60 127.0.0.1 & exit"
+        } else {
+            "sleep 60; exit"
+        });
+        separate(&mut program);
+        let mut child = program.stdout(Stdio::piped()).spawn()?;
+        let mut pipe = child.stdout.take().context("a pipe")?;
+        std::thread::sleep(Duration::from_secs(1));
+
+        let mut attempts = 0;
+        let started = Instant::now();
+        stop(&mut child, |id| {
+            attempts += 1;
+            if attempts == 1 {
+                shell("exit 1")
+            } else if cfg!(windows) {
+                shell(&format!(
+                    "ping -n 4 127.0.0.1 >nul & taskkill /T /F /PID {id}"
+                ))
+            } else {
+                shell(&format!("sleep 3; kill -KILL -{id}"))
+            }
+        });
+        std::io::copy(&mut pipe, &mut std::io::sink())?;
+        let took = started.elapsed();
+        assert_eq!(attempts, 2);
+        assert!(took < Duration::from_secs(40), "it was left: {took:?}");
+        child.wait()?;
         Ok(())
     }
 }

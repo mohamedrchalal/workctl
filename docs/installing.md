@@ -52,7 +52,7 @@ A new binary replaces the old one only if its checksum matches, it starts, and i
 
 **Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference and can damage them.
 
-**Automatic updates** happen between tasks, after `init` or `finish`, at most once a day. They need a copy that can check who signed a release. Copies without a signing key refuse `--auto on`, and that is every copy until the project has a key. An automatic update takes 30 seconds at most. If that is not enough, the installed version stays, and the next attempt is a day later. They stay within a series: from 0.2.1 to 0.2.9 but not to 0.3.0, and from 1.2 to 1.9 but not to 2.0. A new series may change the ledger, and old and new binaries must not share one, so you choose that moment yourself. A failed update prints a note and does not affect your command.
+**Automatic updates** happen between tasks, after `init` or `finish`, at most once a day. They need a copy that can check who signed a release. Copies without a signing key refuse `--auto on`, and that is every copy until the project has a key. An automatic update ends within 30 seconds: after 20 it stops waiting, and uses the rest to end the programs it started. If that is not enough, the installed version stays, and the next attempt is a day later. They stay within a series: from 0.2.1 to 0.2.9 but not to 0.3.0, and from 1.2 to 1.9 but not to 2.0. A new series may change the ledger, and old and new binaries must not share one, so you choose that moment yourself. A failed update prints a note and does not affect your command.
 
 A copy that you built or installed another way never updates itself.
 
@@ -64,7 +64,7 @@ A copy that you built or installed another way never updates itself.
 & "$HOME\.workctl\bin\workctl-previous.exe" update --check
 ```
 
-If the repair undoes an update, `--rollback` stops there instead of going back one more version. Run it again if that is what you want.
+If the repair undoes an update, `--rollback` stops there instead of going back one more version. It also stops if the interrupted command had already put the previous version back, because that can have been the same rollback. The message says which version `workctl` is now. Run `--rollback` again if you want the other one, or `workctl update --to <VERSION>` to stay on this one.
 
 **`update.json` is damaged.** The message names the file and the problem. Correct it, or replace its content with `{}`, which means no pin and no automatic updates. You can also delete `workctl` from the directory and run the installer again. Everything except `workctl update` works in the meantime.
 

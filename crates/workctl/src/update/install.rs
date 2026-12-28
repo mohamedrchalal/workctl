@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+use super::program::Budget;
 use crate::fixture::{FaultPoint, fault};
 
 pub const CURRENT: &str = "workctl";
@@ -74,6 +75,9 @@ enum RepairStep {
 pub struct Repair {
     /// The interrupted swap was undone, so `workctl` is the version from before it.
     pub undone: bool,
+    /// The swap was finished, and it had put back the copy that was `workctl-previous` before it.
+    /// A rollback does that, and so does an update to a version that was rolled back earlier.
+    pub went_back: bool,
     steps: Vec<RepairStep>,
 }
 
@@ -206,8 +210,10 @@ impl Install {
     /// fails, everything is put back.
     ///
     /// The caller holds the lock and has called [`Install::repair`], so no other swap is open.
-    // @spec WCTL-UPD-002, WCTL-UPD-005
-    pub fn swap(&self, incoming: &Path) -> Result<()> {
+    // @spec WCTL-UPD-002, WCTL-UPD-005, WCTL-UPD-008
+    pub fn swap(&self, incoming: &Path, budget: Budget) -> Result<()> {
+        // A swap that has begun is never stopped, so it must not begin too late.
+        budget.check().context("nothing was changed")?;
         // The repair tells an open swap by two copies with the same content.
         ensure!(
             !same(incoming, &self.file(CURRENT))?,
@@ -274,6 +280,7 @@ impl Install {
     // @spec WCTL-UPD-006
     pub fn repair(&self) -> Result<Option<Repair>> {
         let mut steps = Vec::new();
+        let mut went_back = false;
         while let Some(step) = self.needed()? {
             if steps.len() == MOST_REPAIR_STEPS {
                 bail!(
@@ -281,12 +288,17 @@ impl Install {
                     self.dir.display()
                 );
             }
+            if steps.is_empty() && step == RepairStep::Remove(OLDER) {
+                // The last moment to compare them.
+                went_back = same(&self.file(CURRENT), &self.file(OLDER))?;
+            }
             self.mend(step)
                 .context("failed to repair an interrupted update")?;
             steps.push(step);
         }
         Ok(steps.first().copied().map(|first| Repair {
             undone: first != RepairStep::Remove(OLDER),
+            went_back,
             steps,
         }))
     }
@@ -486,14 +498,33 @@ mod tests {
                     assert!(error.contains("nothing was changed"), "{error}");
                     assert_eq!(lab.binaries(), before);
                 };
-                refused(lab.install.swap(&lab.install.file(CURRENT)));
+                let unlimited = Budget::UNLIMITED;
+                refused(lab.install.swap(&lab.install.file(CURRENT), unlimited));
+                // The time for an automatic update is over.
+                refused(lab.install.swap(&lab.incoming, Budget::of(Duration::ZERO)));
                 // Only the last step notices that there is nothing to install.
                 refused(lab.install.replace(&lab.install.dir.join("missing")));
 
-                lab.install.swap(&lab.incoming)?;
+                lab.install.swap(&lab.incoming, unlimited)?;
                 let expected = [Some("new".to_owned()), Some("now".to_owned()), None];
                 assert_eq!(lab.binaries(), expected);
             }
+        }
+        Ok(())
+    }
+
+    // @spec WCTL-UPD-006
+    #[test]
+    fn a_repair_says_whether_the_swap_put_the_previous_version_back() -> Result<()> {
+        for previous in ["new", "before"] {
+            let lab = Lab::new(true, false)?;
+            fs::write(lab.install.file(PREVIOUS), previous)?;
+            for step in SWAP {
+                lab.install.advance(step, &lab.incoming)?;
+            }
+            let repair = lab.install.repair()?.context("a repair")?;
+            assert!(!repair.undone);
+            assert_eq!(repair.went_back, previous == "new");
         }
         Ok(())
     }
