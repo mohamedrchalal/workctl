@@ -19,11 +19,15 @@ mv "$lab/sums" "$release/SHA256SUMS"
 cp -R "$release" "$lab/release/latest/download"
 
 export WORKCTL_NO_MODIFY_PATH=1
+# The installer never changes the PATH of an account whose home directory is another one.
+mkdir "$lab/account"
+export HOME="$lab/account"
 case "$(uname -s)" in
     MINGW* | MSYS*)
         WORKCTL_RELEASE_URL="file:///$(cygpath -m "$lab/release")"
         WORKCTL_HOME="$(cygpath -w "$lab/home")"
-        export WORKCTL_RELEASE_URL WORKCTL_HOME
+        USERPROFILE="$(cygpath -w "$lab/account")"
+        export WORKCTL_RELEASE_URL WORKCTL_HOME USERPROFILE
         install=(powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$here/install.ps1")")
         installed="$lab/home/bin/workctl.exe"
         ;;

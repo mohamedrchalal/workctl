@@ -1,11 +1,11 @@
 //! Arguments and output of `workctl integrate` and `workctl mark-done`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::db::open_ledger;
-use crate::integration;
+use crate::integration::{self, ClaimedReview, Published, Reviewer};
 use crate::integration_identity::ReviewArg;
-use crate::output::say;
+use crate::output::{self, say};
 use crate::rules::note_unlanded_file;
 
 #[derive(Debug, clap::Args)]
@@ -21,27 +21,38 @@ pub struct IntegrationOwner {
     /// Integrator holding the review lease.
     #[arg(long)]
     agent: String,
-    /// Integration fence printed by integrate claim.
-    // Stays required until every review has an identity: without either, a name would be enough.
+    /// Fence of the review, as shown by `integrate status`. Only needed to release a review that an
+    /// older version claimed, but compared whenever it is given.
     #[arg(long)]
-    fence: i64,
+    fence: Option<i64>,
     #[command(flatten)]
     review: ReviewArg,
+}
+
+impl IntegrationOwner {
+    fn caller(&self) -> Reviewer<'_> {
+        Reviewer {
+            agent: &self.agent,
+            fence: self.fence,
+            review: &self.review,
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
 pub struct VerifyArgs {
     #[command(flatten)]
     owner: IntegrationOwner,
-    /// Accept changed files outside the task's scope, for this reason. Both are recorded.
-    #[expect(dead_code, reason = "HARD-REVIEW implements WCTL-INT-006 with it")]
-    #[arg(long, value_name = "REASON", hide = true)]
+    /// Accept changed files outside the task's scope, for this reason. Both are recorded. Protected
+    /// files are never accepted.
+    #[arg(long, value_name = "REASON")]
     allow_out_of_scope: Option<String>,
 }
 
 #[derive(Debug, clap::Subcommand)]
 pub enum IntegrationCommand {
-    /// Pin a review submission, a candidate containing it, and the current target branch.
+    /// Pin a review submission, a candidate containing it, and the current target branch. Prints
+    /// your review identity.
     Claim {
         id: String,
         #[arg(long)]
@@ -56,14 +67,15 @@ pub enum IntegrationCommand {
     Heartbeat(IntegrationOwner),
     /// Release this review so another integrator can claim it.
     Release(IntegrationOwner),
-    /// Run the configured checks, `just check` and `just test` by default, from the pinned candidate.
+    /// Compare the pinned candidate with the task's scope, then run the configured checks from it,
+    /// `just check` and `just test` by default.
     Verify(VerifyArgs),
     /// Fast-forward the local target branch and complete the task, or reconcile a completed publication.
     Publish(IntegrationOwner),
 }
 
 /// Runs `workctl integrate`.
-// @spec WCTL-INT-001, WCTL-INT-002, WCTL-INT-003
+// @spec WCTL-INT-001, WCTL-INT-002, WCTL-INT-003, WCTL-INT-006, WCTL-INT-008
 pub fn run(action: IntegrationCommand) -> Result<()> {
     let mut conn = open_ledger()?;
     match action {
@@ -73,23 +85,22 @@ pub fn run(action: IntegrationCommand) -> Result<()> {
             candidate,
         } => {
             note_unlanded_file(&conn)?;
-            let fence = integration::claim(&mut conn, &id, &agent, candidate.as_deref())?;
-            say!("Claimed review {id} (agent={agent}, fence={fence})")
+            let review = integration::claim(&mut conn, &id, &agent, candidate.as_deref())?;
+            deliver_identity(&id, &agent, &review)
         }
         IntegrationCommand::Status => say!("{}", integration::status(&conn)?),
         IntegrationCommand::Heartbeat(o) => {
-            o.review.check(&conn, &o.id)?;
-            integration::heartbeat(&mut conn, &o.id, &o.agent, o.fence)?;
+            integration::heartbeat(&mut conn, &o.id, o.caller())?;
             say!("Renewed review {} (agent={})", o.id, o.agent)
         }
         IntegrationCommand::Release(o) => {
-            o.review.check(&conn, &o.id)?;
-            integration::release(&mut conn, &o.id, &o.agent, o.fence)?;
+            integration::release(&mut conn, &o.id, o.caller())?;
             say!("Released review {}", o.id)
         }
-        IntegrationCommand::Verify(VerifyArgs { owner: o, .. }) => {
-            o.review.check(&conn, &o.id)?;
-            match integration::verify(&mut conn, &o.id, &o.agent, o.fence)? {
+        IntegrationCommand::Verify(args) => {
+            let o = &args.owner;
+            let reason = args.allow_out_of_scope.as_deref();
+            match integration::verify(&mut conn, &o.id, o.caller(), reason)? {
                 Some(dir) => say!(
                     "Verified candidate for {} (cargo_target_dir={})",
                     o.id,
@@ -99,15 +110,53 @@ pub fn run(action: IntegrationCommand) -> Result<()> {
             }
         }
         IntegrationCommand::Publish(o) => {
-            o.review.check(&conn, &o.id)?;
-            integration::publish(&mut conn, &o.id, &o.agent, o.fence)?;
-            say!("Published candidate for {}", o.id)
+            let published = integration::publish(&mut conn, &o.id, o.caller())?;
+            say!("Published candidate for {}: {}", o.id, describe(&published))
         }
     }
 }
 
+/// Prints the only copy of the review identity.
+// @spec WCTL-INT-008, WCTL-INT-010, WCTL-OUT-002
+fn deliver_identity(id: &str, agent: &str, review: &ClaimedReview) -> Result<()> {
+    let note = if review.self_review {
+        "This is recorded as a self-review, because the agent has held the task.\n"
+    } else {
+        ""
+    };
+    let text = format!(
+        "Claimed review {id} (agent={agent}, fence={})\n{note}\
+         Your review identity, shown once. heartbeat, release, verify and publish need it:\n  \
+         WORKCTL_REVIEW={}\n",
+        review.fence, review.identity
+    );
+    output::deliver(&text).with_context(|| {
+        format!(
+            "the review of `{id}` is claimed by `{agent}`, but its identity could not be printed and cannot be shown again; wait for the lease to expire, then claim the review again"
+        )
+    })
+}
+
+/// Says where the target is now and how it got there.
+fn describe(published: &Published) -> String {
+    let Published {
+        target,
+        tip,
+        forwarded_from,
+    } = published;
+    match forwarded_from {
+        Some(base) => format!("{target} is now at {tip}, fast-forward from {base}"),
+        None => format!("{target} is at {tip} and already contained it"),
+    }
+}
+
 /// Runs `workctl mark-done`.
+// @spec WCTL-INT-007
 pub fn run_mark_done(args: &MarkDoneArgs) -> Result<()> {
-    integration::mark_done(&mut open_ledger()?, &args.id)?;
-    say!("Marked {} as done", args.id)
+    let message = integration::mark_done(&mut open_ledger()?, &args.id)?;
+    say!("Marked {} as done", args.id)?;
+    match message {
+        Some(message) => say!("{message}"),
+        None => Ok(()),
+    }
 }
