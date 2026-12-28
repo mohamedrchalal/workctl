@@ -54,7 +54,7 @@ The ledger:
 
 Installing:
 
-- The installers put their folder at the front of your `PATH`, and name every other copy of workctl that they find there.
+- The installers put their folder at the front of your `PATH`, and name every other copy of workctl that they find there. The one for Linux and macOS changes no profile if the folder is on your `PATH` already, if it does not know your shell, or if it cannot write the profile.
 
 ### Added
 

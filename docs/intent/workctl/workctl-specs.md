@@ -62,6 +62,9 @@
 | Git needs 20 seconds under the write lock, because of a slow hook | A renewal waits and succeeds. |
 | Git needs more than 60 seconds there | The renewal fails with a message and can be repeated. The publication is not affected. |
 | A path contains a space, also at its start or end, a backslash, a line break or a letter outside ASCII | Compared and listed as it is. ` docs/a` is not in `docs/**`. |
+| Somebody merges a submission with a file outside the scope by `git merge --no-ff`, then runs `mark-done` | The file is listed and recorded, and the task is done. |
+| The same with a fast-forward, after a review of the submission was claimed | The same. The base of the review shows the target as it was. |
+| The same with a fast-forward and no review, also if the target was merged into the work first | No file is listed. `mark-done` says that the changes could not be compared, records `scope_check: "unknown"`, and the task is done. |
 | Another agent copies the reviewer's name and the fence from `integrate status` | Refused. Neither is an identity. |
 | `WORKCTL_REVIEW` holds an old identity and `--fence` names the current fence | Refused. |
 | `publish` is repeated after it completed | Succeeds with the same identity and changes nothing. |

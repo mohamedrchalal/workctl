@@ -47,7 +47,7 @@ Some words that come up everywhere:
 
 - **Edits.** workctl cannot see or stop a program that writes to a file. The scope is compared when somebody commits, if the [hook](#check-every-commit) is installed, and again in the review.
 - **The hook.** `git commit --no-verify` skips it. Without it, an agent that lost its task can still commit with plain Git in the old checkout, and its commit becomes part of what the new owner submits. The review sees which files changed, not who changed them.
-- **The target branch.** Nothing keeps a person or an agent from committing to it, merging into it or pushing it with plain Git. `workctl mark-done` records such a merge afterwards and lists what was outside the scope.
+- **The target branch.** Nothing keeps a person or an agent from committing to it, merging into it or pushing it with plain Git. `workctl mark-done` records such a merge afterwards. It cannot refuse what has landed, and it can list what was outside the scope only after [some kinds of merge](#merging-by-hand).
 - **Names.** `--agent` is whatever the caller says. An agent that reviews its own work is recorded as such only if it uses the same name.
 - **Approvals.** Any program that runs as you can approve [checks](#trusting-the-checks), use an [override](#when-a-command-refuses) or run `mark-done`. Overrides are recorded, but workctl cannot tell who gave them.
 
@@ -152,7 +152,19 @@ git switch task/cart-1                       # so that cleanup recognizes the ch
 
 The hook accepts these commits because the task is in review and they contain the submission. Only the difference from the target counts against the scope, not what others published in the meantime.
 
-If you prefer to merge by hand, do so, and then run `workctl mark-done CART-1`. That works only if the target contains the submission. Your checks do not run, and files outside the scope are listed and recorded, not refused.
+### Merging by hand
+
+You can also merge without publishing, and tell workctl afterwards. Your checks do not run, and no file is refused:
+
+```sh
+git switch main
+git merge --no-ff task/cart-1
+workctl mark-done CART-1
+```
+
+`mark-done` works only if the target contains the submission. It lists and records every file that the submission changed although the task may not: files outside the scope, and protected files. For that, it has to know the target as it was before. The merge commit shows it, and so does a review of this submission that was claimed before the merge.
+
+**After a fast-forward without such a review, nothing is compared, not even with the protected files.** Plain `git merge` makes a fast-forward whenever the target has not moved, so use `--no-ff`. The same happens if somebody merges the target into the work first and then fast-forwards the target to the result. `mark-done` still completes the task. It says that the changes could not be compared, and records that.
 
 ## Check every commit
 

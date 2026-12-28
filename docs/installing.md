@@ -6,7 +6,9 @@
 
 The installer downloads the binary for your system, checks it against the release's `SHA256SUMS`, starts it once, and puts it in `~/.workctl/bin`. You need neither Rust nor a compiler.
 
-It puts that directory at the front of your `PATH`, so that a copy from Cargo or another tool does not run in its place. On Windows it changes the `PATH` of your user account; the one of the system still comes first. On Linux and macOS it adds a line to the profile that your shell already reads. Then it names every other `workctl` that it finds on your `PATH`, and says which one a new terminal will run. It does not replace an installed copy: that is what `workctl update` is for.
+It puts that directory at the front of your `PATH`, so that a copy from Cargo or another tool does not run in its place. On Windows it changes the `PATH` of your user account; the one of the system still comes first. On Linux and macOS it adds a line to the profile that your shell already reads. It changes no profile if the directory is on your `PATH` already, even behind others, if it does not know your shell, such as fish, or if it cannot write the profile. If a new terminal would then run another copy, or none, it tells you what to change.
+
+In the end it names every other `workctl` that it finds on your `PATH`, and says which one a new terminal will run. It does not replace an installed copy: that is what `workctl update` is for.
 
 | System | Binary |
 | --- | --- |
