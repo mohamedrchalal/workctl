@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Barrier;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
@@ -360,6 +360,126 @@ fn processes_that_create_or_upgrade_a_ledger_together_all_succeed() -> Result<()
         .db()?
         .query_row("SELECT count(*) FROM tasks", [], |row| row.get(0))?;
     ensure!(tasks == 6, "{tasks}");
+    Ok(())
+}
+
+/// Two commands that create the ledger meet when one holds the write lock and has not switched the
+/// ledger to WAL mode yet. SQLite refuses the other one at once then, whatever its timeout is.
+// @spec WCTL-VER-003, WCTL-VER-004
+#[test]
+fn a_ledger_that_somebody_is_creating_is_waited_for_by_every_command_that_writes() -> Result<()> {
+    for args in [
+        &["init"][..],
+        &[
+            "add",
+            "T-1",
+            "--segment",
+            "s",
+            "--title",
+            "t",
+            "--scope",
+            "a/**",
+        ],
+    ] {
+        let bench = Bench::new()?;
+        let creating = bench.db()?;
+        creating.execute_batch("BEGIN IMMEDIATE")?;
+        let mut waiting = command::at(Some(&bench.repo), WORKCTL)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        std::thread::sleep(Duration::from_secs(1));
+        let ended = waiting.try_wait()?;
+        // Reading is possible meanwhile, and there is nothing to read yet.
+        let read = bench.run(&["ready"])?;
+        creating.execute_batch("ROLLBACK")?;
+        let out = waiting.wait_with_output()?;
+        let error = String::from_utf8_lossy(&out.stderr);
+        ensure!(ended.is_none(), "{args:?} did not wait: {error}");
+        ensure!(out.status.success(), "{args:?}: {error}");
+        check_there_is_no_ledger(&read)?;
+        bench.ok(&["ready"])?;
+        ensure!(bench.format()? == 1);
+    }
+    Ok(())
+}
+
+fn check_there_is_no_ledger(out: &Output) -> Result<()> {
+    let error = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.code() == Some(1) && error.contains("initialize it with workctl init"),
+        "{out:?}"
+    );
+    Ok(())
+}
+
+/// A command that fails before it could create the tables leaves an empty file, or a ledger in WAL
+/// mode without a table.
+// @spec WCTL-VER-003, WCTL-VER-004
+#[test]
+fn a_ledger_whose_creation_failed_counts_as_none_until_the_next_command_creates_it() -> Result<()> {
+    for left_behind in ["", "PRAGMA journal_mode = WAL"] {
+        let bench = Bench::new()?;
+        bench.db()?.execute_batch(left_behind)?;
+        let before = bench.bytes()?;
+        for args in [
+            &["ready"][..],
+            &["summary"],
+            &["status"],
+            &["context", "T-1"],
+            &["timeline"],
+            &["doctor"],
+            &["verify-write"],
+        ] {
+            check_there_is_no_ledger(&bench.run(args)?).with_context(|| format!("{args:?}"))?;
+        }
+        bench.ok(&["config"])?;
+        bench.ok(&["gc-worktrees"])?;
+        ensure!(bench.bytes()? == before, "a command that reads changed it");
+        bench.add("T-1")?;
+        ensure!(bench.ok(&["ready"])?.contains("T-1"));
+        ensure!(bench.format()? == 1);
+    }
+    Ok(())
+}
+
+/// A command that is killed during its first write leaves a journal that has to be rolled back. A
+/// command that only reads cannot do that.
+// @spec WCTL-VER-004
+#[test]
+fn a_creation_that_was_killed_is_explained_to_readers_and_repaired_by_init() -> Result<()> {
+    let bench = Bench::new()?;
+    let interrupted = bench.root.join("interrupted.db");
+    let writing = Connection::open(&interrupted)?;
+    // A cache this small makes SQLite write to the file before the transaction ends.
+    writing.execute_batch(
+        "PRAGMA cache_size = 1;
+         BEGIN;
+         CREATE TABLE filler (text);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO filler SELECT hex(randomblob(500)) FROM n;",
+    )?;
+    fs::copy(&interrupted, bench.file(""))?;
+    fs::copy(
+        bench.root.join("interrupted.db-journal"),
+        bench.file("-journal"),
+    )?;
+    drop(writing);
+
+    let before = bench.bytes()?;
+    let out = bench.run(&["ready"])?;
+    let error = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.code() == Some(1)
+            && error.contains("was interrupted")
+            && error.contains("`workctl init`"),
+        "{error}"
+    );
+    ensure!(bench.bytes()? == before);
+    bench.ok(&["init"])?;
+    bench.ok(&["ready"])?;
+    ensure!(bench.format()? == 1 && !bench.file("-journal").exists());
     Ok(())
 }
 

@@ -92,7 +92,9 @@ Installing:
 - **Publishing could overwrite an ignored local file** when the candidate added the same name in another case, on disks that ignore case. It is now refused, as it already was for identical names.
 - **Unfinished work in a folder that Git cannot open was reported as clean**, for example past the path limit on Windows. `claim`, `recover --resume`, `integrate verify`, `integrate publish` and `gc-worktrees` now refuse or skip such a checkout and show Git's message. On Windows, `git config core.longpaths true` usually makes it readable.
 - **Every command crashed when its reader stopped early**, as in `workctl summary | head -1`, and returned 101 although its work was done. `init --target` could stop before it set the target. Commands now finish normally. A claim that cannot print its identity fails and says so.
-- Commands that write wait for up to 60 seconds for another one, such as a publication, and then fail with a message that says so. They gave up earlier.
+- Commands that write wait for up to 60 seconds for another one, such as a publication, and then fail with a message that says so. They gave up earlier. The message names the time that really passed. It used to claim 60 seconds also if SQLite had refused at once.
+- **Commands that created the ledger of a clone at the same moment could fail**, for example several `init` or `add`, with `failed to configure SQLite WAL pragmas`. They now wait for each other.
+- Commands that only read, such as `ready`, showed `no such table: tasks` while another command was creating the ledger, or after that had failed. They now say that there is no ledger yet and name `workctl init`. If the command that created it was killed, they showed `attempt to write a readonly database`. They now say that a command was interrupted and that `workctl init` repairs it.
 - Git's replacement objects and grafts no longer influence what workctl reads, so they cannot hide a change from a review.
 - Checks and builds that workctl starts no longer inherit the claim or review identity.
 - `add` with an ID that exists showed a database error. It now says that the task exists.

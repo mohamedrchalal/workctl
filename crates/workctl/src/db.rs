@@ -2,10 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::config::DbConfig;
+use rusqlite::ffi::SQLITE_READONLY_ROLLBACK;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
     params,
@@ -41,6 +42,8 @@ pub const LEDGER_FORMAT: i64 = 1;
 /// of another agent fail although nothing is wrong with its claim.
 // @spec WCTL-INT-012
 const WRITE_WAIT: Duration = Duration::from_secs(60);
+/// Pause between two attempts to switch a new ledger to WAL mode.
+const SWITCH_PAUSE: Duration = Duration::from_millis(10);
 
 /// Task row stored in `<git-common-dir>/workctl.db`.
 #[derive(Debug, Clone)]
@@ -126,43 +129,77 @@ pub fn open_db(git_common_dir: &Path) -> Result<Connection> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     check_format(&conn)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;",
-    )
-    .map_err(explain_wait)
-    .context("failed to configure SQLite WAL pragmas")?;
+    use_wal(&conn, WRITE_WAIT).context("failed to switch the ledger to WAL mode")?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(conn)
+}
+
+/// Switches a new ledger to WAL mode and waits up to `wait` for others that do the same. Nothing
+/// happens if the ledger is in that mode already.
+///
+/// The busy timeout is not enough. For the switch, SQLite reads the ledger first and asks for the
+/// write lock while it still holds the read lock. If somebody else has the write lock then, two
+/// connections could wait for each other, so SQLite fails at once instead of waiting. A failed
+/// attempt gives up the read lock, so the other one can go on and it is safe to try again.
+// @spec WCTL-VER-004
+fn use_wal(conn: &Connection, wait: Duration) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        // SQLite does wait for some of the locks, but no attempt may do so beyond the end.
+        conn.busy_timeout(wait.saturating_sub(started.elapsed()))?;
+        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Ok(()) => break,
+            Err(error) if is_busy(&error) && started.elapsed() < wait => {
+                std::thread::sleep(SWITCH_PAUSE);
+            }
+            Err(error) => return Err(explain_wait(error, started)),
+        }
+    }
+    conn.busy_timeout(wait)?;
+    Ok(())
 }
 
 /// Starts a transaction that writes, and says in plain words if the wait for another one was too
 /// long.
 // @spec WCTL-INT-012
 pub fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
+    let started = Instant::now();
     conn.transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(explain_wait)
+        .map_err(|error| explain_wait(error, started))
 }
 
 /// Like [`begin`] for an upgrade, which runs before anything else can have started a transaction on
 /// this connection.
 fn begin_upgrade(conn: &Connection) -> Result<Transaction<'_>> {
-    Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(explain_wait)
+    let started = Instant::now();
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|error| explain_wait(error, started))
 }
 
-fn explain_wait(error: rusqlite::Error) -> anyhow::Error {
-    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
-        anyhow!(
-            "another workctl command is still writing to the ledger after {}s, probably a publication that waits for Git; try again",
-            WRITE_WAIT.as_secs()
-        )
-    } else {
-        error.into()
+fn is_busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+}
+
+/// Names the time that really passed since `started`, because SQLite can also refuse without
+/// waiting.
+// @spec WCTL-INT-012
+fn explain_wait(error: rusqlite::Error, started: Instant) -> anyhow::Error {
+    if !is_busy(&error) {
+        return error.into();
+    }
+    match started.elapsed().as_secs() {
+        0 => anyhow!("another workctl command is still writing to the ledger; try again"),
+        waited => anyhow!(
+            "another workctl command is still writing to the ledger after {waited}s, probably a publication that waits for Git; try again"
+        ),
     }
 }
 
 /// Opens `<git-common-dir>/workctl.db` in strictly read-only mode if it already exists. An older
 /// ledger is read as it is.
-// @spec WCTL-GC-001, WCTL-VER-002, WCTL-VER-003
+///
+/// A ledger without tables counts as none. Somebody is just creating it, or could not finish.
+// @spec WCTL-GC-001, WCTL-VER-002, WCTL-VER-003, WCTL-VER-004
 pub fn open_db_readonly(git_common_dir: &Path) -> Result<Option<Connection>> {
     let db_path = git_common_dir.join("workctl.db");
     if !db_path.exists() {
@@ -175,8 +212,23 @@ pub fn open_db_readonly(git_common_dir: &Path) -> Result<Option<Connection>> {
          PRAGMA query_only = ON;",
     )
     .context("failed to configure SQLite read-only pragmas")?;
-    check_format(&conn)?;
-    Ok(Some(conn))
+    check_format(&conn).map_err(explain_interruption)?;
+    Ok(table_exists(&conn, "tasks")?.then_some(conn))
+}
+
+/// Names the way out if a command died during the first write to a new ledger. Its journal has to
+/// be rolled back first, and a connection that only reads cannot do that.
+// @spec WCTL-VER-004
+fn explain_interruption(error: anyhow::Error) -> anyhow::Error {
+    let unfinished = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error)
+        .is_some_and(|found| found.extended_code == SQLITE_READONLY_ROLLBACK);
+    if unfinished {
+        error.context("a command was interrupted while it was writing to the ledger; run `workctl init`, which repairs it")
+    } else {
+        error
+    }
 }
 
 /// Opens this clone's ledger for a command that may write, and creates or upgrades its tables.
@@ -1007,6 +1059,51 @@ mod tests {
         assert!(fetch_task(&conn, "T-2")?.is_none());
         assert!(upgrade(&conn).is_err());
         assert_eq!(ledger_format(&conn)?, LEDGER_FORMAT + 1);
+        Ok(())
+    }
+
+    /// The first of two connections has the write lock of a ledger that is not in WAL mode yet, as
+    /// while it is being created.
+    // @spec WCTL-VER-004, WCTL-INT-012
+    #[test]
+    fn the_switch_to_wal_waits_as_long_as_it_says_and_can_be_repeated() -> Result<()> {
+        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("workctl-switch-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let outcome = switch_while_locked(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        outcome
+    }
+
+    fn switch_while_locked(dir: &Path) -> Result<()> {
+        let path = dir.join("workctl.db");
+        let creating = Connection::open(&path)?;
+        creating.execute_batch("BEGIN IMMEDIATE")?;
+        for (wait, claimed) in [(Duration::ZERO, None), (Duration::from_secs(1), Some(1))] {
+            let waiting = Connection::open(&path)?;
+            let started = Instant::now();
+            let refused = use_wal(&waiting, wait).err().context("the lock is held")?;
+            assert!(started.elapsed() >= wait);
+            // The machine may be slow, so the time can be longer than the wait but never shorter.
+            let text = refused.to_string();
+            let named = text
+                .split_once("ledger after ")
+                .and_then(|(_, rest)| rest.split_once("s,"))
+                .map(|(seconds, _)| seconds.parse::<u64>())
+                .transpose()?;
+            assert!(text.contains("still writing"), "{text}");
+            assert!(named >= claimed, "{text}");
+            assert!(named.unwrap_or(0) <= started.elapsed().as_secs(), "{text}");
+        }
+        creating.execute_batch("ROLLBACK")?;
+        let next = open_db(dir)?;
+        upgrade(&next)?;
+        let mode: String = next.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(
+            (mode.as_str(), ledger_format(&next)?),
+            ("wal", LEDGER_FORMAT)
+        );
         Ok(())
     }
 

@@ -4,7 +4,7 @@
 
 ## Storage & Concurrency
 - Shared SQLite WAL database at `<git-common-dir>/workctl.db` (`tasks` and append-only `events` tables).
-- All state mutations execute inside `BEGIN IMMEDIATE` transactions. A command that finds the write lock taken waits up to 60 seconds and then says that another command is still writing. Commands that only read never wait for a writer, and do not upgrade an older ledger.
+- All state mutations execute inside `BEGIN IMMEDIATE` transactions. A command that finds the write lock taken waits up to 60 seconds and then says that another command is still writing. Commands that only read do not upgrade an older ledger, and never wait for a writer once the ledger is in WAL mode. While the first command switches a new ledger to that mode, they can wait for up to 5 seconds.
 - Monotonic `fence_token` lets `verify-write` refuse a commit from an agent whose task was taken over. The refusal works only where `verify-write` runs, by hand or as a hook.
 - Review bounce-backs transition `in_review` (or `blocked`) tasks back to `ready` via `workctl reopen`, clearing `agent` and `lease_expires_at` while preserving `fence_token`, `branch`, and `worktree_path` so the next `claim` reuses the existing worktree with a fresh incremented `fence_token`.
 - `PRAGMA user_version` holds the ledger format. See *Ledger format*.
@@ -36,6 +36,8 @@ Two things only warn. Overlap with a task that waits for a review does not mean 
 A binary that does not know a column cannot keep the rule behind it. An older copy, reached by a rollback or by another `PATH`, would write a claim without the fields that a newer copy relies on. The ledger therefore carries a number in `PRAGMA user_version`, `LEDGER_FORMAT` in `db.rs` is the number that a binary writes, and every command refuses a higher one. The number rises when an older version would misread or damage the ledger, not with every new column.
 
 An upgrade is one transaction, and the number is set in the same one. The number is checked again before every entry in the history, because a verification can run for hours while another copy upgrades the ledger.
+
+A new ledger is an empty file at first. Then it is switched to WAL mode, and then it gets its tables and its number in one transaction. SQLite does not apply its busy timeout to all of the switch. It reads the ledger and then asks for the write lock while it still holds the read lock. If another connection has the write lock at that moment, both could wait for each other, so SQLite returns `SQLITE_BUSY` at once. `open_db` therefore repeats the switch with short pauses for as long as a command waits for the write lock. Until the tables exist, a command that only reads treats the ledger as missing.
 
 The number cannot protect a ledger from copies that are older than the number itself, which call themselves 0.1.0. They ignore it, and can open a new ledger and write claims without the fields above. That is why `update --to` and `--rollback` ask the other binary for `version --json` and say so when it reports no format.
 
