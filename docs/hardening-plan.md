@@ -2,7 +2,7 @@
 
 In December 2026, workctl was reviewed at `1606b4d` and `a89e9e9`, together with the setup and update work that followed. The question was whether workctl does what it says. This page lists every finding, what became of it and where to look, the decisions behind the fixes, and [what is still open](#still-open).
 
-Every line was compared with the code at `b2e2f1e`. F24 and what this page says about release builds and the hook were compared again at `b6043d1`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
+Every line was compared with the code at `b2e2f1e`. F14, F24 and what this page says about release builds and the hook were compared again at `eab2f4a`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
 
 *Fixed* means that the fault is gone and that tests cover it. *Limit* means that workctl cannot prevent it, and that the README says so.
 
@@ -69,6 +69,7 @@ Needs the owner:
 Work that is left:
 
 - The dashboard's page does not show the warnings about overlap with work in review.
+- A claim that starts while another one creates its checkout can fail with Git's message `bad object worktrees/…/HEAD`. It changes nothing then and can be repeated. See the [portability plan](portability-test-plan.md#verdict).
 
 Limits of the approach. They are not going away by themselves:
 
