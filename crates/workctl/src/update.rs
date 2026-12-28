@@ -95,7 +95,13 @@ pub fn run(args: &UpdateArgs) -> Result<()> {
         None => None,
     };
     if let Some(interrupted) = &interrupted {
-        conclude(&install, &settings, &interrupted.to_string())?;
+        say!("{interrupted}")?;
+        if interrupted.is_wanted() {
+            // Its pin counts from now on. The record stays for a command that answers it.
+            install.save(&settings)?;
+        } else {
+            close(&install, &mut settings)?;
+        }
     }
     if args.check {
         // Only the repair needs the lock, and another update should not have to wait.
@@ -111,15 +117,15 @@ pub fn run(args: &UpdateArgs) -> Result<()> {
     if args.rollback {
         if interrupted.as_ref().is_some_and(Interrupted::rolled_back) {
             // This is the same rollback again, and it has just been reported.
-            return Ok(());
+            return close(&install, &mut settings);
         }
-        ensure_one_step(source, repair.as_ref(), interrupted.as_ref())?;
+        ensure_one_step(source, &mut settings, repair.as_ref(), interrupted.as_ref())?;
         return roll_back(source, settings);
     }
     if let Some(wanted) = args.to {
         return install_version(source, settings, wanted);
     }
-    install_latest(source, &settings)
+    install_latest(source, settings)
 }
 
 /// Repairs an interrupted update and removes what earlier ones left. Needs the lock.
@@ -143,26 +149,31 @@ impl Interrupted {
     fn rolled_back(&self) -> bool {
         self.installed && self.change.action == Action::Rollback
     }
+
+    /// Whether a person chose the version. That person can still repeat the command, so only what
+    /// answers it may take the change off the record: the same command, another version, or
+    /// `--unpin`. Agents share a copy, and one of them may only look or have automatic updates.
+    const fn is_wanted(&self) -> bool {
+        self.change.action.pins()
+    }
 }
 
 impl std::fmt::Display for Interrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (version, now) = (&self.change.version, &self.now);
-        let command = match self.change.action {
-            Action::Update => "workctl update".to_owned(),
-            Action::To => format!("workctl update --to {version}"),
-            Action::Rollback => "workctl update --rollback".to_owned(),
+        let what = match self.change.action {
+            // Nobody may have run a command for this one.
+            Action::Update => "update".to_owned(),
+            Action::To => format!("`workctl update --to {version}`"),
+            Action::Rollback => "`workctl update --rollback`".to_owned(),
         };
         if !self.installed {
             return write!(
                 f,
-                "The interrupted `{command}` has not installed workctl {version}. `workctl` is {now}"
+                "The interrupted {what} has not installed workctl {version}. `workctl` is {now}"
             );
         }
-        write!(
-            f,
-            "The interrupted `{command}` is finished: `workctl` is {now}"
-        )?;
+        write!(f, "The interrupted {what} is finished: `workctl` is {now}")?;
         if self.change.action.pins() {
             f.write_str(", and stays there until `workctl update --unpin`")?;
         }
@@ -170,11 +181,11 @@ impl std::fmt::Display for Interrupted {
     }
 }
 
-/// Takes an interrupted change out of the settings. If its binary is in place, its pin counts. The
-/// caller saves the settings, and has called [`tidy`], which leaves the old or the new binary.
+/// Looks up how an interrupted change ended. If its binary is in place, its pin counts. The caller
+/// saves the settings, and has called [`tidy`], which leaves the old or the new binary.
 // @spec WCTL-UPD-003, WCTL-UPD-006
 fn settle(source: Source<'_>, settings: &mut Settings) -> Result<Option<Interrupted>> {
-    let Some(change) = settings.change.take() else {
+    let Some(change) = settings.change.clone() else {
         return Ok(None);
     };
     let installed = source.install.is_result(CURRENT, &change)?;
@@ -206,8 +217,14 @@ fn state(source: Source<'_>) -> String {
 /// The order matters for a rollback. Without the record, the next `--rollback` is a new one that
 /// takes one more step, so nobody may have a reason to repeat this one.
 // @spec WCTL-UPD-003, WCTL-UPD-006
-fn conclude(install: &Install, settings: &Settings, message: &str) -> Result<()> {
+fn conclude(install: &Install, settings: &mut Settings, message: &str) -> Result<()> {
     say!("{message}")?;
+    close(install, settings)
+}
+
+/// Saves the settings without a change on record.
+fn close(install: &Install, settings: &mut Settings) -> Result<()> {
+    settings.change = None;
     install.save(settings)?;
     stop(Stop::ChangeClosed);
     Ok(())
@@ -257,12 +274,12 @@ fn set_automatic(install: &Install, mut settings: Settings, switch: Switch) -> R
 // @spec WCTL-UPD-003
 fn unpin(install: &Install, mut settings: Settings) -> Result<()> {
     settings.pin = None;
-    install.save(&settings)?;
+    close(install, &mut settings)?;
     say!("No longer pinned. Run `workctl update` to get the latest version")
 }
 
 /// Runs `workctl update` without an option.
-fn install_latest(source: Source<'_>, settings: &Settings) -> Result<()> {
+fn install_latest(source: Source<'_>, mut settings: Settings) -> Result<()> {
     if let Some(pin) = &settings.pin {
         bail!("workctl is pinned to {pin}; run `workctl update --unpin` first");
     }
@@ -273,7 +290,7 @@ fn install_latest(source: Source<'_>, settings: &Settings) -> Result<()> {
     if let Some(installed) = installed.filter(|installed| offer.version <= *installed) {
         return say!("workctl {installed} is up to date");
     }
-    apply(source, &offer, key.as_ref(), settings, Action::Update)?;
+    apply(source, &offer, key.as_ref(), &settings, Action::Update)?;
     if key.is_none() {
         say!("{DAMAGE_ONLY}")?;
     }
@@ -282,7 +299,7 @@ fn install_latest(source: Source<'_>, settings: &Settings) -> Result<()> {
         "Updated workctl{from} to {}. `workctl update --rollback` goes back",
         offer.version
     );
-    conclude(source.install, settings, &message)
+    conclude(source.install, &mut settings, &message)
 }
 
 /// Runs `workctl update --to`.
@@ -294,15 +311,14 @@ fn install_version(source: Source<'_>, mut settings: Settings, wanted: Version) 
         format!("workctl is now {wanted}, and stays there until `workctl update --unpin`");
     if version_of(source, &source.install.file(CURRENT)).ok() == Some(wanted) {
         settings.pin = Some(wanted.to_string());
-        source.install.save(&settings)?;
-        return say!("{message}");
+        return conclude(source.install, &mut settings, &message);
     }
     apply(source, &offer, key.as_ref(), &settings, Action::To)?;
     if key.is_none() {
         say!("{DAMAGE_ONLY}")?;
     }
     settings.pin = Some(wanted.to_string());
-    conclude(source.install, &settings, &message)
+    conclude(source.install, &mut settings, &message)
 }
 
 /// Downloads, checks and installs one version. A failure leaves the current one in place.
@@ -399,9 +415,12 @@ fn format_note(version: Version, format: Option<i64>) -> Option<String> {
 /// - An earlier version of workctl made the change and left no record of it, and the swap had put
 ///   the previous version back. That can be the rollback that is repeated now, or an update to a
 ///   version that was rolled back earlier. The files do not tell, so the user decides.
+///
+/// A refusal answers the interrupted change, so the next rollback is a new one.
 // @spec WCTL-UPD-002, WCTL-UPD-006
 fn ensure_one_step(
     source: Source<'_>,
+    settings: &mut Settings,
     repair: Option<&Repair>,
     interrupted: Option<&Interrupted>,
 ) -> Result<()> {
@@ -424,6 +443,7 @@ fn ensure_one_step(
     if !undone {
         return Ok(());
     }
+    close(source.install, settings)?;
     let next = if source.install.file(PREVIOUS).exists() {
         "; to go back further, run `workctl update --rollback` again"
     } else {
@@ -459,7 +479,7 @@ fn roll_back(source: Source<'_>, mut settings: Settings) -> Result<()> {
     settings.pin = Some(version.to_string());
     let message =
         format!("workctl is back to {version}, and stays there until `workctl update --unpin`");
-    conclude(install, &settings, &message)
+    conclude(install, &mut settings, &message)
 }
 
 /// Updates between tasks if the user turned that on. It never fails the command it follows.
@@ -509,11 +529,19 @@ fn try_automatic(notes: &mut Vec<String>) -> Result<()> {
         budget,
     };
     if let Some(interrupted) = settle(source, &mut settings)? {
-        notes.push(interrupted.to_string());
-        install.save(&settings)?;
-        if settings.pin.is_some() {
-            return Ok(());
+        if interrupted.is_wanted() {
+            // The note goes to whoever ran `init` or `finish`, so it answers nothing. And a newer
+            // version would replace the one that a repeated rollback goes back to.
+            let wait = if interrupted.installed {
+                ""
+            } else {
+                ". Automatic updates wait until that command is repeated, or until `workctl update --unpin`"
+            };
+            notes.push(format!("{interrupted}{wait}"));
+            return install.save(&settings);
         }
+        notes.push(interrupted.to_string());
+        close(&install, &mut settings)?;
     }
     let Some(key) = trusted_key()? else {
         notes.push(format!("automatic updates are on, but {NOT_AUTOMATIC}"));

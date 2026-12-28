@@ -267,7 +267,11 @@ impl Shelf {
     }
 
     fn ok(&self, args: &[&str]) -> Result<String> {
-        let out = self.run("workctl", args)?;
+        self.ok_by("workctl", args)
+    }
+
+    fn ok_by(&self, name: &str, args: &[&str]) -> Result<String> {
+        let out = self.run(name, args)?;
         ensure!(out.status.success(), "{args:?}: {out:?}");
         Ok(String::from_utf8(out.stdout)? + &String::from_utf8_lossy(&out.stderr))
     }
@@ -693,15 +697,16 @@ const STOPS: [&str; 6] = [
 /// the places where the command after it stops.
 #[cfg(debug_assertions)]
 fn after_each_stop(
+    shelf: &Shelf,
     args: &[&str],
     seconds: &[&str],
-    mut test: impl FnMut(&Shelf, &str) -> Result<()>,
+    mut test: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let shelf = Shelf::new()?;
-    shelf.publish("9.9.9", "9.9.9")?;
     let (installed, before) = (shelf.root.join("installed"), shelf.root.join("before"));
-    fs::copy(WORKCTL, &installed)?;
-    shelf.older(&before)?;
+    if !before.exists() {
+        fs::copy(WORKCTL, &installed)?;
+        shelf.older(&before)?;
+    }
     for point in STOPS {
         for second in seconds {
             // Links, because Windows scans every new copy for viruses when it starts, which is most
@@ -712,7 +717,7 @@ fn after_each_stop(
             fs::hard_link(&before, shelf.bin("workctl-previous"))?;
             shelf.set(&json!({}))?;
             ensure!(shelf.crash("workctl", args, point)?, "{point}");
-            test(&shelf, second).with_context(|| format!("{args:?}, {point}, then {second}"))?;
+            test(second).with_context(|| format!("{args:?}, {point}, then {second}"))?;
             shelf.holds(&["update.json", "update.lock", "workctl", "workctl-previous"])?;
             let settings = shelf.settings()?;
             ensure!(settings["change"].is_null(), "{point}: {settings}");
@@ -726,7 +731,9 @@ fn after_each_stop(
 #[cfg(debug_assertions)]
 fn reaches_its_version(args: &[&str], version: &str, pin: Option<&str>) -> Result<()> {
     let seconds = ["", "update-repair-step", "update-change-closed"];
-    after_each_stop(args, &seconds, |shelf, second| {
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
+    after_each_stop(&shelf, args, &seconds, |second| {
         // At the last stop, the first run had already said so.
         if shelf.settings()?.get("change").is_some() {
             shelf.insist(args, second)?;
@@ -737,6 +744,27 @@ fn reaches_its_version(args: &[&str], version: &str, pin: Option<&str>) -> Resul
         ensure!(shelf.settings()?["pin"].as_str() == pin);
         Ok(())
     })
+}
+
+/// Checks what other commands left of a change that is `open`, and then repeats it.
+#[cfg(debug_assertions)]
+fn still_reaches(shelf: &Shelf, args: &[&str], version: &str, open: bool) -> Result<()> {
+    let (now, settings) = (shelf.version("workctl")?, shelf.settings()?);
+    ensure!(
+        now == version || (open && now == INSTALLED),
+        "{now}, {settings}"
+    );
+    let pin = (now == version).then_some(version);
+    ensure!(settings["pin"].as_str() == pin, "{now}, {settings}");
+    ensure!(settings.get("change").is_some() == open, "{settings}");
+    // The user knows how it ended if it is not open.
+    if open {
+        shelf.insist(args, "")?;
+    }
+    ensure!(shelf.version("workctl")? == version);
+    ensure!(shelf.version("workctl-previous")? == INSTALLED);
+    ensure!(shelf.settings()?["pin"] == version);
+    Ok(())
 }
 
 /// In particular, it does not lead back to the version that the user wanted to leave.
@@ -761,31 +789,29 @@ fn an_update_repeated_after_any_stop_is_reached_without_a_pin() -> Result<()> {
     reaches_its_version(&["update"], "9.9.9", None)
 }
 
-/// Other commands settle an interrupted change too, and leave the version that the files have.
+/// Another terminal can look, or turn automatic updates off, before the user repeats the command.
+/// The version and the pin belong together then, and the repeated command still does what it is for.
 // @spec WCTL-UPD-003, WCTL-UPD-006
 #[cfg(debug_assertions)]
 #[test]
-fn a_check_after_any_stop_leaves_the_pin_that_belongs_to_the_version() -> Result<()> {
+fn a_command_that_chooses_no_version_leaves_the_interrupted_one_open() -> Result<()> {
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
     let cases: [(&[&str], &str); 2] = [
         (&["update", "--rollback"], "0.0.1"),
         (&["update", "--to", "9.9.9"], "9.9.9"),
     ];
     for (args, version) in cases {
-        after_each_stop(args, &["update-repair-step"], |shelf, second| {
+        after_each_stop(&shelf, args, &["update-repair-step"], |second| {
             let open = shelf.settings()?.get("change").is_some();
             for point in [second, second, second, ""] {
                 shelf.crash(shelf.survivor()?, &["update", "--check"], point)?;
             }
-            let (now, pin) = (shelf.version("workctl")?, shelf.settings()?);
-            let expected: &[&str] = if open {
-                &[version, INSTALLED]
-            } else {
-                &[version]
-            };
-            ensure!(expected.contains(&now.as_str()), "{now}");
-            let pin = pin["pin"].as_str();
-            ensure!(pin == (now == version).then_some(version), "{now}, {pin:?}");
-            Ok(())
+            shelf.ok_by(shelf.survivor()?, &["update", "--auto", "off"])?;
+            if shelf.settings()?["pin"].is_string() {
+                shelf.refused_by(shelf.survivor()?, &["update"], "is pinned to")?;
+            }
+            still_reaches(&shelf, args, version, open)
         })?;
     }
     Ok(())
@@ -796,8 +822,10 @@ fn a_check_after_any_stop_leaves_the_pin_that_belongs_to_the_version() -> Result
 #[cfg(debug_assertions)]
 #[test]
 fn a_rollback_after_an_update_stopped_anywhere_never_goes_too_far() -> Result<()> {
+    let shelf = Shelf::new()?;
+    shelf.publish("9.9.9", "9.9.9")?;
     for args in [&["update"][..], &["update", "--to", "9.9.9"]] {
-        after_each_stop(args, &[""], |shelf, _| {
+        after_each_stop(&shelf, args, &[""], |_| {
             let rollback = ["update", "--rollback"];
             let out = shelf.run(shelf.survivor()?, &rollback)?;
             let shown = String::from_utf8_lossy(&out.stdout);
@@ -847,23 +875,85 @@ fn a_rollback_that_was_interrupted_without_a_record_is_left_to_the_user() -> Res
     Ok(())
 }
 
-/// The pin of an interrupted rollback counts, although the user has not repeated it.
+/// Any agent can run `init` or `finish` before the user repeats an interrupted command. The update
+/// after it keeps the pin, installs nothing, and leaves the command to be repeated.
 // @spec WCTL-UPD-003, WCTL-UPD-004, WCTL-UPD-006
 #[cfg(debug_assertions)]
 #[test]
-fn an_automatic_update_respects_an_interrupted_rollback() -> Result<()> {
+fn an_automatic_update_leaves_an_interrupted_choice_to_the_user() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
+    shelf.publish("0.0.2", "0.0.2")?;
+    shelf.publish(&next, &next)?;
+    let cases: [(&[&str], &str); 2] = [
+        (&["update", "--rollback"], "0.0.1"),
+        (&["update", "--to", "0.0.2"], "0.0.2"),
+    ];
+    for (args, version) in cases {
+        after_each_stop(&shelf, args, &[""], |_| {
+            let open = shelf.settings()?.get("change").is_some();
+            // On two days.
+            for _ in 0..2 {
+                let mut settings = shelf.settings()?;
+                settings["auto"] = json!(true);
+                settings["checked_at"] = json!(0);
+                let pinned = settings["pin"].is_string();
+                shelf.set(&settings)?;
+                let shown = shelf.ok_by(shelf.survivor()?, &["init", "--create-repo"])?;
+                let finished = format!("is finished: `workctl` is {version}");
+                let waits = "Automatic updates wait until that command is repeated";
+                let told = shown.contains(&finished) || shown.contains(waits);
+                ensure!(told != pinned, "{shown}");
+            }
+            still_reaches(&shelf, args, version, open)
+        })?;
+    }
+    Ok(())
+}
+
+/// Whoever does not want the interrupted version after all is not stuck with it.
+// @spec WCTL-UPD-003, WCTL-UPD-004, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn unpin_drops_an_interrupted_rollback_and_automatic_updates_go_on() -> Result<()> {
     let shelf = Shelf::signed()?;
     let next = next_in_series()?;
     shelf.publish(&next, &next)?;
     shelf.set(&json!({"auto": true}))?;
     shelf.older(&shelf.bin("workctl-previous"))?;
-    ensure!(shelf.crash("workctl", &["update", "--rollback"], "update-installed")?);
-    let out = shelf.run("workctl-previous", &["init", "--create-repo"])?;
-    let shown = String::from_utf8_lossy(&out.stderr);
-    ensure!(out.status.success(), "{out:?}");
-    ensure!(shown.contains("is finished: `workctl` is 0.0.1"), "{shown}");
-    ensure!(shelf.version("workctl")? == "0.0.1");
-    ensure!(shelf.settings()?["pin"] == "0.0.1");
+    let rollback = ["update", "--rollback"];
+    ensure!(shelf.crash("workctl", &rollback, "update-previous-aside")?);
+    let shown = shelf.ok_by("workctl", &["init", "--create-repo"])?;
+    ensure!(
+        shown.contains("or until `workctl update --unpin`"),
+        "{shown}"
+    );
+    ensure!(shelf.version("workctl")? == INSTALLED);
+
+    shelf.ok(&["update", "--unpin"])?;
+    ensure!(shelf.settings()?.get("change").is_none());
+    shelf.set(&json!({"auto": true}))?;
+    let shown = shelf.ok(&["init", "--create-repo"])?;
+    ensure!(!shown.contains("interrupted"), "{shown}");
+    ensure!(shelf.version("workctl")? == next);
+    Ok(())
+}
+
+/// Nobody has to have run a command for it, so the note names none.
+// @spec WCTL-UPD-004, WCTL-UPD-006
+#[cfg(debug_assertions)]
+#[test]
+fn an_interrupted_automatic_update_is_not_reported_as_a_command() -> Result<()> {
+    let shelf = Shelf::signed()?;
+    let next = next_in_series()?;
+    shelf.publish(&next, &next)?;
+    shelf.set(&json!({"auto": true}))?;
+    let init = ["init", "--create-repo"];
+    ensure!(shelf.crash("workctl", &init, "update-installed")?);
+    let shown = shelf.ok_by("workctl-previous", &["update", "--check"])?;
+    let expected = format!("The interrupted update is finished: `workctl` is {next}");
+    ensure!(shown.contains(&expected), "{shown}");
+    ensure!(shelf.settings()?.get("change").is_none());
     Ok(())
 }
 
