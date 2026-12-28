@@ -43,15 +43,16 @@ struct Built {
 
 // @spec WCTL-SELF-001
 pub fn main() -> Result<()> {
-    let rev_parse = |what| {
-        git(
-            Path::new("."),
-            &["rev-parse", "--path-format=absolute", what],
-        )
+    let rev_parse = |what| -> Result<PathBuf> {
+        let args = ["rev-parse", "--path-format=absolute", what];
+        // Git separates folders with `/` on Windows too. Put together again, a path has only `\`.
+        Ok(Path::new(&git(Path::new("."), &args)?)
+            .components()
+            .collect())
     };
     let repo = Repo {
-        root: rev_parse("--show-toplevel")?.into(),
-        common: rev_parse("--git-common-dir")?.into(),
+        root: rev_parse("--show-toplevel")?,
+        common: rev_parse("--git-common-dir")?,
     };
     // It is released when the process ends, however that happens.
     let mut lock = repo.lock()?;

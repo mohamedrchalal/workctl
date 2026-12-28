@@ -6,6 +6,8 @@ This repository is developed with workctl itself. Several agents share it, so ta
 
 Run `scripts/workctl` (`scripts\workctl.cmd` in PowerShell or cmd). It starts the copy in `<git common dir>/bin`, which was built from the target branch. **Never coordinate with `target/debug/workctl` or `cargo run`.** That is the program you are changing: it can be broken, it can write a newer ledger, and on Windows a running copy blocks your own build.
 
+Called by its full path, the script also works from a folder in no repository. It then acts in the checkout that it belongs to.
+
 The target branch is a setting and not always `main`. `scripts/workctl config` shows it, with the checks in force.
 
 ## A task from start to finish
@@ -42,7 +44,7 @@ scripts/workctl integrate publish <ID> --agent <you> --review <identity>
 
 ## For the coordinator only
 
-- After a merge that changes workctl: `cargo run --locked --example self_install`, in any checkout. It builds the tip of the target branch and replaces the copy, also while the old one runs. That one stays as `workctl-previous`.
+- After a merge that changes workctl: `cargo run --locked --example self_install`, in any checkout. It builds the tip of the target branch and replaces the copy, also while the old one runs. That one stays beside it as `workctl-previous`, in case you have to put it back.
 - After a merge that changes the checks in `workctl.toml`: read them with `scripts/workctl trust` and approve them. Until then `verify` runs none.
 - In a new clone: `cargo run --locked --example self_install`, then `scripts/workctl init --hook`, with `--target <branch>` if it is not `main`.
 
