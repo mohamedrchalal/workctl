@@ -6,16 +6,27 @@ This page says what has run where, which gaps the first review found, and what h
 
 **Not ready for a portable release.** workctl has never been compiled or run on macOS or on arm64. CI has never run on any system, so all evidence comes from one Windows machine and from a container on it.
 
-| Platform | Evidence at `58f899c`, on 2026-12-28 |
+| Platform | Evidence at `0bb6c13`, on 2026-12-28 |
 |---|---|
-| Windows 11 x86_64, Git 2.51.1 | Debug build: 397 of 397 tests pass. Release build: 280 of 280. Formatting, clippy, `spec-check` and the recovery demo pass |
-| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 395 of 395 tests pass. Release build: 279 of 279. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Windows 11 x86_64, Git 2.51.1 | Debug build: 401 of 401 tests pass. Release build: 284 of 284. Formatting, clippy, `spec-check` and the recovery demo pass |
+| Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 399 of 399 tests pass. Release build: 283 of 283. Formatting, clippy, `spec-check` and the recovery demo pass |
 | Linux on a machine of its own, other distributions, arm64 | None |
 | macOS | None |
 
-Both used Rust 1.100. `58f899c` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
+Both used Rust 1.100. `0bb6c13` is the last commit that changed code. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
 
-Several agents that claim at the same moment were tested separately. `simultaneous_claims_on_overlapping_tasks_have_one_winner` passed 2000 of 2000 times in the container, started 24 at a time, and 240 of 240 times on Windows, 4 at a time. Before the fix, at `7425660`, 28 of 1600 runs in the container failed. Both Linux suites and 1000 more repetitions also passed while the container was busy with other work.
+Several agents that claim at the same moment were tested separately, at `58f899c`. `simultaneous_claims_on_overlapping_tasks_have_one_winner` passed 2000 of 2000 times in the container, started 24 at a time, and 240 of 240 times on Windows, 4 at a time. Before the fix, at `7425660`, 28 of 1600 runs in the container failed. Both Linux suites and 1000 more repetitions also passed while the container was busy with other work.
+
+Commands that create the ledger of a new clone at the same moment were measured at `0bb6c13`, 16 at a time, with the commit before the fix, `c2eb829`, for comparison. A round counts as failed if one `init` or `add` failed. The mix has four each of `init`, `add`, `ready` and `summary`.
+
+| System | Commands | Rounds with a failure before | Rounds with a failure now |
+|---|---|---|---|
+| Linux container | `init` | 13 of 7400 | 0 of 7900 |
+| Linux container | Mix | 83 of 1600 | 0 of 3400 |
+| Windows | `init` | 0 of 610 | 0 of 610 |
+| Windows | Mix | 10 of 340 | 0 of 340 |
+
+Before, `ready` and `summary` also often answered `no such table: tasks` in the mix. That never happened again. In the container, `init` was also killed at a random moment, 3100 times. The next `init` completed the ledger every time.
 
 Until `c76f74d`, two tests in `tests/hook.rs` failed in a release build. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire, and a release build ignores that variable on purpose. Now they change the time in their own ledger, and both run completely in either build.
 
@@ -58,6 +69,7 @@ Full claim-to-publication flows also passed on Windows with a Unicode and emoji 
 | `exec-build` runs the same programs as checks | `a_generic_repository_has_no_rust_steps_and_no_silent_ones` | Both |
 | Exclusive claim and transfer lock | `simultaneous_claims_on_overlapping_tasks_have_one_winner`, `concurrent_transfers_have_one_winner_and_every_change_survives` | Both |
 | A claim is not disturbed by a checkout that another one is creating, and that checkout is not called damaged | `a_checkout_whose_head_names_no_commit_stops_nobody_else`, `a_checkout_that_a_claim_is_still_writing_is_not_called_damaged`, `only_the_claim_that_creates_a_checkout_hides_what_is_in_it`, `a_lock_that_disappears_while_git_looks_stops_nobody` | Both |
+| Commands that create the ledger at the same moment wait for each other, and one that failed or was killed blocks nobody | `a_ledger_that_somebody_is_creating_is_waited_for_by_every_command_that_writes`, `a_ledger_whose_creation_failed_counts_as_none_until_the_next_command_creates_it`, `a_creation_that_was_killed_is_explained_to_readers_and_repaired_by_init` | Both |
 | Lease replacement survives interruption | `an_interrupted_transfer_keeps_the_previous_owner_and_the_same_command_finishes_it`, `a_failed_commit_restores_the_previous_lease_file` | Both |
 | A lease file that another program holds open | `a_lease_file_held_open_stops_a_new_owner_until_it_is_closed` | Windows only, where it matters |
 | Task IDs that differ only by case | `unsafe_and_ambiguous_task_ids_never_reach_the_filesystem` | Both |
@@ -104,7 +116,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 **G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs` starts it with arguments that contain spaces, without an installed copy, from outside a repository, and in a checkout that Git cannot read. On Windows it does the same with `scripts/workctl.cmd` as well. On Linux it uses the script as Git checked it out, so a wrong mode would fail.
 
-**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `58f899c` on Linux, 279 tests run instead of 395, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
+**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `0bb6c13` on Linux, 283 tests run instead of 399, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
 
 **G7 (tested). Recovery while another program holds the lease file open.** On Windows, `recover --resume` stopped with `Access is denied`. The owner stayed the same, the work survived, and the same command succeeded once the file was closed. This is safe, and has a test now. A `heartbeat` was unaffected.
 
@@ -120,7 +132,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 ## Test plan
 
-"Done" means that it ran on the systems named, at `58f899c`.
+"Done" means that it ran on the systems named, at `0bb6c13`.
 
 | # | Priority | Test to add or run | Closes | Where | Passes when |
 |---|---|---|---|---|---|
