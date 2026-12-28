@@ -657,6 +657,23 @@ fn a_detached_head_frees_nobody_from_the_lease_or_the_scope() -> Result<()> {
         .env("WORKCTL_FIXTURE_NOW", (NOW + 100_000).to_string());
     ensure!(!late.output()?.status.success(), "an expired claim is one");
 
+    // Git does not switch branches during a merge, so the merge has to end first.
+    shop.git_in(&tree, &["reset", "-q", "--hard"])?;
+    shop.write("a/x.txt", "others\n")?;
+    shop.passes(&shop.repo, PERSON, &["-a"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    let back_from_merge = [
+        "is claimed by `ada`",
+        "`git merge --abort`",
+        "`git switch task/app-1`",
+    ];
+    shop.refused(&tree, holder, &[], &back_from_merge)?;
+    shop.git_in(&tree, &["merge", "--abort"])?;
+    shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    shop.passes(&tree, holder, &[])?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+
     // The lease file names another task, which is in review. The ledger knows whose checkout it is.
     let lease = tree.join(".worktree-lease.json");
     let kept = fs::read_to_string(&lease)?;
@@ -739,6 +756,19 @@ fn a_detached_commit_without_the_submission_is_refused() -> Result<()> {
     let parts = ["`task/app-1`", "`git rebase --abort`"];
     shop.refused(&tree, PERSON, &["--allow-empty"], &parts)?;
     shop.git_in(&tree, &["rebase", "--abort"])?;
+    // On some disks the branch has more than one spelling, and a rebase of any moves it.
+    if shop.repo.join(".git/REFS").exists() {
+        shop.git_in(&tree, &["switch", "-q", "Task/APP-1"])?;
+        let mut rebase = shop.command(&tree, "git")?;
+        let rebase = rebase
+            .args(["rebase", "-q", "--exec", "false", "HEAD~1"])
+            .output()?;
+        ensure!(!rebase.status.success(), "{}", shown(&rebase));
+        let parts = ["`Task/APP-1`", "`git rebase --abort`"];
+        shop.refused(&tree, PERSON, &["--allow-empty"], &parts)?;
+        shop.git_in(&tree, &["rebase", "--abort"])?;
+        shop.git_in(&tree, &["switch", "-q", "task/app-1"])?;
+    }
 
     // By hand, the check is as strict where no task is.
     shop.git(&["switch", "-q", "--detach"])?;
@@ -755,6 +785,29 @@ fn a_detached_commit_without_the_submission_is_refused() -> Result<()> {
     )?;
     shop.git_in(&tree, &["switch", "-q", "--detach"])?;
     shop.refused(&tree, PERSON, &["--allow-empty"], &["moved", "reopen"])?;
+    Ok(())
+}
+
+/// Older versions did not record the submitted commit. The first attempt to claim the review does.
+// @spec WCTL-HOOK-002, WCTL-INT-001
+#[test]
+fn a_submission_from_an_older_version_is_recorded_before_a_candidate() -> Result<()> {
+    let (shop, tree, _) = Shop::submitted()?;
+    let ledger = rusqlite::Connection::open(shop.repo.join(".git/workctl.db"))?;
+    let removed = ledger.execute(
+        "UPDATE events SET payload = json_remove(payload, '$.submitted_oid') WHERE event_type = 'task_finished'",
+        [],
+    )?;
+    ensure!(removed == 1);
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    let claim = "workctl integrate claim APP-1 --agent <NAME>";
+    shop.refused(&tree, PERSON, &[], &["older version", claim])?;
+    // The target has moved on, so this grants nothing.
+    let args = ["integrate", "claim", "APP-1", "--agent", "rita"];
+    let out = shop.command(&shop.repo, WORKCTL)?.args(args).output()?;
+    ensure!(!out.status.success(), "{}", shown(&out));
+    shop.passes(&tree, PERSON, &[])?;
     Ok(())
 }
 

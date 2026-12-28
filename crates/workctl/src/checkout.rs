@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -597,10 +597,10 @@ impl RepoLayout {
         if !self.task_branches.contains(&without_case(&full)) {
             return Ok(None);
         }
-        let Some((stored, tip)) = self.find_in_any_case(&full)? else {
+        let base = rules.base();
+        let Some((stored, tip)) = self.find_in_any_case(&full, &base)? else {
             return Ok(None);
         };
-        let base = rules.base();
         let found = run_git(
             Some(&self.start),
             &["rev-list", "--date-order", &tip, "--not", &base, "--"],
@@ -622,12 +622,14 @@ impl RepoLayout {
     /// other one.
     ///
     /// All spellings are listed first: Git answers for the exact name even if its list has another
-    /// one with other commits. Two with the same commit hide nothing. A claim that adopts a branch
-    /// from the list leaves such a pair, and may have been interrupted then.
+    /// one with other commits. That is refused only if commits would be hidden, which neither the
+    /// target nor the branch that a claim continues has. A claim itself leaves two spellings when it
+    /// creates its branch beside one from the list, and may be interrupted then.
     // @spec WCTL-LEASE-007
-    fn find_in_any_case(&self, full: &str) -> Result<Option<(String, String)>> {
+    fn find_in_any_case(&self, full: &str, base: &str) -> Result<Option<(String, String)>> {
+        let opened = find_commit(&self.common_dir, full)?;
         if !branch_files_ignore_case(&self.common_dir)? {
-            return Ok(find_commit(&self.common_dir, full)?.map(|tip| (full.to_owned(), tip)));
+            return Ok(opened.map(|tip| (full.to_owned(), tip)));
         }
         let args = [
             "for-each-ref",
@@ -635,23 +637,45 @@ impl RepoLayout {
             "refs/heads/",
         ];
         let stored = run_git(Some(&self.common_dir), &args)?;
-        let similar: Vec<(&str, &str)> = stored
+        let mut similar: Vec<(&str, &str)> = stored
             .lines()
             .filter_map(|line| line.split_once(' '))
             .filter(|(_, name)| without_case(name) == without_case(full))
             .collect();
-        let exact = similar.iter().find(|(_, name)| *name == full);
-        let Some((tip, name)) = exact.or(similar.first()) else {
-            return Ok(None);
+        // What the name leads to comes first. A claim continues that and nothing else.
+        similar.sort_by_key(|(tip, name)| (opened.as_deref() != Some(*tip), *name != full));
+        let usable = match &opened {
+            Some(tip) => {
+                ensure!(
+                    similar.first().is_some_and(|(first, _)| first == tip),
+                    "`{}` changed while it was being read; try again",
+                    short_name(full)
+                );
+                1
+            }
+            None => similar.len(),
         };
-        if let Some((_, other)) = similar.iter().find(|(other, _)| other != tip) {
-            bail!(
-                "`{}` and `{}` would be the same branch on this disk, but have different commits; rename one of them",
-                short_name(name),
-                short_name(other)
-            );
+        for (tip, name) in similar.iter().take(usable) {
+            if !self.hides_commits(&similar, tip, base)? {
+                return Ok(Some(((*name).to_owned(), (*tip).to_owned())));
+            }
         }
-        Ok(Some(((*name).to_owned(), (*tip).to_owned())))
+        ensure!(similar.is_empty(), "{}", explain_mix_up(&similar, full));
+        Ok(None)
+    }
+
+    /// Returns `true` if a branch in `similar` has commits that neither `kept` nor `base` has.
+    // @spec WCTL-LEASE-007
+    fn hides_commits(&self, similar: &[(&str, &str)], kept: &str, base: &str) -> Result<bool> {
+        let others = similar.iter().map(|(tip, _)| *tip);
+        let others: Vec<&str> = others.filter(|tip| *tip != kept).collect();
+        if others.is_empty() {
+            return Ok(false);
+        }
+        let mut args = vec!["rev-list", "--max-count=1"];
+        args.extend(others);
+        args.extend(["--not", base, kept, "--"]);
+        Ok(!run_git(Some(&self.start), &args)?.is_empty())
     }
 
     /// Lists the newest commits for a refusal. Subjects are other people's text, so they are cut
@@ -926,6 +950,28 @@ fn list_branches(cwd: &Path) -> Result<String> {
 /// Shortens the full name of a branch to the one that people use.
 fn short_name(full: &str) -> &str {
     full.strip_prefix("refs/heads/").unwrap_or(full)
+}
+
+/// Says how to untangle branches that share a file. Git can take one for the other there: renaming
+/// or deleting the one in its list also moves the file of the other, and the commits that nobody
+/// named are lost. So each gets a new name by its commit first. The branch that Git opens leads the
+/// list, because then it can delete both.
+// @spec WCTL-LEASE-007
+fn explain_mix_up(similar: &[(&str, &str)], full: &str) -> String {
+    let each = |show: &dyn Fn(usize, &str, &str) -> String| {
+        let shown = similar.iter().enumerate();
+        let shown: Vec<String> = shown
+            .map(|(at, (tip, name))| show(at + 1, tip, short_name(name)))
+            .collect();
+        shown.join(" and ")
+    };
+    format!(
+        "{} would be the same branch on this disk, and one has commits that the other lacks. Do not rename or delete them yet, because that can lose commits. First keep the commits under new names: {}. Then move or remove the checkout that has an old name, if there is one, and delete the old names one at a time: {}. If one was the work for this task, `git branch -m <NEW-NAME> {}` gives it back",
+        each(&|_, tip, name| format!("`{name}` ({tip})")),
+        each(&|at, tip, _| format!("`git branch <NEW-NAME-{at}> {tip}`")),
+        each(&|_, _, name| format!("`git branch -D {name}`")),
+        short_name(full)
+    )
 }
 
 /// Makes names equal that a file system without letter case could take for the same one. Going

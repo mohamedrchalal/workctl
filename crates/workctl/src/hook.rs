@@ -86,21 +86,23 @@ fn check(args: &VerifyWriteArgs) -> Result<()> {
 // @spec WCTL-HOOK-002, WCTL-INT-005, WCTL-INT-008
 fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
     let root = repo_root()?;
-    let id = find_task(conn, &git_common_dir()?, &root, peek_lease_file(&root))?
+    let common_dir = git_common_dir()?;
+    let id = find_task(conn, &common_dir, &root, peek_lease_file(&root))?
         .context("HEAD is detached, and this checkout belongs to no task; claim one first")?;
     let task = fetch_task(conn, &id)?.with_context(|| format!("task `{id}` not found"))?;
     if task.state != "in_review" {
         bail!("{}", explain_detached(&task, &root)?);
     }
     if let Some(branch) = paused_branch_at(&root)?
-        && Some(&branch) == task.branch.as_ref()
+        && let Some(submitted) = &task.branch
+        && same_branch(&common_dir, &branch, submitted)?
     {
         bail!(
             "a rebase or bisect of `{branch}` is in progress, and a rebase would replace what was submitted; end it with `git rebase --abort` or `git bisect reset`"
         );
     }
     check_reviewer(conn, &task, caller)?;
-    let submission = reviewed_source(conn, &task)?;
+    let submission = reviewed_source(conn, &task).map_err(|why| explain_unpinned(why, &id))?;
     let contained = is_ancestor(&submission, "HEAD")?
         || match merge_head()? {
             Some(merged) => is_ancestor(&submission, &merged)?,
@@ -113,6 +115,18 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
     Ok(id)
 }
 
+/// Adds the way out for a submission from an older version, which did not record the commit. Claiming
+/// a review does that first, also if the claim is then refused because there is no candidate yet.
+// @spec WCTL-INT-001
+fn explain_unpinned(why: anyhow::Error, id: &str) -> anyhow::Error {
+    if !why.to_string().starts_with("no submission pin") {
+        return why;
+    }
+    anyhow!(
+        "the commit that was submitted for `{id}` is not recorded, because an older version finished the task\nRun `workctl integrate claim {id} --agent <NAME>` once. That records it, even if the claim is refused because the target branch has moved on. Then commit again."
+    )
+}
+
 /// Says why a detached HEAD is no place for work on a task that is not in review.
 fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
     let id = &task.id;
@@ -120,7 +134,14 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
         "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
     } else {
         let branch = task.branch.as_deref().unwrap_or("<BRANCH>");
-        format!("go back with `git switch {branch}`, which keeps your staged changes")
+        // `git switch` refuses to leave a merge.
+        if merge_head()?.is_some() {
+            format!(
+                "keep a copy of the files that you resolved, end the merge with `git merge --abort`, go back with `git switch {branch}` and merge again there"
+            )
+        } else {
+            format!("go back with `git switch {branch}`, which keeps your staged changes")
+        }
     };
     Ok(if task.state == "claimed" {
         format!(

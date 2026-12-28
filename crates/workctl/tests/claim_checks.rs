@@ -547,36 +547,164 @@ fn a_branch_in_other_letter_case_is_never_adopted_silently() -> Result<()> {
     Ok(())
 }
 
-/// Nobody can say which of the two the claim would hide or continue.
+/// The commands that a refusal gives, in their order, with a name for each `<NEW-NAME-…>`.
+fn commands(errors: &str) -> Vec<String> {
+    let quoted = errors.split('`').skip(1).step_by(2);
+    quoted
+        .filter(|text| text.starts_with("git ") && !text.contains("<NEW-NAME>"))
+        .map(|text| text.replace("<NEW-NAME-", "kept-").replace('>', ""))
+        .collect()
+}
+
+/// Nobody can say which of the two the claim would hide or continue. Whoever follows the advice
+/// loses neither, although Git can take one branch for the other when it renames or deletes them.
 // @spec WCTL-LEASE-007
 #[test]
 fn two_branches_that_the_disk_would_mix_up_stop_a_claim() -> Result<()> {
-    for (second, packed) in [
-        ("task/APP-1", true),
+    for (first, second, own, packed) in [
+        ("Task/app-1", "task/APP-1", 1, true),
+        ("Task/app-1", "task/APP-1", 1, false),
         // The name that the claim would use exists itself, and Git finds it first.
-        ("task/app-1", true),
-        ("task/app-1", false),
+        ("Task/app-1", "task/app-1", 1, true),
+        ("Task/app-1", "task/app-1", 1, false),
+        ("task/APP-1", "task/app-1", 1, false),
+        // It hides the other one also if it has nothing of its own.
+        ("Task/app-1", "task/app-1", 0, false),
     ] {
+        let case = format!("{first}, {second} with {own}, packed: {packed}");
         let desk = Desk::new()?;
         if !case_is_ignored(&desk)? {
             return Ok(());
         }
         desk.add("APP-1", "a/**", "")?;
-        desk.commits("Task/app-1", "main", &numbered(1))?;
+        desk.commits(first, "main", &numbered(1))?;
+        let precious = git(&desk.repo, &["rev-parse", first])?;
         pack(&desk)?;
-        desk.commits(second, "main", &["other work".to_owned()])?;
+        desk.commits(second, "main", &vec!["other work".to_owned(); own])?;
         if packed {
             git(&desk.repo, &["pack-refs", "--all", "--prune"])?;
         }
+        let other = git(&desk.repo, &["rev-parse", second])?;
+        let mut advice = Vec::new();
         for more in [&[][..], &["--adopt-branch"]] {
             let args = [&["claim", "APP-1", "--agent", "ada"], more].concat();
             let errors = refused(&desk.run(&args)?)?;
-            for branch in ["Task/app-1", second] {
-                ensure!(errors.contains(&format!("`{branch}`")), "{errors}");
+            for (branch, tip) in [(first, &precious), (second, &other)] {
+                ensure!(
+                    errors.contains(&format!("`{branch}` ({tip})")),
+                    "{case}: {errors}"
+                );
+            }
+            advice = commands(&errors);
+        }
+        ensure!(!desk.tree("APP-1").exists(), "{case}");
+
+        ensure!(advice.len() == 4, "{case}: {advice:?}");
+        for command in &advice {
+            let words: Vec<&str> = command.split(' ').skip(1).collect();
+            git(&desk.repo, &words).with_context(|| case.clone())?;
+        }
+        for tip in [&precious, &other] {
+            let kept = git(
+                &desk.repo,
+                &["branch", "--list", "kept-*", "--contains", tip],
+            )?;
+            ensure!(!kept.is_empty(), "{case}: {tip} is lost");
+        }
+        desk.ok(&["claim", "APP-1", "--agent", "ada"])?;
+    }
+    Ok(())
+}
+
+/// A branch whose commits all landed hides nothing and loses nothing, however it is spelled. The
+/// claim makes its own branch beside it, and an interruption there can be repeated.
+// @spec WCTL-LEASE-007, WCTL-REC-005
+#[test]
+fn landed_branches_in_other_letter_case_do_not_stop_a_first_claim() -> Result<()> {
+    let newer = ["commit", "-q", "--allow-empty", "-m", "newer"];
+    for landed in [
+        &["Task/app-1"][..],
+        &["task/APP-1"],
+        &["Task/app-1", "task/APP-1"],
+    ] {
+        for more in [&[][..], &["--adopt-branch"]] {
+            for fault in [
+                None,
+                Some("worktree-provisioned"),
+                Some("lease-installed"),
+                Some("before-commit"),
+            ] {
+                let case = format!("{landed:?}, {more:?}, {fault:?}");
+                let desk = Desk::new()?;
+                desk.add("APP-1", "a/**", "")?;
+                for branch in landed {
+                    git(&desk.repo, &["branch", branch])?;
+                    pack(&desk)?;
+                    git(&desk.repo, &newer)?;
+                }
+                let start = git(&desk.repo, &["rev-parse", "main"])?;
+                let args = [&["claim", "APP-1", "--agent", "ada"], more].concat();
+                if fault.is_some() {
+                    let out = desk.call(&desk.repo, NOW, &args, fault)?;
+                    ensure!(out.status.code() == Some(FAULT_EXIT), "{case}: {out:?}");
+                    git(&desk.repo, &newer)?;
+                }
+                desk.ok(&args).with_context(|| case.clone())?;
+                let head = git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])?;
+                ensure!(head == start, "{case}");
+                let event = desk.claimed_event("APP-1")?;
+                ensure!(event.get("adopted_commits").is_none(), "{case}: {event}");
             }
         }
-        ensure!(!desk.tree("APP-1").exists());
     }
+    Ok(())
+}
+
+/// If one of the branches has everything that the others have, that is the one to decide about.
+// @spec WCTL-LEASE-007
+#[test]
+fn a_branch_that_contains_the_other_spelling_can_be_adopted() -> Result<()> {
+    let desk = Desk::new()?;
+    if !case_is_ignored(&desk)? {
+        return Ok(());
+    }
+    desk.add("APP-1", "a/**", "")?;
+    desk.commits("Task/app-1", "main", &numbered(1))?;
+    pack(&desk)?;
+    desk.commits("task/APP-1", "Task/app-1", &["on top".to_owned()])?;
+    let tip = git(&desk.repo, &["rev-parse", "task/APP-1"])?;
+    pack(&desk)?;
+    let plain = ["claim", "APP-1", "--agent", "ada"];
+    let errors = refused(&desk.run(&plain)?)?;
+    ensure!(
+        errors.contains("Branch `task/APP-1` has 2 commits"),
+        "{errors}"
+    );
+    let adopt = [&plain[..], &["--adopt-branch"]].concat();
+    let out = desk.call(&desk.repo, NOW, &adopt, Some("worktree-provisioned"))?;
+    ensure!(out.status.code() == Some(FAULT_EXIT), "{out:?}");
+    desk.ok(&adopt)?;
+    ensure!(git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])? == tip);
+    Ok(())
+}
+
+/// Git opens the file for every spelling. A longer branch in its list does not change that, so a
+/// claim must not say that it continues the longer one.
+// @spec WCTL-LEASE-007
+#[test]
+fn a_longer_branch_that_git_would_not_open_is_not_adopted() -> Result<()> {
+    let desk = Desk::new()?;
+    if !case_is_ignored(&desk)? {
+        return Ok(());
+    }
+    desk.add("APP-1", "a/**", "")?;
+    desk.commits("Task/app-1", "main", &numbered(2))?;
+    pack(&desk)?;
+    desk.commits("task/APP-1", "Task/app-1~1", &[])?;
+    let args = ["claim", "APP-1", "--agent", "ada", "--adopt-branch"];
+    let errors = refused(&desk.run(&args)?)?;
+    ensure!(errors.contains("`Task/app-1` ("), "{errors}");
+    ensure!(!desk.tree("APP-1").exists());
     Ok(())
 }
 
