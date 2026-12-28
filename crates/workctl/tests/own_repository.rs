@@ -40,11 +40,14 @@ fn collect(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Unit tests in `src` are looked at too. The program itself starts others through `src/command.rs`,
+/// which cleans more when it is part of a test.
+///
 /// A test that starts a program in another way would pass on the claim, the review or the repository
 /// of whoever runs it. That goes well until somebody runs it from a hook or a claimed task.
 // @spec WCTL-SELF-002
 #[test]
-fn tests_and_examples_start_programs_only_through_the_shared_helper() -> Result<()> {
+fn programs_are_started_only_through_the_shared_helpers() -> Result<()> {
     // Written in two parts, so that this file does not find itself.
     let direct = [
         concat!("Command", "::new"),
@@ -54,15 +57,28 @@ fn tests_and_examples_start_programs_only_through_the_shared_helper() -> Result<
     // In the source of a program that a test builds and starts, already without those variables.
     let exception = format!("std::process::{}(me).arg(\\\"helper\\\")", direct[0]);
 
+    // The helpers, and the programs of an update, which must also end in time. No other file may.
+    let helpers = [
+        "tests/support/command.rs",
+        "src/command.rs",
+        "src/update/program.rs",
+    ];
+
     let home = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    collect(&home.join("tests"), &mut files)?;
-    collect(&home.join("examples"), &mut files)?;
-    ensure!(files.len() > 20, "found only {files:?}");
+    for folder in ["tests", "examples", "src"] {
+        let before = files.len();
+        collect(&home.join(folder), &mut files)?;
+        ensure!(files.len() > before, "nothing in {folder}");
+    }
+    let allowed = helpers.map(|name| home.join(name));
+    for helper in &allowed {
+        ensure!(files.contains(helper), "{} is gone", helper.display());
+    }
 
     let mut found = Vec::new();
     for file in files {
-        if file.ends_with("support/command.rs") {
+        if allowed.contains(&file) {
             continue;
         }
         for (number, line) in read(&file)?.lines().enumerate() {
@@ -74,7 +90,7 @@ fn tests_and_examples_start_programs_only_through_the_shared_helper() -> Result<
     }
     ensure!(
         found.is_empty(),
-        "start programs with `command::at` from tests/support/command.rs:\n{}",
+        "start programs with `command::at`, in tests the one from tests/support/command.rs:\n{}",
         found.join("\n")
     );
     Ok(())
@@ -204,7 +220,7 @@ fn launchers(repo: &Path) -> Result<Vec<(String, Vec<String>)>> {
 // @spec WCTL-SELF-001
 #[test]
 fn the_launcher_finds_the_copy_from_anywhere_or_says_how_to_make_one() -> Result<()> {
-    const BUILD: &str = "cargo run --locked --example self_install";
+    const BUILD: &str = "cargo run --locked --example self_install -- <target branch>";
     let bench = Bench::new()?;
     let launchers = launchers(&bench.repo)?;
     for dir in [&bench.repo, &bench.outside] {
@@ -252,5 +268,29 @@ fn the_launcher_finds_the_copy_from_anywhere_or_says_how_to_make_one() -> Result
         ensure!(!out.status.success(), "{out:?}");
         ensure!(error.contains("is in a Git repository"), "{out:?}");
     }
+    Ok(())
+}
+
+/// In such a folder the launcher once acted on its own checkout, without a word.
+// @spec WCTL-SELF-001
+#[test]
+fn the_launcher_stops_in_a_checkout_that_git_cannot_read() -> Result<()> {
+    let bench = Bench::new()?;
+    bench.install()?;
+    let below = bench.outside.join("a folder/below");
+    fs::create_dir_all(&below)?;
+    fs::write(bench.outside.join(".git"), "gitdir: /no/such/place\n")?;
+    for (program, first) in launchers(&bench.repo)? {
+        let first: Vec<&str> = first.iter().map(String::as_str).collect();
+        for dir in [&bench.outside, &below] {
+            let out = bench.run(&program, dir, &[&first[..], &["init"]].concat())?;
+            let error = String::from_utf8_lossy(&out.stderr);
+            ensure!(out.status.code() == Some(1), "{program}: {out:?}");
+            ensure!(error.contains("Git cannot read"), "{program}: {out:?}");
+            // Git says what is wrong.
+            ensure!(error.contains("/no/such/place"), "{program}: {out:?}");
+        }
+    }
+    ensure!(!bench.repo.join(".git/workctl.db").exists());
     Ok(())
 }

@@ -20,6 +20,8 @@ use self_install::{command, folder};
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 /// Names the folder of the test for the copy of this suite that plays the command.
 const PLACE: &str = "SELF_INSTALL_TEST_PLACE";
+/// Hands that copy the arguments of the command, with spaces between them.
+const ARGUMENTS: &str = "SELF_INSTALL_TEST_ARGUMENTS";
 
 const MANIFEST: &str = "[package]\nname = \"workctl\"\nversion = \"0.0.1\"\nedition = \"2024\"\n";
 const LOCK: &str = "version = 4\n\n[[package]]\nname = \"workctl\"\nversion = \"0.0.1\"\n";
@@ -31,6 +33,10 @@ fn main() -> std::io::Result<()> {
         "version --json" => println!("{{\"version\": \"NAME\", \"ledger_format\": FORMAT}}"),
         "init --hook" => {
             let bin = std::env::current_exe()?;
+            println!("NAME looks at the hook");
+            if bin.with_file_name("hook-fails").exists() {
+                std::process::exit(1);
+            }
             std::fs::write(bin.with_file_name("hook-refreshed"), "NAME")?;
         }
         "wait" => {
@@ -54,7 +60,8 @@ fn one_run() -> Result<()> {
     // It must never find the repository that these tests belong to.
     let here = fs::canonicalize(std::env::current_dir()?)?;
     ensure!(here.starts_with(fs::canonicalize(place)?));
-    self_install::main()
+    let arguments = std::env::var(ARGUMENTS)?;
+    self_install::run(arguments.split_whitespace().map(str::to_owned).collect())
 }
 
 /// A repository with the stand-in on `main`, and a folder for temporary files.
@@ -128,7 +135,7 @@ impl Bench {
         Ok(())
     }
 
-    fn refresh_from(&self, dir: &Path) -> Result<Output> {
+    fn refresh_from(&self, dir: &Path, arguments: &str) -> Result<Output> {
         let own = std::env::current_exe()?;
         let mut run = command::at(Some(dir), &own.to_string_lossy());
         for name in ["TMPDIR", "TEMP", "TMP"] {
@@ -137,6 +144,7 @@ impl Bench {
         Ok(run
             .args(["--exact", "one_run", "--nocapture"])
             .env(PLACE, &self.root)
+            .env(ARGUMENTS, arguments)
             // Settings that would change where Cargo puts the result.
             .env("CARGO_TARGET_DIR", self.root.join("elsewhere"))
             .env("CARGO_BUILD_TARGET", "no-such-target")
@@ -144,8 +152,17 @@ impl Bench {
             .output()?)
     }
 
+    /// Names the target only where that is necessary.
+    fn arguments(&self) -> &'static str {
+        if self.repo.join(".git/workctl.db").exists() {
+            ""
+        } else {
+            "main"
+        }
+    }
+
     fn refresh(&self) -> Result<String> {
-        let out = self.refresh_from(&self.repo)?;
+        let out = self.refresh_from(&self.repo, self.arguments())?;
         ensure!(out.status.success(), "{}", shown(&out));
         self.left_nothing()?;
         Ok(shown(&out))
@@ -171,9 +188,9 @@ impl Bench {
         })
     }
 
-    fn refused(&self, part: &str) -> Result<()> {
+    fn refused(&self, arguments: &str, part: &str) -> Result<()> {
         let before = self.files()?;
-        let out = self.refresh_from(&self.repo)?;
+        let out = self.refresh_from(&self.repo, arguments)?;
         let text = shown(&out);
         ensure!(
             !out.status.success() && text.contains(part),
@@ -217,6 +234,16 @@ impl Bench {
         Ok(names)
     }
 
+    /// Fails if there is anything else than these copies and the note about their source.
+    fn holds(&self, copies: &[&str]) -> Result<()> {
+        let mut expected = vec!["workctl-source.txt".to_owned()];
+        expected.extend(copies.iter().map(|name| format!("{name}{EXE_SUFFIX}")));
+        expected.sort();
+        let found = self.files()?;
+        ensure!(found == expected, "{found:?}");
+        Ok(())
+    }
+
     /// Starts the installed copy, which then runs until its input ends.
     fn start(&self) -> Result<Running> {
         let mut program: Command = command::at(None, &self.bin("workctl").to_string_lossy());
@@ -253,13 +280,52 @@ fn the_first_run_needs_neither_a_copy_nor_a_ledger() -> Result<()> {
     let bench = Bench::new()?;
     let commit = bench.git(&["rev-parse", "main"])?;
     let text = bench.refresh()?;
-    for part in [commit.as_str(), "first copy", "scripts/workctl init"] {
+    for part in [
+        commit.as_str(),
+        "first copy",
+        "scripts/workctl init --hook --target main",
+    ] {
         ensure!(text.contains(part), "`{part}` missing: {text}");
     }
     ensure!(bench.name_of("workctl")? == "one");
     // No hook of workctl is installed, so none may appear.
-    ensure!(bench.files()? == [format!("workctl{EXE_SUFFIX}")]);
+    bench.holds(&["workctl"])?;
     ensure!(!bench.repo.join(".git/workctl.db").exists());
+    Ok(())
+}
+
+/// The way into a new clone as AGENTS.md describes it, with a target that is not `main`.
+// @spec WCTL-SELF-001
+#[test]
+fn the_first_run_builds_the_target_that_it_is_told() -> Result<()> {
+    let bench = Bench::new()?;
+    bench.git(&["switch", "-qc", "next"])?;
+    let commit = bench.commit(&program("two", 1))?;
+    // `main` would build, but it is not the target and nothing says that it is.
+    bench.refused("", "self_install -- <target branch>")?;
+    bench.refused("next main", "usage: ")?;
+    for name in ["none", "next~1", "--target"] {
+        bench.refused(name, &format!("no local branch `{name}`"))?;
+    }
+    ensure!(bench.files()?.is_empty());
+
+    let out = bench.refresh_from(&bench.repo, "next")?;
+    let text = shown(&out);
+    ensure!(out.status.success() && text.contains(&commit), "{text}");
+    ensure!(bench.name_of("workctl")? == "two");
+    let step = "scripts/workctl init --hook --target next";
+    ensure!(text.contains(step), "{text}");
+
+    // From here on the ledger knows the target, and no other one is built by mistake.
+    bench.workctl(&["init", "--hook", "--target", "next"])?;
+    bench.refused("main", "is `next`, not `main`")?;
+    bench.commit(&program("three", 1))?;
+    for arguments in ["", "next"] {
+        let out = bench.refresh_from(&bench.repo, arguments)?;
+        let text = shown(&out);
+        ensure!(out.status.success() && !text.contains("--target"), "{text}");
+        ensure!(bench.name_of("workctl")? == "three");
+    }
     Ok(())
 }
 
@@ -291,7 +357,7 @@ fn only_what_is_committed_on_the_target_is_built() -> Result<()> {
     bench.git(&["add", "--sparse", "."])?;
     let status = bench.git(&["status", "--porcelain"])?;
 
-    let out = bench.refresh_from(&side)?;
+    let out = bench.refresh_from(&side, "")?;
     let text = shown(&out);
     ensure!(out.status.success(), "{text}");
     bench.left_nothing()?;
@@ -323,10 +389,100 @@ fn copies_that_run_are_replaced_and_go_on() -> Result<()> {
     drop(running);
     // Whatever Windows had to keep goes away now.
     bench.refresh()?;
-    let expected = ["workctl-previous", "workctl"].map(|name| format!("{name}{EXE_SUFFIX}"));
-    let mut expected = expected.to_vec();
-    expected.sort();
-    ensure!(bench.files()? == expected, "{:?}", bench.files()?);
+    bench.holds(&["workctl", "workctl-previous"])
+}
+
+/// Every state that a stopped run can leave next to the copies, while the old copy still runs.
+// @spec WCTL-SELF-001
+#[test]
+fn a_run_that_was_stopped_in_the_swap_stands_in_nobodys_way() -> Result<()> {
+    let bench = Bench::new()?;
+    let next = |name: &str, before: &str| -> Result<()> {
+        bench.commit(&program(name, 1))?;
+        bench.refresh()?;
+        ensure!(bench.name_of("workctl")? == name);
+        ensure!(bench.name_of("workctl-previous")? == before, "after {name}");
+        Ok(())
+    };
+    bench.refresh()?;
+    next("two", "one")?;
+    let (current, previous) = (bench.bin("workctl"), bench.bin("workctl-previous"));
+    let spare = |name: &str| bench.bin(&format!("workctl-spare-{name}"));
+
+    // The new copy is written, and the old one has a second name.
+    let mut running = vec![bench.start()?];
+    fs::write(spare("next-1"), "half a program")?;
+    fs::hard_link(&current, spare("kept-1"))?;
+    next("three", "two")?;
+
+    // The old copy is `workctl-previous` already, but the new one is not in place.
+    running.push(bench.start()?);
+    fs::rename(&previous, spare("older-1"))?;
+    fs::hard_link(&current, &previous)?;
+    next("four", "three")?;
+
+    // A program that runs and has only a spare name left. Windows cannot delete that.
+    running.push(bench.start()?);
+    next("five", "four")?;
+    fs::rename(&previous, spare("kept"))?;
+    next("six", "five")?;
+
+    for copy in &mut running {
+        ensure!(copy.is_alive()?, "a running copy ended");
+    }
+    drop(running);
+    bench.refresh()?;
+    bench.holds(&["workctl", "workctl-previous"])
+}
+
+// @spec WCTL-SELF-001
+#[test]
+fn the_same_commit_does_not_push_out_the_copy_before_it() -> Result<()> {
+    let bench = Bench::new()?;
+    bench.refresh()?;
+    let commit = bench.commit(&program("two", 1))?;
+    bench.refresh()?;
+    let text = bench.refresh()?;
+    ensure!(
+        text.contains(&commit) && text.contains("installed already"),
+        "{text}"
+    );
+    ensure!(bench.name_of("workctl")? == "two");
+    ensure!(bench.name_of("workctl-previous")? == "one");
+
+    // Somebody goes back to the previous copy by hand. The note about the source is then wrong.
+    fs::rename(bench.bin("workctl-previous"), bench.bin("workctl"))?;
+    bench.refresh()?;
+    ensure!(bench.name_of("workctl")? == "two");
+    ensure!(bench.name_of("workctl-previous")? == "one");
+    Ok(())
+}
+
+// @spec WCTL-SELF-001
+#[test]
+fn what_was_installed_comes_last_even_if_the_hook_fails() -> Result<()> {
+    let bench = Bench::new()?;
+    bench.workctl(&["init", "--hook"])?;
+    fs::create_dir(bench.repo.join(".git/bin"))?;
+    let [fails, refreshed] =
+        ["hook-fails", "hook-refreshed"].map(|name| bench.repo.join(".git/bin").join(name));
+    fs::write(&fails, "")?;
+    let out = bench.refresh_from(&bench.repo, "")?;
+    let text = shown(&out);
+    let (hook, installed) = (
+        text.find("one looks at"),
+        text.find("Installed workctl one"),
+    );
+    ensure!(hook.is_some() && hook < installed, "{text}");
+    ensure!(!out.status.success(), "{text}");
+    ensure!(text.contains("could not refresh the commit hook"), "{text}");
+    ensure!(!refreshed.exists());
+
+    // The copy is there, so another run only has the hook left to do.
+    fs::remove_file(&fails)?;
+    let text = bench.refresh()?;
+    ensure!(text.contains("installed already"), "{text}");
+    ensure!(fs::read_to_string(refreshed)? == "one");
     Ok(())
 }
 
@@ -349,7 +505,7 @@ fn nothing_changes_if_the_new_program_is_no_good() -> Result<()> {
         (program("old", 0), "the ledger has format 1 already"),
     ] {
         bench.commit(&source)?;
-        bench.refused(part)?;
+        bench.refused("", part)?;
         ensure!(bench.name_of("workctl")? == "one", "{part}");
     }
     Ok(())
@@ -357,43 +513,61 @@ fn nothing_changes_if_the_new_program_is_no_good() -> Result<()> {
 
 // @spec WCTL-SELF-001
 #[test]
-fn a_ledger_that_would_change_is_backed_up_with_its_newest_entries() -> Result<()> {
+fn the_ledger_is_backed_up_with_its_newest_entries() -> Result<()> {
     let bench = Bench::new()?;
     bench.workctl(&["init"])?;
-    let ledger = Connection::open(bench.repo.join(".git/workctl.db"))?;
-    // As long as this connection is open, the entry stays in the log next to the ledger.
-    ledger.execute(
-        "INSERT INTO settings (key, value) VALUES ('note', 'newest')",
-        [],
-    )?;
-    bench.refresh()?;
-    let backups = || -> Result<Vec<PathBuf>> {
+    let git = bench.repo.join(".git");
+    let ledger = Connection::open(git.join("workctl.db"))?;
+    // As long as this connection is open, new entries stay in the log next to the ledger.
+    let note = |text: &str| -> Result<()> {
+        let insert = "INSERT OR REPLACE INTO settings (key, value) VALUES ('note', ?1)";
+        ledger.execute(insert, [text])?;
+        Ok(())
+    };
+    let backups = || -> Result<Vec<(String, String, i64)>> {
         let mut found = Vec::new();
-        for entry in fs::read_dir(bench.repo.join(".git"))? {
+        for entry in fs::read_dir(&git)? {
             let entry = entry?;
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("workctl-format-") {
-                found.push(entry.path());
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("workctl-format-") {
+                let copy = Connection::open(entry.path())?;
+                let note = "SELECT value FROM settings WHERE key = 'note'";
+                let note = copy.query_row(note, [], |row| row.get(0))?;
+                let format = copy.pragma_query_value(None, "user_version", |row| row.get(0))?;
+                found.push((name, note, format));
             }
         }
+        found.sort();
         Ok(found)
     };
-    ensure!(backups()?.is_empty(), "the format is the same");
+    let (first, second) = ("workctl-format-1-backup.db", "workctl-format-2-backup.db");
 
-    bench.commit(&program("two", 2))?;
+    note("first")?;
     let text = bench.refresh()?;
-    let [backup] = &backups()?[..] else {
-        anyhow::bail!("one backup expected: {text}");
-    };
-    let name = backup.file_name().context("name")?.to_string_lossy();
-    ensure!(text.contains(&*name), "{text}");
-    let copy = Connection::open(backup)?;
-    let note: String =
-        copy.query_row("SELECT value FROM settings WHERE key = 'note'", [], |row| {
-            row.get(0)
-        })?;
-    let format: i64 = copy.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(note == "newest" && format == 1);
+    ensure!(text.contains(first), "{text}");
+    ensure!(backups()? == [(first.to_owned(), "first".to_owned(), 1)]);
+
+    // The format number is the same, but a program can add a column without a new one. The file is
+    // what a run leaves that was stopped while it wrote the backup.
+    fs::write(git.join("workctl-format-1-backup.unfinished"), "half")?;
+    note("second")?;
+    bench.commit(&program("two", 1))?;
+    bench.refresh()?;
+    ensure!(backups()? == [(first.to_owned(), "second".to_owned(), 1)]);
+
+    note("third")?;
+    bench.commit(&program("three", 2))?;
+    let text = bench.refresh()?;
+    ensure!(text.contains("from format 1 to 2"), "{text}");
+    let before = (first.to_owned(), "third".to_owned(), 1);
+    ensure!(backups()? == std::slice::from_ref(&before));
+
+    // The last ledger that the older program can read stays.
+    ledger.pragma_update(None, "user_version", 2)?;
+    note("fourth")?;
+    bench.commit(&program("four", 2))?;
+    bench.refresh()?;
+    ensure!(backups()? == [before, (second.to_owned(), "fourth".to_owned(), 2)]);
     Ok(())
 }
 
@@ -404,7 +578,7 @@ fn one_run_at_a_time_cleans_up_after_one_that_was_stopped() -> Result<()> {
     let path = bench.repo.join(".git/workctl-self-install.lock");
     let other = File::create(&path)?;
     other.lock()?;
-    bench.refused("another run")?;
+    bench.refused("main", "another run")?;
     drop(other);
 
     let left = bench.temp.join("workctl-self-install-1");

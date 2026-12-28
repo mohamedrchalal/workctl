@@ -44,9 +44,17 @@ scripts/workctl integrate publish <ID> --agent <you> --review <identity>
 
 ## For the coordinator only
 
-- After a merge that changes workctl: `cargo run --locked --example self_install`, in any checkout. It builds the tip of the target branch and replaces the copy, also while the old one runs. That one stays beside it as `workctl-previous`, in case you have to put it back.
+- After a merge that changes workctl: `cargo run --locked --example self_install`, in any checkout. It builds the tip of the target branch and replaces the copy, also while the old one runs. That one stays beside it as `workctl-previous`, in case you have to put it back, and `workctl-format-<n>-backup.db` next to the ledger is the ledger as it was then.
 - After a merge that changes the checks in `workctl.toml`: read them with `scripts/workctl trust` and approve them. Until then `verify` runs none.
-- In a new clone: `cargo run --locked --example self_install`, then `scripts/workctl init --hook`, with `--target <branch>` if it is not `main`.
+- In a new clone there is no copy yet, and no ledger that knows the target branch. Switch to that branch, so that it exists in the clone, and name it both times:
+
+  ```sh
+  git switch <target>
+  cargo run --locked --example self_install -- <target>
+  scripts/workctl init --hook --target <target>
+  ```
+
+  Then approve the checks as above.
 
 ## Rules
 

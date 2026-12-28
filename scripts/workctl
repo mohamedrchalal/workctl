@@ -8,6 +8,16 @@ find_common_dir() {
 }
 
 if ! common_dir="$(find_common_dir 2>/dev/null)"; then
+    # A checkout that Git cannot read is not the same as none. Acting on another one would mislead.
+    dir="$PWD"
+    until [ -e "$dir/.git" ] || [ -z "$dir" ]; do
+        dir="${dir%/*}"
+    done
+    if [ -e "$dir/.git" ]; then
+        find_common_dir >&2 || :
+        echo "workctl: Git cannot read $dir/.git. Repair it, or run this from another folder." >&2
+        exit 1
+    fi
     CDPATH='' cd -- "$(dirname -- "$0")/.."
     common_dir="$(find_common_dir)" || {
         echo "workctl: neither this folder nor $PWD is in a Git repository. Go to a checkout and run scripts/workctl there." >&2
@@ -20,6 +30,6 @@ for program in "$common_dir/bin/workctl.exe" "$common_dir/bin/workctl"; do
         exec "$program" "$@"
     fi
 done
-echo "workctl: there is no copy in $common_dir/bin yet. Run this in a checkout to build it from the target branch:" >&2
-echo "  cargo run --locked --example self_install" >&2
+echo "workctl: there is no copy in $common_dir/bin yet. Run this in a checkout to build it:" >&2
+echo "  cargo run --locked --example self_install -- <target branch>" >&2
 exit 1
