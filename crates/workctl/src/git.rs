@@ -388,7 +388,7 @@ mod tests {
         let place = base.join("wt-t-1");
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(200));
                 write_text_file(&note, &complete)
             });
             provision_worktree(&repo, "task/t-1", "main", &place)

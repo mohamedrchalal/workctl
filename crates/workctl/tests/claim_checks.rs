@@ -1275,6 +1275,19 @@ fn a_branch_that_git_cannot_read_is_not_blamed_on_the_checkout() -> Result<()> {
     Ok(())
 }
 
+/// Removes the folder once Git's own log says that it was asked for the worktrees, and had the time to
+/// fail.
+fn remove_after_a_try(lock: &Path, trace: &Path) -> std::io::Result<()> {
+    for _ in 0..500 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if fs::read_to_string(trace).is_ok_and(|log| log.contains("worktree list")) {
+            break;
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    fs::remove_dir(lock)
+}
+
 /// Git stops listing worktrees if the lock of a new checkout disappears while it looks. A folder in
 /// the place of the lock stops it in the same way, for as long as the test needs.
 // @spec WCTL-LEASE-008, WCTL-READY-005
@@ -1287,6 +1300,7 @@ fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
     git(&desk.repo, &["worktree", "add", "-q", "--detach", &place])?;
     let lock = desk.repo.join(".git/worktrees/other/locked");
     let list = ["worktree", "list", "--porcelain", "-z"];
+    let trace = desk.root.join("trace");
     for args in [
         &["ready", "--all"][..],
         &["claim", "APP-1", "--agent", "ada"],
@@ -1297,14 +1311,23 @@ fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
     ] {
         fs::create_dir(&lock)?;
         ensure!(git(&desk.repo, &list).is_err(), "Git does not mind");
-        let shown = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                fs::remove_dir(&lock)
-            });
-            desk.ok(args)
+        let out = std::thread::scope(|scope| {
+            scope.spawn(|| remove_after_a_try(&lock, &trace));
+            command::at(Some(&desk.repo), WORKCTL)
+                .args(args)
+                .env("WORKCTL_FIXTURE_NOW", NOW.to_string())
+                .env("GIT_TRACE", &trace)
+                .output()
         })?;
-        ensure!(!shown.contains("cannot be read"), "{args:?}: {shown}");
+        let shown = text(&out.stdout) + &text(&out.stderr);
+        ensure!(
+            out.status.success() && !shown.contains("cannot be read"),
+            "{args:?}: {shown}"
+        );
+        let tries = fs::read_to_string(&trace)?;
+        let tries = tries.matches("worktree list").count();
+        ensure!(tries > 1, "{args:?}: Git was asked {tries} times");
+        fs::remove_file(&trace)?;
     }
     // One that stays is reported.
     fs::create_dir(&lock)?;
