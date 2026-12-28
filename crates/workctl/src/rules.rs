@@ -7,11 +7,11 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, Config, DEFAULT_TARGET, check_branch_name, show_command};
-use crate::db::{now_epoch_secs, open_db_readonly, table_exists};
+use crate::db::{begin, now_epoch_secs, open_db_readonly, table_exists};
 use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
 use crate::integration_git::pending_publication;
 use crate::lease::LeaseLock;
@@ -287,7 +287,7 @@ pub fn set_target(
         recorded: true,
     };
     at_commit(root, chosen, commit)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let current = target(Some(&tx))?;
     if current.branch != branch {
         let now = now_epoch_secs()?;

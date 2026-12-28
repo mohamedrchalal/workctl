@@ -409,6 +409,47 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
     })
 }
 
+// @spec WCTL-READY-002, WCTL-SUM-001
+#[test]
+fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<()> {
+    temp_repo(true, |repo| {
+        ensure!(ok(repo, WORKCTL, &["ready"])?.trim() == "No ready tasks.");
+        add_task(repo, "T-REV", "rev.txt", "", false)?;
+        add_task(repo, "T-NEXT", "next.txt", "T-REV", false)?;
+        add_task(repo, "T-LAST", "last.txt", "T-NEXT", false)?;
+        ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
+        let wt = repo.with_file_name("wt-t-rev");
+        write_file(&wt, "rev.txt", "review commit\n")?;
+        ok(&wt, "git", &["add", "rev.txt"])?;
+        ok(&wt, "git", &["commit", "-m", "rev change"])?;
+        let blocked = "2 tasks in state ready are blocked. `workctl ready --all` says why.";
+        ensure!(ok(repo, WORKCTL, &["ready"])?.trim() == format!("No ready tasks.\n{blocked}"));
+
+        let claim = identity::of(repo, "T-REV")?;
+        let finish = ["finish", "T-REV", "--agent", "author", "--summary", "done"];
+        ok(repo, WORKCTL, &[&finish[..], &["--claim", &claim]].concat())?;
+        let waiting = "Waiting for a review: T-REV";
+        let shown = ok(repo, WORKCTL, &["ready"])?;
+        ensure!(
+            shown.trim() == format!("No ready tasks.\n{blocked}\n{waiting}"),
+            "{shown}"
+        );
+        let summary = ok(repo, WORKCTL, &["summary"])?;
+        ensure!(
+            summary.contains("review | T-REV | WAITING |")
+                && summary.contains("blocked | 2 of 2 ready cannot be claimed now"),
+            "{summary}"
+        );
+
+        // Somebody reviews it now.
+        let review = ["integrate", "claim", "T-REV", "--agent", "rita"];
+        ok(repo, WORKCTL, &review)?;
+        ensure!(!ok(repo, WORKCTL, &["ready"])?.contains("Waiting"));
+        ensure!(!ok(repo, WORKCTL, &["summary"])?.contains("WAITING"));
+        Ok(())
+    })
+}
+
 // @spec WCTL-READY-001, WCTL-READY-002
 #[test]
 fn non_claimable_states_explain_state_and_blocked_queue_conflicts() -> Result<()> {

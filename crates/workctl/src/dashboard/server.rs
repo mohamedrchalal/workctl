@@ -155,7 +155,9 @@ fn api(context: &DashboardContext, id: Option<&str>) -> Response {
     match read_state(context, id) {
         Ok(Some(value)) => Response::json(200, &value),
         Ok(None) => error(404, "Task not found"),
-        Err(_) => error(503, "Task ledger is unavailable"),
+        // Only this computer can ask, and the person needs the reason, such as a ledger that a
+        // newer version upgraded.
+        Err(why) => error(503, &format!("Task ledger is unavailable: {why:#}")),
     }
 }
 

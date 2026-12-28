@@ -238,10 +238,20 @@ fn suggest(
     if let ([ReadinessBlocker::Recovery { .. }], Some(_)) =
         (verdict.blockers.as_slice(), &checkout.unrecorded)
     {
+        // The task's own checkout would go to the same place, and a renamed branch stays in it.
+        let otherwise = checkout.observed_path.as_ref().map_or_else(
+            || "rename the branch".to_owned(),
+            |path| {
+                format!(
+                    "rename the branch and move or remove its checkout at `{}`, which is in the way as well",
+                    path.display()
+                )
+            },
+        );
         return SuggestedAction {
             code: "adopt_branch",
             detail: format!(
-                "Look at the commits on `{}` first. If they belong to this task, claim it with them. If not, rename the branch.",
+                "Look at the commits on `{}` first. If they belong to this task, claim it with them. If not, {otherwise}.",
                 checkout.expected_branch
             ),
             command: argv(&[

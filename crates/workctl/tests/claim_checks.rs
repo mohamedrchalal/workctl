@@ -241,7 +241,10 @@ fn commits_on_an_unrecorded_branch_need_an_explicit_decision() -> Result<()> {
     ensure!(shown["claimable"] == false && shown["status"] == "recovery_required");
     ensure!(recovery_codes(&shown) == ["unrecorded_branch"], "{shown:#}");
     ensure!(shown["blockers"][0]["resumable"] == false, "{shown:#}");
-    ensure!(desk.ok(&["ready"])? == "No ready tasks.\n");
+    ensure!(
+        desk.ok(&["ready"])?
+            == "No ready tasks.\n1 task in state ready is blocked. `workctl ready --all` says why.\n"
+    );
     let summary = desk.ok(&["summary"])?;
     ensure!(
         summary.contains("recover | APP-1 | unrecorded_branch |"),
@@ -286,6 +289,39 @@ fn commits_on_an_unrecorded_branch_need_an_explicit_decision() -> Result<()> {
     ensure!(every.len() == 12);
     ensure!(desk.claimed_event("APP-1")?["adopted_commits"] == json!(every));
     ensure!(git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])? == every[0]);
+    Ok(())
+}
+
+/// Renaming the branch would not help: its checkout is where the task's own would go.
+// @spec WCTL-LEASE-007
+#[test]
+fn an_unrecorded_branch_in_a_checkout_is_named_with_its_place() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    desk.commits("task/app-1", "main", &numbered(2))?;
+    let tree = desk.tree("APP-1");
+    let place = tree.to_string_lossy().into_owned();
+    git(&desk.repo, &["worktree", "add", "-q", &place, "task/app-1"])?;
+
+    let same = |text: &str| text.replace('\\', "/").contains(&place.replace('\\', "/"));
+    let errors = refused(&desk.run(&["claim", "APP-1", "--agent", "ada"])?)?;
+    ensure!(
+        same(&errors) && errors.contains("move or remove the checkout"),
+        "{errors}"
+    );
+    let inspected = desk.json(&["recover", "APP-1", "--json"])?;
+    let advice = &inspected["suggested_action"];
+    let detail = advice["detail"].as_str().context("detail")?;
+    ensure!(
+        advice["code"] == "adopt_branch" && same(detail) && detail.contains("move or remove"),
+        "{inspected:#}"
+    );
+
+    // Both parts of the advice together make way.
+    git(&desk.repo, &["branch", "-m", "task/app-1", "theirs"])?;
+    refused(&desk.run(&["claim", "APP-1", "--agent", "ada"])?)?;
+    git(&desk.repo, &["worktree", "remove", &place])?;
+    desk.ok(&["claim", "APP-1", "--agent", "ada"])?;
     Ok(())
 }
 
@@ -452,6 +488,45 @@ fn a_branch_in_other_letter_case_is_never_adopted_silently() -> Result<()> {
             ensure!(out.status.success(), "{branch}: {out:?}");
             let main = git(&desk.repo, &["rev-parse", "main"])?;
             ensure!(git(&desk.tree("APP-1"), &["rev-parse", "HEAD"])? == main);
+        }
+    }
+    Ok(())
+}
+
+/// Without commits of its own the branch is no reason to stop, but two checkouts must not share it.
+// @spec WCTL-LEASE-007, WCTL-REC-004
+#[test]
+fn a_branch_in_other_letter_case_is_found_in_another_checkout() -> Result<()> {
+    for branch in ["task/APP-1", "Task/app-1"] {
+        let desk = Desk::new()?;
+        desk.add("APP-1", "a/**", "")?;
+        let place = desk.tree("elsewhere");
+        let place = place.to_string_lossy();
+        git(
+            &desk.repo,
+            &["worktree", "add", "-q", "-b", branch, &place, "main"],
+        )?;
+        let asked = ["rev-parse", "--verify", "--quiet", "refs/heads/task/app-1"];
+        let same = git(&desk.repo, &asked).is_ok();
+        ensure!(same || !cfg!(windows), "{branch}: nothing is tested here");
+
+        let shown = desk.json(&["explain", "APP-1", "--json"])?;
+        let out = desk.run(&["claim", "APP-1", "--agent", "ada"])?;
+        if same {
+            ensure!(
+                recovery_codes(&shown) == ["branch_checked_out_elsewhere"],
+                "{shown:#}"
+            );
+            let errors = refused(&out)?;
+            ensure!(
+                errors.contains("wt-elsewhere") && errors.contains(branch),
+                "{errors}"
+            );
+            ensure!(!desk.tree("APP-1").exists());
+        } else {
+            // The same commit does not make them the same branch.
+            ensure!(shown["claimable"] == true, "{shown:#}");
+            ensure!(out.status.success(), "{branch}: {out:?}");
         }
     }
     Ok(())

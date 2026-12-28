@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
 use crate::checkout::{LEASE_FILE, LeaseFile, peek_lease_file};
-use crate::db::{open_db_readonly, open_ledger, table_exists, verify_write};
+use crate::db::{open_db_readonly, read_ledger, table_exists, verify_write};
 use crate::gc::same_path;
 use crate::git::{git_common_dir, git_output, hash_bytes, repo_root, run_git};
 use crate::lease::{IdentityArg, LeaseLock};
@@ -50,18 +50,18 @@ pub fn run(args: &VerifyWriteArgs) -> Result<()> {
     }
 }
 
-/// A way on for the holder of a task whose merge had a conflict. The files that the other side
-/// brings along are staged as well, and `verify-write` cannot tell them from the holder's.
+/// Explains to the holder of a task whose merge had a conflict which of the staged files count.
 fn merge_hint() -> &'static str {
     if run_git(None, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]).is_ok() {
-        "; this commit completes a merge, so the files that others changed are checked too: if those are the ones refused, use `git merge --abort` and then `git rebase` onto the same branch"
+        "; this commit completes a merge, and only files that are exactly as on the target branch are left out of the check: take the target's version of a file that is not yours, or use `git merge --abort` if you merged another branch, whose work has to land on the target first"
     } else {
         ""
     }
 }
 
+// @spec WCTL-VER-003
 fn check(args: &VerifyWriteArgs) -> Result<()> {
-    let conn = open_ledger()?;
+    let conn = read_ledger()?;
     let count = verify_write(&conn, args.staged, args.identity.claim.as_deref())?;
     say!("verify-write passed ({count} file(s) validated)")
 }
@@ -170,6 +170,8 @@ struct Setting {
     value: String,
     /// Which configuration it comes from, in Git's words: `local`, `global` and so on.
     scope: String,
+    /// Another configuration has a value too, which would count if this one were removed.
+    hides_another: bool,
 }
 
 impl Place {
@@ -180,24 +182,29 @@ impl Place {
             &["rev-parse", "--path-format=absolute", "--git-path", "hooks"],
         )?;
         let folder = PathBuf::from(folder);
-        let setting = git_output(
+        let settings = git_output(
             Some(&primary),
             &[
                 "config",
                 "--type=path",
                 "--show-scope",
-                "--get",
+                "--get-all",
                 "core.hooksPath",
             ],
         )?;
-        let setting = String::from_utf8_lossy(&setting.stdout);
-        let relative = setting
-            .trim()
-            .split_once('\t')
+        let settings = String::from_utf8_lossy(&settings.stdout);
+        // The last value counts.
+        let mut settings = settings
+            .lines()
+            .rev()
+            .filter_map(|line| line.split_once('\t'));
+        let relative = settings
+            .next()
             .filter(|(_, value)| !Path::new(value).has_root() && !Path::new(value).is_absolute())
             .map(|(scope, value)| Setting {
                 value: value.to_owned(),
                 scope: scope.to_owned(),
+                hides_another: settings.any(|(other, _)| other != scope),
             });
         Ok(Self {
             private: is_inside(&folder, common_dir),
@@ -295,7 +302,11 @@ fn calls_workctl(text: &str) -> bool {
 }
 
 /// Builds the hook. It is plain `sh`, which Git for Windows brings along.
-// @spec WCTL-HOOK-001
+///
+/// Without any workctl nothing can be checked. A task's checkout must not commit then, but the hook
+/// also runs in the checkouts of people, who may not even know workctl. The script can only look at
+/// the lease file and the name of the branch, because the ledger needs workctl.
+// @spec WCTL-HOOK-001, WCTL-HOOK-002
 fn hook_text(program: &str, root: &Path) -> Result<String> {
     let body = format!(
         r#"# It checks commits in task checkouts and lets all others pass. `workctl init --hook` updates
@@ -303,10 +314,15 @@ fn hook_text(program: &str, root: &Path) -> Result<String> {
 program={program}
 if ! [ -f "$program" ] || ! [ -x "$program" ]; then
     found="$(command -v workctl)" || {{
-        printf '%s\n' "workctl: this commit was not checked and therefore refused." \
-            "The copy that installed this hook is gone ($program) and there is no other on PATH." \
-            "Install workctl and run 'workctl init --hook' again, or delete $0 if this clone no longer uses workctl." >&2
-        exit 1
+        gone="The copy that installed this hook is gone ($program) and there is no other on PATH.
+Install workctl and run 'workctl init --hook' again, or delete $0 if this clone no longer uses workctl."
+        branch="$(git symbolic-ref -q --short HEAD)"
+        if [ -e .worktree-lease.json ] || [ "$branch" != "${{branch#task/}}" ]; then
+            printf '%s\n' "workctl: this commit was not checked and therefore refused, because this is the checkout of a task." "$gone" >&2
+            exit 1
+        fi
+        printf '%s\n' "workctl: note: nobody checks commits in this clone any more." "$gone" >&2
+        exit 0
     }}
     program="$found"
 fi
@@ -371,7 +387,12 @@ pub fn install(common_dir: &Path, root: &Path) -> Result<()> {
 fn way_to_one_folder(place: &Place, setting: &Setting) -> String {
     let folder = place.file.parent().unwrap_or(&place.file).display();
     match setting.scope.as_str() {
-        "local" => "`git config --unset core.hooksPath` makes them all use this one.".to_owned(),
+        "local" if !setting.hides_another => {
+            "`git config --unset core.hooksPath` makes them all use this one.".to_owned()
+        }
+        "local" => format!(
+            "`git config core.hooksPath \"{folder}\"` makes them all use this one. Do not just remove the setting: your global or system configuration has another one, which would count then."
+        ),
         scope @ ("global" | "system") => format!(
             "The setting is in your {scope} configuration. `git config core.hooksPath \"{folder}\"` overrides it for this clone, so that all its checkouts use this one."
         ),
@@ -392,9 +413,10 @@ fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
             say!(
                 "The commit hook was not installed: {shown} exists already and is not workctl's, so it stays as it is."
             )?;
-            // Like the installed hook: this copy, or the one on PATH if it is gone.
+            // Like the installed hook: this copy, or the one on PATH if it is gone. If there is
+            // neither, only a checkout with a lease file is stopped.
             format!(
-                "if [ -x {program} ]; then {program} verify-write --hook; else workctl verify-write --hook; fi || exit 1"
+                "if [ -x {program} ]; then {program} verify-write --hook; elif command -v workctl >/dev/null || [ -e .worktree-lease.json ]; then workctl verify-write --hook; fi || exit 1"
             )
         } else {
             say!(

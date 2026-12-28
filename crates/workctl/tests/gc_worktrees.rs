@@ -1081,6 +1081,71 @@ fn a_branch_that_another_worktree_uses_is_kept() -> Result<()> {
     })
 }
 
+/// A rebase or bisect detaches HEAD and returns to the branch at the end, so the list of worktrees
+/// does not show that the branch is in use.
+// @spec WCTL-GC-003
+#[test]
+fn a_branch_that_a_paused_rebase_or_bisect_needs_is_kept() -> Result<()> {
+    temp_repo(true, |repo| {
+        ok(repo, "git", &["branch", "elsewhere"])?;
+        for (id, checked_out, operation) in [
+            ("T-1", "main", "rebase"),
+            ("T-2", "elsewhere", "rebase"),
+            ("T-3", "main", "bisect"),
+            ("T-4", "elsewhere", "bisect"),
+            // A rebase of a branch above it takes the task's branch along, unless that is checked
+            // out when the rebase starts.
+            ("T-5", "elsewhere", "stack"),
+        ] {
+            ok(repo, "git", &["switch", "main"])?;
+            let tree = finished(repo, id)?;
+            let slug = id.to_lowercase();
+            let branch = format!("task/{slug}");
+            let by_hand = repo.with_file_name(format!("hand-{slug}"));
+            let path = by_hand.to_str().context("UTF-8 fixture path")?;
+            ok(repo, "git", &["worktree", "add", "-f", path, &branch])?;
+            // The last step of these rebases fails, so they stop there.
+            let rebase = ["rebase", "--force-rebase", "--exec", "false"];
+            match operation {
+                "rebase" => {
+                    let out = run(&by_hand, "git", &[&rebase[..], &["HEAD~1"]].concat())?;
+                    ensure!(!out.status.success(), "{out:?}");
+                }
+                "bisect" => {
+                    ok(&by_hand, "git", &["bisect", "start", "HEAD", "HEAD~1"])?;
+                    ok(&by_hand, "git", &["checkout", "--detach"])?;
+                }
+                _ => {
+                    ok(&by_hand, "git", &["switch", "-c", "above"])?;
+                    write_file(&by_hand, "above.txt", "above\n")?;
+                    ok(&by_hand, "git", &["add", "above.txt"])?;
+                    ok(&by_hand, "git", &["commit", "-m", "above"])?;
+                    ok(&tree, "git", &["checkout", "--detach"])?;
+                    let above = [&rebase[..], &["--update-refs", "HEAD~2"]].concat();
+                    let out = run(&by_hand, "git", &above)?;
+                    ensure!(!out.status.success(), "{out:?}");
+                    let back = ["checkout", "--ignore-other-worktrees", &branch];
+                    ok(&tree, "git", &back)?;
+                }
+            }
+            ok(repo, "git", &["switch", checked_out])?;
+
+            let out = run(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+            let report = String::from_utf8(out.stdout)?;
+            ensure!(out.status.code() == Some(1), "{report}");
+            let found = entry(&report, &branch);
+            ensure!(
+                found[0].starts_with("REMOVED")
+                    && found[1].contains("branch was not deleted")
+                    && found[1].contains(&format!("hand-{slug}")),
+                "{operation} with {checked_out}: {report}"
+            );
+            ensure!(branch_exists(repo, &branch)?);
+        }
+        Ok(())
+    })
+}
+
 /// The removal waits for a running claim and then looks again.
 // @spec WCTL-GC-007
 #[test]

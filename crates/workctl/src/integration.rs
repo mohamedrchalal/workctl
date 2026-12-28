@@ -3,61 +3,40 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use rusqlite::{
-    Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior, params,
-};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::build_target::{TargetResolutionPolicy, resolve_for_checkout};
 use crate::config::{CONFIG_FILE, ClaimRules, DEFAULT_TARGET, Profile};
-use crate::db::{TaskRecord, add_missing_columns, append_event, fetch_task, now_epoch_secs};
+use crate::db::{
+    TaskRecord, add_missing_columns, append_event, begin, fetch_task, missing_columns,
+    now_epoch_secs, table_exists,
+};
 use crate::git::repo_root;
 use crate::handoff::{pin_legacy_submission, reviewed_source};
 use crate::integration_git::{
     check_candidate, is_ancestor, publish_local, recover_local_checkout, resolve,
 };
 use crate::integration_identity::{ReviewArg, belongs_to, issue};
+use crate::integration_scope::{Accepted, Change, Landed, Landing, read_reason};
 use crate::rules::{self, Rules, Target};
 use crate::trust;
 
-use integration_scope::{Accepted, Change, Landed, Landing, read_reason};
+/// Columns that reviews of older versions lack.
+const LATER_COLUMNS: [(&str, &str); 6] = [
+    ("target_branch", "TEXT"),
+    ("lease_secs", "INTEGER"),
+    ("review_token", "TEXT"),
+    ("self_review", "INTEGER"),
+    ("allowed_reason", "TEXT"),
+    ("allowed_paths", "TEXT"),
+];
 
-#[path = "integration_scope.rs"]
-mod integration_scope;
-
-/// How long a command waits for another one that is writing, as long as for the lease lock.
-///
-/// A publication holds the write lock while Git moves the branch and updates its checkout. A slow
-/// hook or a large checkout takes longer than the five seconds that `open_db` allows, and then the
-/// renewal of another agent would fail although nothing is wrong with its claim.
-// @spec WCTL-INT-012
-const WRITE_WAIT: Duration = Duration::from_secs(60);
-
-/// Starts a transaction that writes, and says in plain words if the wait for another one was too
-/// long.
-// @spec WCTL-INT-012
-fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
-    conn.transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|error| {
-            if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
-                anyhow!(
-                    "another workctl command is still writing to the ledger after {}s, probably a publication that waits for Git; try again",
-                    WRITE_WAIT.as_secs()
-                )
-            } else {
-                error.into()
-            }
-        })
-}
-
-/// Creates or upgrades the table of reviews. Every command that writes calls this after it opened
-/// the ledger, so this is also where it learns to wait for a publication.
-// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-012
+/// Creates or upgrades the table of reviews.
+// @spec WCTL-INT-001, WCTL-INT-008
 pub fn init_schema(conn: &Connection) -> Result<()> {
-    conn.busy_timeout(WRITE_WAIT)?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS integration_leases (
             task_id TEXT PRIMARY KEY REFERENCES tasks(id),
@@ -74,18 +53,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             allowed_paths TEXT
         );"
     )?;
-    add_missing_columns(
-        conn,
-        "integration_leases",
-        &[
-            ("target_branch", "TEXT"),
-            ("lease_secs", "INTEGER"),
-            ("review_token", "TEXT"),
-            ("self_review", "INTEGER"),
-            ("allowed_reason", "TEXT"),
-            ("allowed_paths", "TEXT"),
-        ],
-    )
+    add_missing_columns(conn, "integration_leases", &LATER_COLUMNS)
 }
 
 /// The caller of a command that acts on a claimed review.
@@ -285,6 +253,7 @@ impl Lease {
         self.phase == "checking" && self.fence == prior.fence && self.attempt == prior.attempt
     }
 
+    /// Says whether the review can still be used. Besides `live`, every answer is a reason why not.
     fn availability(&self, task_state: &str, task_fence: i64, now: i64) -> &'static str {
         if self.closed() {
             return "closed";
@@ -541,6 +510,13 @@ pub struct ClaimedReview {
     pub fence: i64,
     pub self_review: bool,
     pub identity: String,
+    /// Submitted branch and the commit that is pinned from it.
+    pub branch: String,
+    pub source: String,
+    /// Branch that the review publishes to, and its pinned commit.
+    pub target: String,
+    pub base: String,
+    pub candidate: String,
 }
 
 // @spec WCTL-INT-001, WCTL-INT-010, WCTL-CFG-002, WCTL-CFG-004
@@ -594,6 +570,11 @@ pub fn claim(
         fence: lease.fence,
         self_review: lease.self_review == Some(true),
         identity,
+        branch: lease.branch,
+        source: lease.source,
+        target: lease.target,
+        base: lease.base,
+        candidate: lease.candidate,
     })
 }
 
@@ -941,16 +922,37 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
     Ok(landed.message())
 }
 
-// @spec WCTL-INT-001, WCTL-INT-010
-pub fn status(conn: &Connection) -> Result<String> {
+/// Builds the query for [`status`]. An older ledger has no table of reviews or lacks some of its
+/// columns, and is read without upgrading it.
+// @spec WCTL-VER-003
+fn status_query(conn: &Connection) -> Result<String> {
+    let mut absent = String::new();
+    for (name, _) in missing_columns(conn, "integration_leases", &LATER_COLUMNS)? {
+        write!(absent, ",NULL AS {name}")?;
+    }
+    let reviews = if table_exists(conn, "integration_leases")? {
+        "integration_leases"
+    } else {
+        "(SELECT NULL AS task_id, NULL AS phase, NULL AS expires_at)"
+    };
+    // First what somebody works on, then what waits for a reviewer, then what is over.
+    Ok(format!(
+        "SELECT t.id AS id,t.state AS task_state,t.fence_token AS current_fence,l.*{absent},
+            strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch') AS ends
+        FROM tasks t LEFT JOIN {reviews} l ON l.task_id=t.id
+        WHERE (t.state='in_review' OR l.task_id IS NOT NULL) AND t.id=ifnull(?1,t.id)
+        ORDER BY CASE WHEN l.phase IN ('claimed','checking','verified') THEN 0
+            WHEN t.state='in_review' THEN 1 ELSE 2 END, t.id"
+    ))
+}
+
+/// Lists all reviews, or only the one of `id`, one per line.
+// @spec WCTL-INT-001, WCTL-INT-010, WCTL-VER-003
+pub fn status(conn: &Connection, id: Option<&str>) -> Result<String> {
     let mut result = String::new();
     let now = now_epoch_secs()?;
-    let mut stmt = conn.prepare(
-        "SELECT t.id AS id,t.state AS task_state,t.fence_token AS current_fence,l.*
-        FROM tasks t LEFT JOIN integration_leases l ON l.task_id=t.id
-        WHERE t.state='in_review' OR l.task_id IS NOT NULL ORDER BY t.id",
-    )?;
-    let mut rows = stmt.query([])?;
+    let mut stmt = conn.prepare(&status_query(conn)?)?;
+    let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get("id")?;
         let task_state: String = row.get("task_state")?;
@@ -962,7 +964,7 @@ pub fn status(conn: &Connection) -> Result<String> {
         let availability = lease.availability(&task_state, row.get("current_fence")?, now);
         writeln!(
             result,
-            "{id} | task={task_state} | phase={} | lease={availability} | agent={} | fence={} | task_fence={} | branch={} | source={} | base={} | candidate={} | expires_at={} | self_review={}",
+            "{id} | task={task_state} | phase={} | lease={availability} | agent={} | fence={} | task_fence={} | branch={} | source={} | base={} | candidate={} | expires_at={} | self_review={} | {}",
             lease.phase,
             lease.agent,
             lease.fence,
@@ -976,19 +978,40 @@ pub fn status(conn: &Connection) -> Result<String> {
                 Some(true) => "yes",
                 Some(false) => "no",
                 None => "-",
-            }
+            },
+            describe_end(
+                row.get::<_, Option<String>>("ends")?.as_deref(),
+                lease.expires_at.saturating_sub(now)
+            )
         )?;
     }
-    if result.is_empty() {
-        result.push_str("No integration reviews.\n");
+    if !result.is_empty() {
+        return Ok(result);
     }
-    Ok(result)
+    let Some(id) = id else {
+        return Ok("No integration reviews.\n".to_owned());
+    };
+    let task = fetch_task(conn, id)?.with_context(|| format!("task `{id}` not found"))?;
+    Ok(format!(
+        "No integration review of {id}, which is {}.\n",
+        task.state
+    ))
+}
+
+/// Shows when a review ends or ended, for people. `expires_at` has the same time for programs.
+fn describe_end(ends: Option<&str>, remaining: i64) -> String {
+    let ends = ends.unwrap_or("-");
+    if remaining > 0 {
+        format!("ends={ends} (in {} min)", remaining.saturating_add(59) / 60)
+    } else {
+        format!("ended={ends}")
+    }
 }
 
 /// Returns tasks that currently have an open integration lease (`claimed`, `checking`, or `verified`).
 // @spec WCTL-GC-002
 pub fn open_leases_by_task(conn: &Connection) -> Result<BTreeMap<String, (String, String)>> {
-    if !crate::db::table_exists(conn, "integration_leases")? {
+    if !table_exists(conn, "integration_leases")? {
         return Ok(BTreeMap::new());
     }
     let mut stmt = conn.prepare(
@@ -1070,7 +1093,7 @@ mod tests {
     #[test]
     fn grants_are_per_task_and_expired_or_changed_submissions_get_new_fences() -> Result<()> {
         let mut conn = fixture()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = begin(&mut conn)?;
         let a = submission(&tx, "T-A")?;
         let b = submission(&tx, "T-B")?;
         let (first, identity) = grant(&tx, &a, pins("a"), "alice", 1)?;
@@ -1100,7 +1123,7 @@ mod tests {
     #[test]
     fn repeated_checks_supersede_receipts_and_reopened_tasks_reject_owners() -> Result<()> {
         let mut conn = fixture()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = begin(&mut conn)?;
         let task = submission(&tx, "T-A")?;
         let (mut prior, identity) = grant(&tx, &task, pins("a"), "alice", 1)?;
         let proof = proof(&identity);
@@ -1135,34 +1158,11 @@ mod tests {
         Ok(())
     }
 
-    // @spec WCTL-INT-012
-    #[test]
-    fn a_ledger_that_stays_locked_is_explained() -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("workctl-locked-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let place = dir.join("ledger.db");
-        let refusal = {
-            let mut writer = Connection::open(&place)?;
-            let mut waiting = Connection::open(&place)?;
-            waiting.busy_timeout(Duration::ZERO)?;
-            let _held = begin(&mut writer)?;
-            begin(&mut waiting).err().map(|error| error.to_string())
-        };
-        std::fs::remove_dir_all(&dir)?;
-        let refusal = refusal.context("two transactions held the write lock")?;
-        assert!(refusal.contains("still writing"), "{refusal}");
-        Ok(())
-    }
-
     // @spec WCTL-INT-003
     #[test]
     fn a_publication_admitted_before_expiry_can_finish_under_its_write_lock() -> Result<()> {
         let mut conn = fixture()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = begin(&mut conn)?;
         let task = submission(&tx, "T-A")?;
         let (mut lease, _) = grant(&tx, &task, pins("a"), "alice", 1)?;
         assert!(lease.admit(&task, 2).is_err());

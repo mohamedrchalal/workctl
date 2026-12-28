@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result};
 
-use crate::db::open_ledger;
+use crate::config::show_command;
+use crate::db::{open_ledger, read_ledger};
 use crate::integration::{self, ClaimedReview, Published, Reviewer};
 use crate::integration_identity::ReviewArg;
 use crate::output::{self, say};
@@ -61,8 +62,12 @@ pub enum IntegrationCommand {
         #[arg(long)]
         candidate: Option<String>,
     },
-    /// List pinned revisions, lease holders, fences and verification state.
-    Status,
+    /// List pinned revisions, lease holders, fences and verification state (read-only). Open
+    /// reviews come first, then tasks that wait for a reviewer.
+    Status {
+        /// Show only this task.
+        id: Option<String>,
+    },
     /// Extend an active integration lease.
     Heartbeat(IntegrationOwner),
     /// Release this review so another integrator can claim it.
@@ -77,30 +82,32 @@ pub enum IntegrationCommand {
 /// Runs `workctl integrate`.
 // @spec WCTL-INT-001, WCTL-INT-002, WCTL-INT-003, WCTL-INT-006, WCTL-INT-008
 pub fn run(action: IntegrationCommand) -> Result<()> {
-    let mut conn = open_ledger()?;
     match action {
         IntegrationCommand::Claim {
             id,
             agent,
             candidate,
         } => {
+            let mut conn = open_ledger()?;
             note_unlanded_file(&conn)?;
             let review = integration::claim(&mut conn, &id, &agent, candidate.as_deref())?;
             deliver_identity(&id, &agent, &review)
         }
-        IntegrationCommand::Status => say!("{}", integration::status(&conn)?),
+        IntegrationCommand::Status { id } => {
+            output::report(&integration::status(&read_ledger()?, id.as_deref())?)
+        }
         IntegrationCommand::Heartbeat(o) => {
-            integration::heartbeat(&mut conn, &o.id, o.caller())?;
+            integration::heartbeat(&mut open_ledger()?, &o.id, o.caller())?;
             say!("Renewed review {} (agent={})", o.id, o.agent)
         }
         IntegrationCommand::Release(o) => {
-            integration::release(&mut conn, &o.id, o.caller())?;
+            integration::release(&mut open_ledger()?, &o.id, o.caller())?;
             say!("Released review {}", o.id)
         }
         IntegrationCommand::Verify(args) => {
             let o = &args.owner;
             let reason = args.allow_out_of_scope.as_deref();
-            match integration::verify(&mut conn, &o.id, o.caller(), reason)? {
+            match integration::verify(&mut open_ledger()?, &o.id, o.caller(), reason)? {
                 Some(dir) => say!(
                     "Verified candidate for {} (cargo_target_dir={})",
                     o.id,
@@ -110,14 +117,14 @@ pub fn run(action: IntegrationCommand) -> Result<()> {
             }
         }
         IntegrationCommand::Publish(o) => {
-            let published = integration::publish(&mut conn, &o.id, o.caller())?;
+            let published = integration::publish(&mut open_ledger()?, &o.id, o.caller())?;
             say!("Published candidate for {}: {}", o.id, describe(&published))
         }
     }
 }
 
-/// Prints the only copy of the review identity.
-// @spec WCTL-INT-008, WCTL-INT-010, WCTL-OUT-002
+/// Prints the only copy of the review identity, with what the review is about and what comes next.
+// @spec WCTL-INT-001, WCTL-INT-008, WCTL-INT-010, WCTL-OUT-002
 fn deliver_identity(id: &str, agent: &str, review: &ClaimedReview) -> Result<()> {
     let note = if review.self_review {
         "This is recorded as a self-review, because the agent has held the task.\n"
@@ -125,10 +132,22 @@ fn deliver_identity(id: &str, agent: &str, review: &ClaimedReview) -> Result<()>
         ""
     };
     let text = format!(
-        "Claimed review {id} (agent={agent}, fence={})\n{note}\
+        "Claimed review {id} (agent={agent}, fence={})\n{note}  \
+         source:    {} ({})\n  \
+         base:      {} ({})\n  \
+         candidate: {}\n\
          Your review identity, shown once. heartbeat, release, verify and publish need it:\n  \
-         WORKCTL_REVIEW={}\n",
-        review.fence, review.identity
+         WORKCTL_REVIEW={}\n\
+         Next, in a clean checkout of the candidate and with the identity in the environment:\n  \
+         workctl integrate verify {id} --agent {}\n",
+        review.fence,
+        review.source,
+        review.branch,
+        review.base,
+        review.target,
+        review.candidate,
+        review.identity,
+        show_command(&[agent.to_owned()])
     );
     output::deliver(&text).with_context(|| {
         format!(

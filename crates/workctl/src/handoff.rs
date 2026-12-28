@@ -3,18 +3,17 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::checkout::{
-    ChangedFile, Checkout, CheckoutStatus, LeaseFile, RepoLayout, peek_lease_file,
+    ChangedFile, Checkout, CheckoutStatus, LeaseFile, RepoLayout, paused_branch_at, peek_lease_file,
 };
 use crate::db::{
-    TaskRecord, append_event, blockers_since_expiry, fetch_task, held_task, list_tasks,
+    TaskRecord, append_event, begin, blockers_since_expiry, fetch_task, held_task, list_tasks,
     now_epoch_secs, open_ledger,
 };
 use crate::gc::same_path;
@@ -75,6 +74,10 @@ pub fn run_finish(args: &FinishArgs) -> Result<()> {
         }
         Inspection::Missing(place) => say!(
             "Note: `{place}` is gone, but Git still has it registered as a worktree. If somebody moved it, changes that are not committed there are not part of the submission"
+        ),
+        Inspection::Elsewhere(place) => say!(
+            "Note: `{place}` looks like the checkout of `{}`, but it is not where it belongs and has a detached HEAD, so it was not inspected. Changes that are not committed to the task's branch are not part of the submission",
+            args.id
         ),
     }
 }
@@ -145,7 +148,7 @@ fn observe_legacy_submission(
     id: &str,
     current_tip: impl FnOnce(&TaskRecord) -> Result<String>,
 ) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let task = fetch_task(&tx, id)?.with_context(|| format!("unknown task {id}"))?;
     if task.state == "in_review" && submission_pin(&tx, &task)?.is_none() {
         // A preexisting reviewer may already have observed a tip before the branch moved.
@@ -184,6 +187,8 @@ enum Inspection {
     Complete,
     /// The folder at this place is gone, but Git still has it registered.
     Missing(String),
+    /// Somebody moved the checkout to this place, and its HEAD is detached.
+    Elsewhere(String),
     Unfinished(Unfinished),
 }
 
@@ -233,11 +238,13 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
             "cannot finish `{0}` from this folder. It is the checkout of `{0}`, which belongs at `{place}`. Move it back and run `git worktree repair` in it. No option skips this",
             task.id
         );
-        return Ok(if missing {
-            Inspection::Missing(place)
-        } else {
-            Inspection::Complete
-        });
+        if missing {
+            return Ok(Inspection::Missing(place));
+        }
+        let moved = layout.detached_elsewhere(task, &checkout.expected_branch);
+        return Ok(moved.map_or(Inspection::Complete, |root| {
+            Inspection::Elsewhere(layout.display(root))
+        }));
     }
     ensure!(
         checkout.resumable() || is_detached_for_now(&checkout)?,
@@ -251,10 +258,7 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
     let left = Unfinished {
         place,
         files: checkout.files(),
-        operation: match checkout.operation {
-            Some(operation) => Some(operation),
-            None => paused_sequence(&checkout)?,
-        },
+        operation: checkout.operation,
     };
     Ok(if left.files.is_empty() && left.operation.is_none() {
         Inspection::Complete
@@ -308,31 +312,6 @@ fn is_moved_checkout(here: &Path, task: &TaskRecord, checkout: &Checkout) -> Res
         && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
 }
 
-/// A cherry-pick or revert of several commits that stopped at a conflict leaves no other trace once
-/// that conflict is committed. The commits that are still to come are on Git's list.
-// @spec WCTL-HAND-001
-fn paused_sequence(checkout: &Checkout) -> Result<Option<&'static str>> {
-    let Some(root) = checkout.observed_path.as_deref() else {
-        return Ok(None);
-    };
-    let args = [
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "sequencer/todo",
-    ];
-    let todo = match fs::read_to_string(run_git(Some(root), &args)?) {
-        Ok(todo) => todo,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("Git's list of commits to apply cannot be read"),
-    };
-    Ok(Some(if todo.trim_start().starts_with("revert") {
-        "revert"
-    } else {
-        "cherry-pick"
-    }))
-}
-
 /// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
 /// branch, this is still the task's checkout, with an operation in progress.
 // @spec WCTL-HAND-001
@@ -349,18 +328,7 @@ fn is_detached_for_now(checkout: &Checkout) -> Result<bool> {
     {
         return Ok(false);
     }
-    for (note, prefix) in [
-        ("rebase-merge/head-name", "refs/heads/"),
-        ("rebase-apply/head-name", "refs/heads/"),
-        ("BISECT_START", ""),
-    ] {
-        let args = ["rev-parse", "--path-format=absolute", "--git-path", note];
-        if let Ok(text) = fs::read_to_string(run_git(Some(root), &args)?) {
-            let branch = text.trim().strip_prefix(prefix);
-            return Ok(branch == Some(checkout.expected_branch.as_str()));
-        }
-    }
-    Ok(false)
+    Ok(paused_branch_at(root)?.as_deref() == Some(checkout.expected_branch.as_str()))
 }
 
 /// Loads the task for its holder, who may finish it after the lease expired only if nothing is in
@@ -425,7 +393,7 @@ fn finish_task(
         );
     }
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
     let task = finishable(&tx, args, identity, now)?;
     let submitted_oid = task_branch_oid(&task)?;
@@ -522,7 +490,7 @@ fn take_from_reviewer(
 // @spec WCTL-LEASE-003, WCTL-HAND-004
 fn reopen_task(conn: &mut Connection, args: &ReopenArgs) -> Result<()> {
     let id = &args.id;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     // A review can expire while this waits for the write lock.
     let now = now_epoch_secs()?;
     let task = fetch_task(&tx, id)?.with_context(|| format!("task `{id}` not found"))?;

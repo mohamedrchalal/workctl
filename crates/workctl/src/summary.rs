@@ -11,8 +11,9 @@ use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
 use crate::git::repo_root;
 use crate::output;
 use crate::readiness::{
-    OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, TaskReadiness, evaluate_all,
-    in_read_snapshot, is_active_task_claim, load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, TaskReadiness, awaiting_review,
+    count_blocked_ready, evaluate_all, in_read_snapshot, is_active_task_claim,
+    load_open_integration_leases,
 };
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,21 @@ fn render_with(
     let queue = format_ready_queue(&evaluated);
     let recover = format_recovery(&evaluated);
     let mut out = assemble(&counts, &leases, &integrations, &queue, &recover)?;
+    for task in awaiting_review(&evaluated) {
+        writeln!(
+            out,
+            "review | {} | WAITING | segment={} | {}",
+            task.id, task.segment, task.title
+        )?;
+    }
+    let blocked = count_blocked_ready(&evaluated);
+    if blocked > 0 {
+        writeln!(
+            out,
+            "blocked | {blocked} of {} ready cannot be claimed now | workctl ready --all",
+            counts.ready
+        )?;
+    }
     if let Some(reason) = config_problem(&evaluated) {
         writeln!(out, "config | {reason}")?;
     }
@@ -540,6 +556,10 @@ integrate | T-10 | agent=cara | fence=7 | phase=checking | ttl=1800s
 queue | T-01 | READY | segment=workctl | Title T-01
 queue | T-03 | EXPIRED-RECLAIMABLE | segment=workctl | Title T-03
 recover | (none)
+review | T-08 | WAITING | segment=workctl | Title T-08
+review | T-11 | WAITING | segment=workctl | Title T-11
+review | T-14 | WAITING | segment=workctl | Title T-14
+blocked | 2 of 3 ready cannot be claimed now | workctl ready --all
 "
         );
         Ok(())
@@ -642,6 +662,11 @@ recover | (none)
         ] {
             insert_integration(conn, &seed)?;
         }
+        // The reviews are about these submissions, which have the first fence.
+        conn.execute(
+            "UPDATE tasks SET fence_token = 1 WHERE state = 'in_review'",
+            [],
+        )?;
         Ok(())
     }
 }

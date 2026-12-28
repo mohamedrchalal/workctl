@@ -5,15 +5,15 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 use serde_json::json;
 
 use super::{
     Cleanup, EligibleWorktree, EvalContext, FailedWorktree, GcReport, RemovedWorktree, Skip,
     SkippedWorktree, classify_worktree, list_worktrees,
 };
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
-use crate::db::{append_event, now_epoch_secs};
+use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, paused_user, same_branch};
+use crate::db::{append_event, begin, check_format, now_epoch_secs};
 use crate::git::run_git;
 use crate::lease::LeaseLock;
 
@@ -82,7 +82,10 @@ fn remove_one(
 }
 
 /// Repeats every check with fresh data. The caller holds the lease lock.
-// @spec WCTL-GC-007
+///
+/// Another process can have upgraded the ledger since the last removal. This version might then
+/// misread it, and could not record the removal either.
+// @spec WCTL-GC-007, WCTL-VER-002
 fn inspect_again<'a>(
     cleanup: &'a Cleanup,
     conn: &Connection,
@@ -104,6 +107,7 @@ fn inspect_again<'a>(
             .to_owned()
             .into());
     }
+    check_format(conn).map_err(|error| format!("{error:#}"))?;
     Ok(ctx)
 }
 
@@ -196,9 +200,24 @@ fn delete_files(git_cwd: &Path, item: &EligibleWorktree) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the merged branch, unless somebody added another worktree for it.
+/// Deletes the merged branch, unless another worktree has it checked out or needs it to finish a
+/// rebase or bisect. The worktrees are looked at again, because deleting the files can take minutes.
 // @spec WCTL-GC-003
 fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
+    for entry in list_worktrees(&ctx.git_cwd)? {
+        if let Some(held) = entry.branch_name()
+            && entry.path != item.path
+            && same_branch(&ctx.git_cwd, held, &item.branch)?
+        {
+            bail!("it is also checked out at {}", entry.path.display());
+        }
+    }
+    if let Some(user) = paused_user(&ctx.cleanup.common_dir, &item.branch)? {
+        bail!(
+            "a rebase or bisect in progress at {} needs it",
+            user.display()
+        );
+    }
     let git_cwd = Some(ctx.git_cwd.as_path());
     let checked_out = run_git(git_cwd, &["branch", "--show-current"])?;
     if checked_out == ctx.target.branch {
@@ -206,15 +225,7 @@ fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
     } else {
         // `git branch -d` compares with HEAD, which is not the target here. Deleting the exact
         // commit that was found merged refuses a branch that has moved since. Unlike `branch -d`,
-        // it would also delete a branch that is in use, and leave that worktree without a commit.
-        // The list is read again, because deleting the files can take minutes.
-        let worktrees = list_worktrees(&ctx.git_cwd)?;
-        let user = worktrees.iter().find(|entry| {
-            entry.path != item.path && entry.branch_name() == Some(item.branch.as_str())
-        });
-        if let Some(user) = user {
-            bail!("it is also checked out at {}", user.path.display());
-        }
+        // it does not refuse a branch that is in use.
         let branch_ref = format!("refs/heads/{}", item.branch);
         run_git(git_cwd, &["update-ref", "-d", &branch_ref, &item.tip])?;
     }
@@ -245,7 +256,7 @@ fn record_event(
         payload["problems"] = json!(problems);
     }
     let now = now_epoch_secs()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     append_event(
         &tx,
         &item.task_id,
@@ -386,6 +397,32 @@ mod tests {
         drop(lock);
         let Fixture { base, conn, .. } = fixture;
         drop(conn);
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    /// A newer version upgraded the ledger while this one was cleaning up.
+    // @spec WCTL-GC-007, WCTL-VER-002
+    #[test]
+    fn a_ledger_that_was_upgraded_meanwhile_stops_every_removal() -> Result<()> {
+        let mut fixture = Fixture::new(&["t-one", "t-two"])?;
+        let mut report = evaluate_worktrees(&fixture.cleanup.observe(Some(&fixture.conn))?);
+        assert_eq!(report.eligible.len(), 2, "{report:#?}");
+        let newer = open_db(&fixture.cleanup.common_dir)?;
+        newer.pragma_update(None, "user_version", 99)?;
+        apply(&fixture.cleanup, &mut fixture.conn, &mut report);
+
+        assert!(report.removed.is_empty() && report.failed.is_empty());
+        for id in ["t-one", "t-two"] {
+            let branch = format!("task/{id}");
+            let said = report.skipped.iter().any(|s| {
+                s.branch.as_ref() == Some(&branch) && s.skip.reason.contains("`workctl update`")
+            });
+            assert!(said, "{id}: {report:#?}");
+            assert!(fixture.base.join(id).join("base.txt").is_file(), "{id}");
+        }
+        let Fixture { base, conn, .. } = fixture;
+        drop((conn, newer));
         fs::remove_dir_all(base)?;
         Ok(())
     }

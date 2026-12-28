@@ -210,6 +210,7 @@ pub struct InReviewOverlap {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LeaseDiagnostics {
     pub expired_claimed_leases: Vec<ExpiredClaimedLease>,
+    /// Submitted tasks that nobody reviews at the moment. For information only.
     pub unintegrated_in_review_tasks: Vec<UnintegratedInReviewTask>,
     pub expired_integration_leases: Vec<ExpiredIntegrationLease>,
     pub recovery_required: Vec<RecoveryRequired>,
@@ -229,6 +230,9 @@ pub struct ConfigDiagnostics {
 /// Deterministic read-only diagnostic report emitted by `workctl doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    /// Reports without this field are version 1. They had a warning, `lease_unintegrated_in_review`,
+    /// for every task in `leases.unintegrated_in_review_tasks`.
+    pub schema_version: u32,
     pub now_epoch: i64,
     pub healthy: bool,
     pub error_count: usize,
@@ -810,6 +814,7 @@ fn assemble_report(
     append_lease_findings(&leases, &mut findings);
 
     let mut report = DoctorReport {
+        schema_version: 2,
         now_epoch,
         healthy: true,
         error_count: 0,
@@ -1009,21 +1014,7 @@ fn append_lease_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<Diag
             ),
         });
     }
-    for item in &leases.unintegrated_in_review_tasks {
-        findings.insert(DiagnosticFinding {
-            severity: DiagnosticSeverity::Warning,
-            category: DiagnosticCategory::Lease,
-            code: "lease_unintegrated_in_review".to_owned(),
-            task_id: Some(item.task_id.clone()),
-            path: None,
-            detail: format!(
-                "in_review task `{}` has no active integration lease (author={}, fence={})",
-                item.task_id,
-                item.agent.as_deref().unwrap_or("-"),
-                item.fence_token
-            ),
-        });
-    }
+    // A task that waits for a reviewer is no finding: nothing is wrong, and every task does.
     for item in &leases.expired_integration_leases {
         findings.insert(DiagnosticFinding {
             severity: DiagnosticSeverity::Warning,
@@ -1430,6 +1421,13 @@ mod tests {
             report.leases.expired_integration_leases[0].expired_seconds,
             45
         );
+        // The expired claim and the expired review. Waiting for a reviewer is no reason to worry.
+        let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            ["lease_expired_claimed", "lease_expired_integration"]
+        );
+        assert_eq!(report.warning_count, 2);
         Ok(())
     }
 
@@ -1445,7 +1443,8 @@ mod tests {
         )?;
 
         let report = evaluate_db(&conn, &[], NOW, &BTreeSet::new())?;
-        assert_eq!(report.error_count, 0);
+        // The task only waits for a reviewer.
+        assert!(report.healthy && report.findings.is_empty());
         assert_eq!(report.leases.unintegrated_in_review_tasks.len(), 1);
         assert_eq!(
             report.leases.unintegrated_in_review_tasks[0].task_id,
