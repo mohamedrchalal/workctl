@@ -248,6 +248,18 @@ fn detects_prunable_done_dirty_and_missing_active_worktrees() -> Result<()> {
         ensure!(warn_json["error_count"] == 0);
         ensure!(warn_json["warning_count"] == 2, "got:\n{warn_json}");
         ensure!(warn_json["worktrees"]["prunable_done_worktrees"][0]["task_id"] == "T-DONE");
+        // The command that is suggested only reports until it gets this option.
+        ensure!(
+            warn_json["findings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|finding| finding["code"] == "worktree_prunable_done"
+                    && finding["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("--apply"))),
+            "got:\n{warn_json}"
+        );
         ensure!(warn_json["worktrees"]["dirty_worktrees"][0]["task_id"] == "T-DIRTY");
 
         // Now remove an active claimed worktree from disk -> error & strict exit non-zero.
