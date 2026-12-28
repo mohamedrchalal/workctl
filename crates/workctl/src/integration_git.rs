@@ -12,7 +12,7 @@ use crate::checks;
 use crate::config::{Checks, DEFAULT_TARGET, show_command};
 use crate::git::{
     checked_git_output, complete_git_output, git_output, repo_root, run_git, run_git_input,
-    spawn_inherited_with_env,
+    spawn_inherited_with_env, worktree_list,
 };
 use crate::output::say;
 use crate::scope::is_in_scope;
@@ -305,10 +305,8 @@ fn publish_at(
 
 fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
     let wanted = format!("branch {}", full_ref(target));
-    let args = ["worktree", "list", "--porcelain", "-z"];
-    let out = git_output(Some(root), &args)?;
-    checked_git_output(&out, &args)?;
-    let records = std::str::from_utf8(&out.stdout)?.split("\0\0");
+    let listed = worktree_list(root, &[])?;
+    let records = listed.split("\0\0");
     let mut trees = Vec::new();
     for record in records {
         if record.split('\0').any(|field| field == wanted) {

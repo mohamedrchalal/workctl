@@ -1274,3 +1274,41 @@ fn a_branch_that_git_cannot_read_is_not_blamed_on_the_checkout() -> Result<()> {
     );
     Ok(())
 }
+
+/// Git stops listing worktrees if the lock of a new checkout disappears while it looks. A folder in
+/// the place of the lock stops it in the same way, for as long as the test needs.
+// @spec WCTL-LEASE-008, WCTL-READY-005
+#[test]
+fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
+    let desk = Desk::new()?;
+    desk.add("APP-1", "a/**", "")?;
+    desk.add("APP-2", "b/**", "")?;
+    let place = desk.root.join("other").to_string_lossy().into_owned();
+    git(&desk.repo, &["worktree", "add", "-q", "--detach", &place])?;
+    let lock = desk.repo.join(".git/worktrees/other/locked");
+    let list = ["worktree", "list", "--porcelain", "-z"];
+    for args in [
+        &["ready", "--all"][..],
+        &["claim", "APP-1", "--agent", "ada"],
+        &["verify-write", "--hook"],
+        &["doctor"],
+        &["gc-worktrees"],
+        &["recover", "APP-2"],
+    ] {
+        fs::create_dir(&lock)?;
+        ensure!(git(&desk.repo, &list).is_err(), "Git does not mind");
+        let shown = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                fs::remove_dir(&lock)
+            });
+            desk.ok(args)
+        })?;
+        ensure!(!shown.contains("cannot be read"), "{args:?}: {shown}");
+    }
+    // One that stays is reported.
+    fs::create_dir(&lock)?;
+    let shown = desk.ok(&["ready", "--all"])?;
+    ensure!(shown.contains("worktrees cannot be read"), "{shown}");
+    Ok(())
+}

@@ -6,10 +6,15 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
 use crate::command;
+
+/// Pauses in milliseconds before another try, if Git may have met a checkout that somebody is just
+/// creating. A failure that lasts is reported after two thirds of a second.
+const PAUSES: [u64; 6] = [10, 20, 40, 80, 160, 320];
 
 /// Runs Git and preserves its exit status for commands with meaningful nonzero codes.
 pub fn git_output(cwd: Option<&Path>, args: &[&str]) -> Result<Output> {
@@ -64,6 +69,36 @@ pub fn complete_git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
 /// Runs `git` with `args` and returns trimmed stdout.
 pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     checked_git_output(&git_output(cwd, args)?, args)
+}
+
+/// Returns what `git worktree list --porcelain -z` prints. `global` are options for Git itself.
+///
+/// Git reads its notes about every checkout for this. It stops if one is still empty, or if the lock
+/// that a new checkout has until it is complete disappears just then. So creating one can make this
+/// fail in the whole repository, and the next try succeeds. The message can be translated, so any
+/// failure gets another try.
+// @spec WCTL-LEASE-008
+pub fn worktree_list(cwd: &Path, global: &[&str]) -> Result<String> {
+    let args = [global, &["worktree", "list", "--porcelain", "-z"]].concat();
+    let list = || {
+        let output = git_output(Some(cwd), &args)?;
+        checked_git_output(&output, &args)?;
+        Ok(output.stdout)
+    };
+    String::from_utf8(try_again(list, || true)?)
+        .context("git worktree list output is not valid UTF-8")
+}
+
+/// Repeats `attempt` with short pauses until it succeeds, as long as `harmless` says that a failure
+/// left nothing behind.
+fn try_again<T>(mut attempt: impl FnMut() -> Result<T>, harmless: impl Fn() -> bool) -> Result<T> {
+    for pause in PAUSES {
+        match attempt() {
+            Err(_) if harmless() => std::thread::sleep(Duration::from_millis(pause)),
+            result => return result,
+        }
+    }
+    attempt()
 }
 
 /// Supplies a batch of commands to Git's stdin and returns its final status.
@@ -222,6 +257,10 @@ fn list_staged(against: &[&str]) -> Result<Vec<String>> {
 
 /// Creates a Git worktree on `branch`, which starts at `base` if it does not exist yet. The caller
 /// has verified that nothing is there.
+///
+/// Git reads its notes about the other checkouts first and can stop there, as in [`worktree_list`]. No
+/// claim is creating one now, but a person can.
+// @spec WCTL-LEASE-008
 pub fn provision_worktree(
     repo_root: &Path,
     branch: &str,
@@ -232,16 +271,20 @@ pub fn provision_worktree(
         .to_str()
         .context("worktree path is not valid UTF-8")?;
     let branch_ref = format!("refs/heads/{branch}");
-    let branch_exists = run_git(Some(repo_root), &["rev-parse", "--verify", &branch_ref]).is_ok();
-    if branch_exists {
-        run_git(Some(repo_root), &["worktree", "add", wt_str, branch])?;
-    } else {
-        run_git(
-            Some(repo_root),
-            &["worktree", "add", "-b", branch, wt_str, base],
-        )?;
-    }
-    Ok(())
+    let create = || {
+        // An attempt that stopped may have made the branch already.
+        let find = ["rev-parse", "--verify", &branch_ref];
+        if run_git(Some(repo_root), &find).is_ok() {
+            run_git(Some(repo_root), &["worktree", "add", wt_str, branch])
+        } else {
+            let args = ["worktree", "add", "-b", branch, wt_str, base];
+            run_git(Some(repo_root), &args)
+        }
+    };
+    let nothing_there = || {
+        fs::symlink_metadata(worktree_path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    };
+    try_again(create, nothing_there).map(drop)
 }
 
 /// Reads a UTF-8 file from disk.
@@ -302,4 +345,55 @@ fn walk_dir(dir: &Path, suffix: &str, found: &mut BTreeSet<PathBuf>) -> Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Git leaves a note about a new checkout empty for a moment, and then every other
+    /// `git worktree add` stops.
+    // @spec WCTL-LEASE-008
+    #[test]
+    fn a_checkout_that_somebody_else_begins_does_not_stop_a_new_one() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("workctl-add-{}-{stamp}", std::process::id()));
+        let result = create_beside_an_unfinished_one(&base);
+        fs::remove_dir_all(&base)?;
+        result
+    }
+
+    fn create_beside_an_unfinished_one(base: &Path) -> Result<()> {
+        let repo = base.join("repo");
+        write_text_file(&repo.join("a.txt"), "base")?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "base"],
+            &["worktree", "add", "-q", "--detach", "../other"],
+        ] {
+            run_git(Some(&repo), args)?;
+        }
+        let note = repo.join(".git/worktrees/other/commondir");
+        let complete = read_text_file(&note)?;
+        write_text_file(&note, "")?;
+        let add = ["worktree", "add", "-q", "--detach", "../third"];
+        assert!(run_git(Some(&repo), &add).is_err(), "Git does not mind");
+
+        let place = base.join("wt-t-1");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(60));
+                write_text_file(&note, &complete)
+            });
+            provision_worktree(&repo, "task/t-1", "main", &place)
+        })?;
+        assert_eq!(read_text_file(&place.join("a.txt"))?, "base");
+        Ok(())
+    }
 }

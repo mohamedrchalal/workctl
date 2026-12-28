@@ -24,6 +24,7 @@ use crate::db::{
 use crate::gc::same_path;
 use crate::git::{
     git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git, show_path,
+    worktree_list,
 };
 use crate::handoff::reviewed_source;
 use crate::integration_git::is_ancestor;
@@ -283,8 +284,7 @@ fn checked_out_branch() -> Result<Option<String>> {
 /// the files that it commits. It is named here too: Git can be told not to look for one itself.
 fn primary_root(common_dir: &Path) -> Result<PathBuf> {
     let git_dir = format!("--git-dir={}", common_dir.display());
-    let args = [git_dir.as_str(), "worktree", "list", "--porcelain", "-z"];
-    let listed = run_git(Some(common_dir), &args)?;
+    let listed = worktree_list(common_dir, &[&git_dir])?;
     let first = listed.split('\0').next().unwrap_or_default();
     let path = first.strip_prefix("worktree ");
     Ok(path.context("Git reported no primary worktree")?.into())

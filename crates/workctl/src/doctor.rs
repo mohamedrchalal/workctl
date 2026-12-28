@@ -400,7 +400,22 @@ fn observe_worktrees(
             unreadable,
         });
     }
+    forget_removed(&mut observed);
     observed
+}
+
+/// Drops what was found in checkouts that are gone now. Somebody was removing them, and a folder that
+/// is half empty looks changed.
+// @spec WCTL-DOC-005
+fn forget_removed(observed: &mut [ObservedWorktree]) {
+    for worktree in observed {
+        let suspicious = worktree.unreadable.is_some() || worktree.is_clean == Some(false);
+        if suspicious && !worktree.entry.path.is_dir() {
+            worktree.exists_on_disk = false;
+            worktree.is_clean = None;
+            worktree.unreadable = None;
+        }
+    }
 }
 
 /// Asks Git whether a checkout is clean. Returns `None` if a claim is still creating it, or if it was
@@ -1352,6 +1367,34 @@ mod tests {
         );
         assert_eq!(report.error_count, 5);
         Ok(())
+    }
+
+    // @spec WCTL-DOC-005
+    #[test]
+    fn a_checkout_that_was_being_removed_is_forgotten() {
+        let here = std::env::temp_dir();
+        let seen = |path: PathBuf| ObservedWorktree {
+            entry: WorktreeEntry {
+                path,
+                role: WorktreeRole::Linked,
+                head: WorktreeHead::Detached,
+                is_locked: false,
+                is_prunable: false,
+            },
+            exists_on_disk: true,
+            is_clean: Some(false),
+            unreadable: None,
+            being_published: false,
+            is_protected: false,
+        };
+        let gone = here.join("workctl-no-such-checkout");
+        let mut observed = [seen(here), seen(gone)];
+        forget_removed(&mut observed);
+        assert_eq!(observed[0].is_clean, Some(false));
+        assert_eq!(
+            (observed[1].is_clean, observed[1].exists_on_disk),
+            (None, false)
+        );
     }
 
     // @spec WCTL-DOC-002

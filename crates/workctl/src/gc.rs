@@ -14,7 +14,7 @@ use rusqlite::Connection;
 
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
 use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, table_exists};
-use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
+use crate::git::{git_common_dir, git_output, repo_root, run_git, worktree_list};
 use crate::integration;
 use crate::output;
 use crate::rules::{self, Target};
@@ -510,12 +510,7 @@ fn check_git_clean_and_merged(
 }
 
 pub(crate) fn list_worktrees(root: &Path) -> Result<Vec<WorktreeEntry>> {
-    let args = ["worktree", "list", "--porcelain", "-z"];
-    let output = git_output(Some(root), &args)?;
-    checked_git_output(&output, &args)?;
-    let stdout = std::str::from_utf8(&output.stdout)
-        .context("git worktree list output is not valid UTF-8")?;
-    parse_worktree_list_porcelain(stdout)
+    parse_worktree_list_porcelain(&worktree_list(root, &[])?)
 }
 
 fn parse_worktree_list_porcelain(stdout: &str) -> Result<Vec<WorktreeEntry>> {

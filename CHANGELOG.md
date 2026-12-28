@@ -101,6 +101,7 @@ Installing:
 - `scripts/workctl` was not executable after a clone on Linux or macOS.
 - `exec-build -- npm` and other `.cmd` or `.bat` tools could not be started on Windows without their ending.
 - **A claim could fail because of another one.** While Git creates a checkout, its HEAD names no commit for a moment, and `claim` and `init` stopped with `bad object worktrees/…/HEAD`. A damaged checkout stopped every claim in the repository like that. They no longer look at other checkouts for this.
+- Any command could fail, rarely, with `failed to read …/locked` or `…/commondir`, because `git worktree list` and `git worktree add` stop at a checkout that somebody is just creating. workctl now tries again.
 - **A task that somebody was just claiming was shown as damaged.** `ready`, `explain`, `recover`, `status`, `summary`, `doctor` and the dashboard said that it needs recovery, because the files in its checkout were not all there yet, or because the new owner had begun to work. They now say that somebody is claiming it and to look again. `doctor` also reported the lease file of a task that was changing hands, and the target branch's checkout during a publication.
 - `recover` gives advice about the branch, not the checkout, if Git cannot read a task's branch.
 - One unreadable worktree no longer stops `doctor` and `gc-worktrees` from reporting the others.
