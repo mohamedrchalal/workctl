@@ -15,8 +15,8 @@ use rusqlite::Connection;
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
 use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, table_exists};
 use crate::git::{git_common_dir, git_output, repo_root, run_git, worktree_list};
-use crate::integration;
 use crate::output;
+use crate::readiness::{OpenIntegrationLease, load_open_integration_leases};
 use crate::rules::{self, Target};
 
 #[derive(Debug, clap::Args)]
@@ -155,7 +155,7 @@ impl GcReport {
 
 struct DbSnapshot {
     tasks_by_branch: BTreeMap<String, TaskRecord>,
-    open_leases: BTreeMap<String, (String, String)>,
+    open_reviews: Vec<OpenIntegrationLease>,
 }
 
 /// One request for cleanup. It holds nothing that can change while it runs.
@@ -189,7 +189,7 @@ impl Cleanup {
             Some(conn) => load_db_state(conn)?,
             None => DbSnapshot {
                 tasks_by_branch: BTreeMap::new(),
-                open_leases: BTreeMap::new(),
+                open_reviews: Vec::new(),
             },
         };
         let (disposable, rules_problem) = match rules::load(ledger, &self.current_root) {
@@ -339,10 +339,9 @@ fn load_db_state(conn: &Connection) -> Result<DbSnapshot> {
             }
         }
     }
-    let open_leases = integration::open_leases_by_task(conn)?;
     Ok(DbSnapshot {
         tasks_by_branch,
-        open_leases,
+        open_reviews: load_open_integration_leases(conn)?,
     })
 }
 
@@ -441,10 +440,11 @@ fn check_task_and_lease<'a>(
     if task.state != "done" {
         return Err(format!("task {} is {} (not done)", task.id, task.state));
     }
-    if let Some((agent, phase)) = snapshot.open_leases.get(&task.id) {
+    let mut reviews = snapshot.open_reviews.iter();
+    if let Some(review) = reviews.find(|review| review.task_id == task.id) {
         return Err(format!(
-            "task {} has open integration lease (phase={phase}, agent={agent})",
-            task.id
+            "task {} has open integration lease (phase={}, agent={})",
+            task.id, review.phase, review.agent
         ));
     }
     Ok(task)

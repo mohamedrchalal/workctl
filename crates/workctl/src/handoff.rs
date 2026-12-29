@@ -1,6 +1,5 @@
 //! `finish` and `reopen`, and the commit that a submission is pinned to.
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
@@ -22,10 +21,7 @@ use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
 use crate::lease::{ClaimIdentity, IdentityArg};
 use crate::output::say;
-use crate::readiness::{
-    OpenIntegrationLease, format_blocker_line, live_integration_for_task,
-    load_open_integration_leases,
-};
+use crate::readiness::{OpenIntegrationLease, find_live_review, format_blocker_line};
 use crate::rules;
 
 #[derive(Debug, clap::Args)]
@@ -440,20 +436,6 @@ fn finish_task(
     Ok(found)
 }
 
-/// Returns the review of `task` that somebody is working on at `now`.
-fn live_review(
-    conn: &Connection,
-    task: &TaskRecord,
-    now: i64,
-) -> Result<Option<OpenIntegrationLease>> {
-    let open = load_open_integration_leases(conn)?;
-    let by_task: BTreeMap<&str, &OpenIntegrationLease> = open
-        .iter()
-        .map(|lease| (lease.task_id.as_str(), lease))
-        .collect();
-    Ok(live_integration_for_task(task, &by_task, now).cloned())
-}
-
 /// Lets the reviewer reopen the task, or somebody who forces it and says why. Returns whether it
 /// was forced.
 // @spec WCTL-HAND-004
@@ -505,7 +487,7 @@ fn reopen_task(conn: &mut Connection, args: &ReopenArgs) -> Result<()> {
         "previous_state": task.state,
         "reason": args.reason,
     });
-    if let Some(review) = live_review(&tx, &task, now)? {
+    if let Some(review) = find_live_review(&tx, &task, now)? {
         payload["forced"] = json!(take_from_reviewer(&tx, args, &review, now)?);
         payload["review_fence"] = json!(review.fence);
         payload["reviewer"] = json!(review.agent);
