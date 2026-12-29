@@ -6,18 +6,20 @@ mod removal;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use rusqlite::Connection;
 
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
 use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, table_exists};
-use crate::git::{git_common_dir, git_output, repo_root, run_git, worktree_list};
+use crate::git::{git_common_dir, git_output, repo_root, run_git};
 use crate::output;
 use crate::readiness::{OpenIntegrationLease, load_open_integration_leases};
 use crate::rules::{self, Target};
+use crate::worktrees::{
+    WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, primary, same_path,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct GcArgs {
@@ -46,40 +48,6 @@ pub fn run(args: &GcArgs) -> Result<()> {
         "{unfinished} checkout(s) could not be cleaned up completely; the report says what is left"
     );
     Ok(())
-}
-
-/// Whether a worktree is the primary checkout or a linked worktree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorktreeRole {
-    Primary,
-    Linked,
-}
-
-/// Checked-out HEAD state parsed from `git worktree list --porcelain -z`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorktreeHead {
-    Branch(String),
-    Detached,
-    Bare,
-}
-
-/// Parsed entry from `git worktree list --porcelain -z`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeEntry {
-    pub path: PathBuf,
-    pub role: WorktreeRole,
-    pub head: WorktreeHead,
-    pub is_locked: bool,
-    pub is_prunable: bool,
-}
-
-impl WorktreeEntry {
-    pub(crate) fn branch_name(&self) -> Option<&str> {
-        match &self.head {
-            WorktreeHead::Branch(name) => Some(name.as_str()),
-            WorktreeHead::Detached | WorktreeHead::Bare => None,
-        }
-    }
 }
 
 /// Worktree that satisfies every GC safety invariant.
@@ -182,7 +150,7 @@ impl Cleanup {
     /// Reads Git, the ledger and the rules again.
     // @spec WCTL-GC-005, WCTL-GC-007
     fn observe(&self, ledger: Option<&Connection>) -> Result<EvalContext<'_>> {
-        let worktrees = list_worktrees(&self.current_root)?;
+        let worktrees = list_worktrees(&self.current_root, &[])?;
         let target = rules::target(ledger)?;
         rules::target_tip(&self.current_root, &target)?;
         let snapshot = match ledger {
@@ -462,11 +430,11 @@ fn check_recorded_path(
         .as_deref()
         .map(str::trim)
         .filter(|path| !path.is_empty());
-    let primary = ctx.worktrees.first();
+    let primary = primary(&ctx.worktrees);
     let is_recorded = recorded.zip(primary).is_some_and(|(recorded, primary)| {
         // Older ledgers hold paths relative to the primary checkout. A link at the recorded place
         // may lead to a checkout that somebody else made.
-        let recorded = primary.path.join(recorded);
+        let recorded = primary.join(recorded);
         contents::is_plain_folder(&recorded) && same_path(&recorded, &wt.path)
     });
     if !is_recorded {
@@ -507,61 +475,6 @@ fn check_git_clean_and_merged(
         ));
     }
     Ok(tip)
-}
-
-pub(crate) fn list_worktrees(root: &Path) -> Result<Vec<WorktreeEntry>> {
-    parse_worktree_list_porcelain(&worktree_list(root, &[])?)
-}
-
-fn parse_worktree_list_porcelain(stdout: &str) -> Result<Vec<WorktreeEntry>> {
-    let mut entries = Vec::new();
-    for record in stdout.split("\0\0") {
-        if record.is_empty() {
-            continue;
-        }
-        let role = if entries.is_empty() {
-            WorktreeRole::Primary
-        } else {
-            WorktreeRole::Linked
-        };
-        entries.push(parse_single_worktree_record(record, role)?);
-    }
-    Ok(entries)
-}
-
-fn parse_single_worktree_record(record: &str, role: WorktreeRole) -> Result<WorktreeEntry> {
-    let mut path: Option<PathBuf> = None;
-    let mut head = WorktreeHead::Detached;
-    let mut is_locked = false;
-    let mut is_prunable = false;
-
-    for field in record.split('\0') {
-        if field.is_empty() {
-            continue;
-        }
-        if let Some(raw_path) = field.strip_prefix("worktree ") {
-            path = Some(PathBuf::from(raw_path));
-        } else if let Some(local_branch) = field.strip_prefix("branch refs/heads/") {
-            head = WorktreeHead::Branch(local_branch.to_owned());
-        } else if field == "bare" {
-            head = WorktreeHead::Bare;
-        } else if field == "detached" {
-            head = WorktreeHead::Detached;
-        } else if field == "locked" || field.starts_with("locked ") {
-            is_locked = true;
-        } else if field == "prunable" || field.starts_with("prunable ") {
-            is_prunable = true;
-        }
-    }
-
-    let path = path.context("worktree porcelain record missing `worktree` path")?;
-    Ok(WorktreeEntry {
-        path,
-        role,
-        head,
-        is_locked,
-        is_prunable,
-    })
 }
 
 pub(crate) fn is_worktree_clean_except_lease(wt_path: &Path) -> Result<bool> {
@@ -605,37 +518,9 @@ fn is_merged(git_cwd: &Path, commit: &str, target_ref: &str) -> Result<bool> {
     }
 }
 
-pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(l), Ok(r)) => l == r,
-        _ => left == right,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // @spec WCTL-GC-002
-    #[test]
-    fn parses_worktree_porcelain_records() -> Result<()> {
-        let raw = concat!(
-            "worktree /repo\0HEAD 1111\0branch refs/heads/main\0\0",
-            "worktree /wt-a\0HEAD 2222\0branch refs/heads/task/t-001\0\0",
-            "worktree /wt-b\0HEAD 3333\0detached\0locked busy\0\0",
-            "worktree /wt-c\0HEAD 4444\0branch refs/heads/task/t-002\0prunable gitdir missing\0\0",
-        );
-        let parsed = parse_worktree_list_porcelain(raw)?;
-        assert_eq!(parsed.len(), 4);
-        assert_eq!(parsed[0].role, WorktreeRole::Primary);
-        assert_eq!(parsed[0].branch_name(), Some("main"));
-        assert_eq!(parsed[1].role, WorktreeRole::Linked);
-        assert_eq!(parsed[1].branch_name(), Some("task/t-001"));
-        assert_eq!(parsed[2].head, WorktreeHead::Detached);
-        assert!(parsed[2].is_locked);
-        assert!(parsed[3].is_prunable);
-        Ok(())
-    }
 
     // @spec WCTL-GC-005
     #[test]

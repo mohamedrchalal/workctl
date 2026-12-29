@@ -12,10 +12,11 @@ use crate::checks;
 use crate::config::{Checks, DEFAULT_TARGET, show_command};
 use crate::git::{
     checked_git_output, complete_git_output, git_output, repo_root, run_git, run_git_input,
-    spawn_inherited_with_env, worktree_list,
+    spawn_inherited_with_env,
 };
 use crate::output::say;
 use crate::scope::is_in_scope;
+use crate::worktrees::list_worktrees;
 
 /// Everything below this prefix marks a publication whose checkout may not be updated yet.
 const PENDING: &str = "refs/workctl/pending";
@@ -304,21 +305,11 @@ fn publish_at(
 }
 
 fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
-    let wanted = format!("branch {}", full_ref(target));
-    let listed = worktree_list(root, &[])?;
-    let records = listed.split("\0\0");
-    let mut trees = Vec::new();
-    for record in records {
-        if record.split('\0').any(|field| field == wanted) {
-            let path = record
-                .split('\0')
-                .next()
-                .and_then(|field| field.strip_prefix("worktree "))
-                .context("missing path of a target checkout")?;
-            trees.push(PathBuf::from(path));
-        }
-    }
-    Ok(trees)
+    Ok(list_worktrees(root, &[])?
+        .into_iter()
+        .filter(|entry| entry.branch_name() == Some(target))
+        .map(|entry| entry.path)
+        .collect())
 }
 
 // A two-tree read-tree can overwrite ignored files. Check the exact added

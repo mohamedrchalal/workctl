@@ -13,10 +13,7 @@ use crate::checkout::{
     ChangeCounts, LeaseFile, Observations, has_moved_on, observe, peek_lease_file,
 };
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
-use crate::gc::{
-    WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
-    ownership, same_path,
-};
+use crate::gc::{is_worktree_clean_except_lease, ownership};
 use crate::git::{git_common_dir, repo_root};
 use crate::integration_git::pending_publication;
 use crate::lease::LeaseLock;
@@ -28,6 +25,9 @@ use crate::readiness::{
 };
 use crate::rules::{self, Target};
 use crate::trust::{self, TrustStatus};
+use crate::worktrees::{
+    WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, primary, same_path,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct DoctorArgs {
@@ -290,8 +290,10 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
     })?;
     let common_dir = git_common_dir()?;
     let checkouts = observe(current_root, conn, &tasks, now);
-    let raw_worktrees = list_worktrees(current_root)?;
-    let primary_root = select_primary_root(&raw_worktrees, current_root);
+    let raw_worktrees = list_worktrees(current_root, &[])?;
+    let primary_root = primary(&raw_worktrees)
+        .unwrap_or(current_root)
+        .to_path_buf();
     let target = rules::target(Some(conn))?;
     let observed = observe_worktrees(raw_worktrees, &target, &common_dir);
     let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
@@ -356,13 +358,6 @@ fn config_finding(config: &ConfigDiagnostics) -> Option<DiagnosticFinding> {
         path: None,
         detail,
     })
-}
-
-fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf {
-    worktrees
-        .iter()
-        .find(|wt| wt.role == WorktreeRole::Primary)
-        .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
 }
 
 fn observe_worktrees(
@@ -1436,7 +1431,7 @@ mod tests {
         assert_eq!(look_past_publication(&tree), (false, false));
 
         // Changes in a checkout that was still locked when Git listed it began after that.
-        let mut entry = list_worktrees(&repo)?.pop().context("no worktree")?;
+        let mut entry = list_worktrees(&repo, &[])?.pop().context("no worktree")?;
         let is_clean = |entry: &WorktreeEntry| {
             let found = inspect_when_complete(entry, &common_dir);
             found.transpose()

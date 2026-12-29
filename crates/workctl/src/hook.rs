@@ -21,10 +21,8 @@ use crate::db::{
     TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger, table_exists,
     verify_write,
 };
-use crate::gc::same_path;
 use crate::git::{
     git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git, show_path,
-    worktree_list,
 };
 use crate::handoff::reviewed_source;
 use crate::integration_git::is_ancestor;
@@ -32,6 +30,7 @@ use crate::integration_identity::ReviewArg;
 use crate::lease::{IdentityArg, LeaseLock};
 use crate::output::say;
 use crate::readiness::find_live_review;
+use crate::worktrees::{list_worktrees, primary, same_path};
 
 /// First lines of a hook that workctl wrote. The digest of everything after them follows, so that a
 /// later version recognizes a hook that nobody has edited since, whatever it says.
@@ -272,10 +271,9 @@ fn checked_out_branch() -> Result<Option<String>> {
 /// the files that it commits. It is named here too: Git can be told not to look for one itself.
 fn primary_root(common_dir: &Path) -> Result<PathBuf> {
     let git_dir = format!("--git-dir={}", common_dir.display());
-    let listed = worktree_list(common_dir, &[&git_dir])?;
-    let first = listed.split('\0').next().unwrap_or_default();
-    let path = first.strip_prefix("worktree ");
-    Ok(path.context("Git reported no primary worktree")?.into())
+    let worktrees = list_worktrees(common_dir, &[&git_dir])?;
+    let primary = primary(&worktrees).context("Git reported no primary worktree")?;
+    Ok(primary.to_path_buf())
 }
 
 /// The place where Git looks for this clone's `pre-commit` hook.

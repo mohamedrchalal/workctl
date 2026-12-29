@@ -78,27 +78,12 @@ pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     checked_git_output(&git_output(cwd, args)?, args)
 }
 
-/// Returns what `git worktree list --porcelain -z` prints. `global` are options for Git itself.
-///
-/// Git reads its notes about every checkout for this. It stops if one is still empty, or if the lock
-/// that a new checkout has until it is complete disappears just then. So creating one can make this
-/// fail in the whole repository, and the next try succeeds. The message can be translated, so any
-/// failure gets another try.
-// @spec WCTL-LEASE-008
-pub fn worktree_list(cwd: &Path, global: &[&str]) -> Result<String> {
-    let args = [global, &["worktree", "list", "--porcelain", "-z"]].concat();
-    let list = || {
-        let output = git_output(Some(cwd), &args)?;
-        checked_git_output(&output, &args)?;
-        Ok(output.stdout)
-    };
-    String::from_utf8(try_again(list, || true)?)
-        .context("git worktree list output is not valid UTF-8")
-}
-
 /// Repeats `attempt` with short pauses until it succeeds, as long as `harmless` says that a failure
 /// left nothing behind. Slow failures are not repeated beyond [`LAST_TRY`].
-fn try_again<T>(mut attempt: impl FnMut() -> Result<T>, harmless: impl Fn() -> bool) -> Result<T> {
+pub fn try_again<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    harmless: impl Fn() -> bool,
+) -> Result<T> {
     let begin = Instant::now();
     for pause in PAUSES.map(Duration::from_millis) {
         match attempt() {
@@ -266,8 +251,8 @@ fn list_staged(against: &[&str]) -> Result<Vec<String>> {
 /// Creates a Git worktree on `branch`, which starts at `base` if it does not exist yet. The caller
 /// has verified that nothing is there.
 ///
-/// Git reads its notes about the other checkouts first and can stop there, as in [`worktree_list`]. No
-/// claim is creating one now, but a person can.
+/// Git reads its notes about the other checkouts first and can stop there, as in
+/// [`crate::worktrees::list_worktrees`]. No claim is creating one now, but a person can.
 // @spec WCTL-LEASE-008
 pub fn provision_worktree(
     repo_root: &Path,

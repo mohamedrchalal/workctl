@@ -15,7 +15,6 @@ use crate::db::{
     TaskRecord, append_event, begin, blockers_since_expiry, fetch_task, held_task, list_tasks,
     now_epoch_secs, open_ledger,
 };
-use crate::gc::same_path;
 use crate::git::{current_branch, repo_root, run_git};
 use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
@@ -23,6 +22,7 @@ use crate::lease::{ClaimIdentity, IdentityArg};
 use crate::output::say;
 use crate::readiness::{OpenIntegrationLease, find_live_review, format_blocker_line};
 use crate::rules;
+use crate::worktrees::same_path;
 
 #[derive(Debug, clap::Args)]
 pub struct FinishArgs {

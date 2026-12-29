@@ -10,12 +10,13 @@ use serde_json::json;
 
 use super::{
     Cleanup, EligibleWorktree, EvalContext, FailedWorktree, GcReport, RemovedWorktree, Skip,
-    SkippedWorktree, classify_worktree, list_worktrees,
+    SkippedWorktree, classify_worktree,
 };
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, paused_user, same_branch};
 use crate::db::{append_event, begin, check_format, now_epoch_secs};
 use crate::git::run_git;
 use crate::lease::LeaseLock;
+use crate::worktrees::list_worktrees;
 
 /// Removes every eligible worktree of `report` and moves it to where it belongs in the report. One
 /// that fails does not stop the others.
@@ -137,7 +138,7 @@ fn remove_checkout(
     };
     let missing =
         fs::symlink_metadata(&item.path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
-    let listed = list_worktrees(git_cwd)
+    let listed = list_worktrees(git_cwd, &[])
         .map(|worktrees| worktrees.iter().any(|entry| entry.path == item.path));
     let (extent, finding) = what_is_left(missing, listed, lease_deleted);
     (extent, vec![format!("{finding}: {error:#}")])
@@ -204,7 +205,7 @@ fn delete_files(git_cwd: &Path, item: &EligibleWorktree) -> Result<()> {
 /// rebase or bisect. The worktrees are looked at again, because deleting the files can take minutes.
 // @spec WCTL-GC-003
 fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
-    for entry in list_worktrees(&ctx.git_cwd)? {
+    for entry in list_worktrees(&ctx.git_cwd, &[])? {
         if let Some(held) = entry.branch_name()
             && entry.path != item.path
             && same_branch(&ctx.cleanup.common_dir, held, &item.branch)?

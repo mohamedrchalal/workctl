@@ -36,6 +36,7 @@ mod timeline;
 mod trust;
 mod update;
 mod version;
+mod worktrees;
 
 use std::process::ExitCode;
 

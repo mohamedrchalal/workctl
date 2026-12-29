@@ -14,13 +14,15 @@ use serde::Serialize;
 
 use crate::command;
 use crate::db::{TaskRecord, fetch_task, open_db_readonly};
-use crate::gc::{WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, same_path};
 use crate::git::{
     checked_git_output, complete_git_output, git_output, hash_bytes, run_git, show_path,
 };
 use crate::lease::{LeaseLock, WorktreeLease};
 use crate::readiness::is_active_task_claim;
 use crate::rules::{self, Rules};
+use crate::worktrees::{
+    WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, primary, same_path,
+};
 
 /// Lease file at the root of a claimed worktree.
 pub const LEASE_FILE: &str = ".worktree-lease.json";
@@ -416,13 +418,10 @@ impl RepoLayout {
             Some(cwd),
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
-        let worktrees = list_worktrees(cwd)?;
-        let primary_root = worktrees
-            .iter()
-            .find(|entry| entry.role == WorktreeRole::Primary)
+        let worktrees = list_worktrees(cwd, &[])?;
+        let primary_root = primary(&worktrees)
             .context("Git reported no primary worktree")?
-            .path
-            .clone();
+            .to_path_buf();
         Ok(Self {
             common_dir: PathBuf::from(common),
             primary_root,
@@ -436,7 +435,7 @@ impl RepoLayout {
     /// Reads the worktree registrations and branches again under the same rules.
     pub fn refreshed(self, cwd: &Path) -> Result<Self> {
         Ok(Self {
-            worktrees: list_worktrees(cwd)?,
+            worktrees: list_worktrees(cwd, &[])?,
             task_branches: list_task_branches(cwd)?,
             ..self
         })
