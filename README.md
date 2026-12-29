@@ -2,7 +2,7 @@
 
 Let separate coding agents work on one project together. A Claude Code session in one terminal, Codex in another and an agent that some other tool started need no common orchestrator, and need not know about each other. Any agent that can run a command on your machine can join.
 
-They coordinate through one shared list of tasks in your Git repository. Each agent sees what is ready, takes a task, works in a checkout of its own and hands the result over for review. If one stops halfway, another can pick up its work. workctl publishes only a commit that passed your checks on top of the current target branch. It works for any language.
+They coordinate through one shared list of tasks in your Git repository. Each agent sees what is ready, takes a task, works in a checkout of its own and hands the result over for review. If one stops halfway, another can pick up its work. workctl publishes only a commit that passed your checks on top of the current target branch. It does not assume a language: you list the commands that check your project.
 
 workctl does not start agents, assign work or talk to a model. You, your agents or an orchestrator do that, and all of them use the same few commands.
 
@@ -10,7 +10,9 @@ Everything stays on your machine: one binary, one SQLite file inside your reposi
 
 **workctl coordinates agents that play along. It is not a sandbox.** [What you can rely on](#what-you-can-rely-on) says what it enforces, what depends on the agents and what it does not cover.
 
-> **Status:** private development snapshot. The name, license and release are undecided. Nothing has been published.
+> **Status:** early development, version 0.2.0. There is no release to download yet, so build it from source.
+
+Designed and directed by Mohamed Chalal. Built with coding agents (Claude Code and Codex).
 
 ## What it does
 
@@ -61,25 +63,37 @@ Some words that come up everywhere:
 
 ## Install
 
-You need Git 2.36 or later. **There is no release to download yet**, so for now build workctl once from this repository. That takes a recent stable Rust toolchain (1.100 is what it is tested with) and a C compiler for the bundled SQLite:
+You need Git 2.36 or later. The oldest version tested is 2.39.5. **There is no release to download yet**, so for now build workctl once from this repository. That takes a recent stable Rust toolchain (1.100 is what it is tested with) and a C compiler for the bundled SQLite:
 
 ```sh
 cargo install --locked --path crates/workctl   # puts workctl in ~/.cargo/bin, which Rust adds to your PATH
 ```
 
-workctl is developed and tested on Windows. For every pull request and every change to `main`, GitHub also runs the tests on Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+For every pull request and every change to `main`, GitHub runs the tests on Windows, Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
 
-An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is ready for the first release. [Installing and updating](docs/installing.md) describes it.
+An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
 
 ## Quickstart
 
-Without a configuration, workctl runs `just check` and `just test` as checks and protects files of a Rust project. For anything else, do the short [Configuration](#configuration) first. Then run this in your project:
+Tell workctl how to check your project. Commit this as `workctl.toml` at the root of the repository, with your own command in place of `npm test`:
+
+```toml
+schema_version = 1
+profile = "generic"
+checks = [["npm", "test"]]
+```
+
+workctl runs no command from a repository until you approve it. Then add a task and claim it:
 
 ```sh
 workctl init --hook
+workctl trust                                # shows the command and a digest
+workctl trust --accept <DIGEST>
 workctl add CART-1 --segment cart --title "Round totals" --scope "src/cart/**"
 workctl claim CART-1 --agent claude-1
 ```
+
+Without a `workctl.toml`, workctl uses the defaults of a Rust project: it runs `just check` and `just test`. [Configuration](#configuration) has the other settings.
 
 `init` does the setup that is still missing, and is safe to repeat:
 
