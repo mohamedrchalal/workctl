@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
 use crate::checkout::{
-    ChangedFile, Checkout, CheckoutStatus, LeaseFile, RepoLayout, paused_branch_at, peek_lease_file,
+    ChangedFile, Checkout, CheckoutStatus, LeaseFile, Operation, RepoLayout, paused_branch_at,
+    peek_lease_file,
 };
 use crate::db::{
     TaskRecord, append_event, begin, blockers_since_expiry, fetch_task, held_task, list_tasks,
@@ -196,7 +197,7 @@ enum Inspection {
 struct Unfinished {
     place: String,
     files: Vec<ChangedFile>,
-    operation: Option<&'static str>,
+    operation: Option<Operation>,
 }
 
 impl Unfinished {
@@ -315,16 +316,14 @@ fn is_moved_checkout(here: &Path, task: &TaskRecord, checkout: &Checkout) -> Res
 /// branch, this is still the task's checkout, with an operation in progress.
 // @spec WCTL-HAND-001
 fn is_detached_for_now(checkout: &Checkout) -> Result<bool> {
-    let (Some("rebase" | "bisect"), Some(root)) =
-        (checkout.operation, checkout.observed_path.as_deref())
-    else {
+    let Some(root) = checkout.observed_path.as_deref() else {
         return Ok(false);
     };
-    if checkout
+    let detached = checkout
         .problem
         .as_ref()
-        .is_none_or(|problem| problem.code != "detached_head")
-    {
+        .is_some_and(|problem| problem.code == "detached_head");
+    if !detached || !checkout.operation.is_some_and(Operation::detaches_head) {
         return Ok(false);
     }
     Ok(paused_branch_at(root)?.as_deref() == Some(checkout.expected_branch.as_str()))

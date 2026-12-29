@@ -154,6 +154,59 @@ pub struct ChangedFile {
     pub changes: Vec<ChangeKind>,
 }
 
+/// What Git is in the middle of in a checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Am,
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl Operation {
+    /// Returns `true` if it detaches HEAD and notes the branch that it started on.
+    #[must_use]
+    pub const fn detaches_head(self) -> bool {
+        matches!(self, Self::Rebase | Self::Bisect)
+    }
+
+    /// The command that ends it and goes back to where it began.
+    #[must_use]
+    pub const fn abort_command(self) -> &'static str {
+        match self {
+            Self::Am => "git am --abort",
+            Self::Rebase => "git rebase --abort",
+            Self::Merge => "git merge --abort",
+            Self::CherryPick => "git cherry-pick --abort",
+            Self::Revert => "git revert --abort",
+            Self::Bisect => "git bisect reset",
+        }
+    }
+}
+
+/// The name in messages, JSON, the event history and the state digest. That of `git am` has two words
+/// because messages say "a git am in progress".
+impl std::fmt::Display for Operation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Am => "git am",
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Bisect => "bisect",
+        })
+    }
+}
+
+impl Serialize for Operation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// Contents of the lease file, as far as they could be read safely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseFile {
@@ -214,7 +267,7 @@ pub struct Checkout {
     /// Commits that nobody has accepted, if the ledger never recorded the branch.
     pub unrecorded: Option<UnrecordedCommits>,
     pub changes: ChangeCounts,
-    pub operation: Option<&'static str>,
+    pub operation: Option<Operation>,
     pub lease_file: LeaseFile,
     entries: Vec<u8>,
     raw: Vec<RawChange>,
@@ -320,7 +373,8 @@ impl Checkout {
             "workctl-state-1\0{}\0{}\0{}\0",
             self.head.as_deref().unwrap_or("-"),
             self.observed_branch.as_deref().unwrap_or("-"),
-            self.operation.unwrap_or("-")
+            self.operation
+                .map_or_else(|| "-".to_owned(), |operation| operation.to_string())
         )
         .into_bytes();
         manifest.extend_from_slice(&self.entries);
@@ -1324,27 +1378,26 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
 /// Returns the merge, rebase, `git am`, cherry-pick, revert or bisect that the checkout at `root` is
 /// in.
 // @spec WCTL-HOOK-002
-pub fn operation_at(root: &Path) -> Result<Option<&'static str>> {
+pub fn operation_at(root: &Path) -> Result<Option<Operation>> {
     let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
     Ok(operation_in_progress(Path::new(&git_dir)))
 }
 
-/// `git am` uses the same folder as `git rebase --apply`, and only a file in it tells them apart. The
-/// name has two words because messages say "a git am in progress".
+/// `git am` uses the same folder as `git rebase --apply`, and only a file in it tells them apart.
 // @spec WCTL-REC-001
-fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
+fn operation_in_progress(git_dir: &Path) -> Option<Operation> {
     [
-        ("rebase-apply/applying", "git am"),
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("BISECT_LOG", "bisect"),
+        ("rebase-apply/applying", Operation::Am),
+        ("rebase-merge", Operation::Rebase),
+        ("rebase-apply", Operation::Rebase),
+        ("MERGE_HEAD", Operation::Merge),
+        ("CHERRY_PICK_HEAD", Operation::CherryPick),
+        ("REVERT_HEAD", Operation::Revert),
+        ("BISECT_LOG", Operation::Bisect),
     ]
     .into_iter()
     .find(|(marker, _)| git_dir.join(marker).exists())
-    .map(|(_, name)| name)
+    .map(|(_, operation)| operation)
     .or_else(|| paused_sequence(git_dir))
 }
 
@@ -1352,11 +1405,11 @@ fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
 /// that conflict is committed. The commits that are still to come are on Git's list. One that cannot
 /// be read is still a list.
 // @spec WCTL-REC-001, WCTL-HAND-001
-fn paused_sequence(git_dir: &Path) -> Option<&'static str> {
+fn paused_sequence(git_dir: &Path) -> Option<Operation> {
     match fs::read_to_string(git_dir.join("sequencer/todo")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Ok(todo) if todo.trim_start().starts_with("revert") => Some("revert"),
-        Ok(_) | Err(_) => Some("cherry-pick"),
+        Ok(todo) if todo.trim_start().starts_with("revert") => Some(Operation::Revert),
+        Ok(_) | Err(_) => Some(Operation::CherryPick),
     }
 }
 

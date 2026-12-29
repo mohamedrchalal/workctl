@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::Connection;
 
 use crate::checkout::{
-    LEASE_FILE, LeaseFile, operation_at, paused_branch_at, peek_lease_file, same_branch,
+    LEASE_FILE, LeaseFile, Operation, operation_at, paused_branch_at, peek_lease_file, same_branch,
 };
 use crate::db::{
     TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger, table_exists,
@@ -115,10 +115,11 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
     if !contained {
         // `git switch` would refuse in the middle of one.
         let start = match operation_at(&root)? {
-            Some(name) if name != "bisect" => {
-                format!("end the {name} with {}, start again", abort(name))
-            }
-            _ => "start".to_owned(),
+            None | Some(Operation::Bisect) => "start".to_owned(),
+            Some(operation) => format!(
+                "end the {operation} with `{}`, start again",
+                operation.abort_command()
+            ),
         };
         bail!(
             "HEAD is detached, and this commit does not contain {submission}, which was submitted for `{id}`; {start} with `git switch --detach {submission}` and merge the target branch into it"
@@ -137,12 +138,12 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
     let id = &task.id;
     let branch = task.branch.as_deref().unwrap_or("<BRANCH>");
     let back = match operation_at(root)? {
-        Some("rebase" | "bisect") => {
+        Some(operation) if operation.detaches_head() => {
             "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
         }
-        Some(name) => format!(
-            "keep a copy of the files that you resolved, end the {name} with {}, go back with `git switch {branch}` and repeat the {name} there",
-            abort(name)
+        Some(operation) => format!(
+            "keep a copy of the files that you resolved, end the {operation} with `{}`, go back with `git switch {branch}` and repeat the {operation} there",
+            operation.abort_command()
         ),
         None => format!("go back with `git switch {branch}`, which keeps your staged changes"),
     };
@@ -158,12 +159,6 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
             next_step(task)
         )
     })
-}
-
-/// The command that ends an operation. The name of `git am` starts with `git` already.
-fn abort(operation: &str) -> String {
-    let command = operation.strip_prefix("git ").unwrap_or(operation);
-    format!("`git {command} --abort`")
 }
 
 /// Keeps everybody else out of a review while it is live. Before that, a candidate can be prepared
