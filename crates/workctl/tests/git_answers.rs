@@ -204,6 +204,24 @@ fn explaining_a_task_looks_at_its_own_checkout_only() -> Result<()> {
     Ok(())
 }
 
+/// The names of all other tasks still count, although nobody looks at their checkouts. `add` refuses
+/// such a pair, but an older ledger can have one.
+// @spec WCTL-READY-006, WCTL-READY-001
+#[test]
+fn explaining_a_task_still_compares_its_id_with_all_others() -> Result<()> {
+    let desk = Desk::new()?;
+    let ledger = Connection::open(desk.repo.join(".git/workctl.db"))?;
+    ledger.execute("UPDATE tasks SET id = 'app-1' WHERE id = 'APP-2'", [])?;
+    let all = desk.json(&["ready", "--all", "--json"])?;
+    for (at, id) in [(0, "APP-1"), (1, "app-1")] {
+        let mut one = desk.json(&["explain", id, "--json"])?;
+        ensure!(one["claimable"] == false, "{one:#}");
+        one["now_epoch"] = all["now_epoch"].clone();
+        ensure!(one == all["tasks"][at], "{one:#} is not {all:#}");
+    }
+    Ok(())
+}
+
 /// Without `--candidate`, the submission itself is the candidate. It contains itself, but only Git
 /// knows whether it contains the target.
 // @spec WCTL-GIT-001, WCTL-INT-001
