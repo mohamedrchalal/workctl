@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::install::Install;
 use super::program::{self, Budget};
+use crate::git::make_executable;
 use crate::{command, fixture};
 
 /// GitHub repository that releases are published in.
@@ -190,7 +191,7 @@ impl Source<'_> {
             offer.asset,
             offer.sha256
         );
-        make_executable(to)
+        Ok(make_executable(to)?)
     }
 
     /// Downloads a small file and returns its text.
@@ -282,22 +283,6 @@ pub fn sha256_of(path: &Path) -> Result<String> {
         write!(hex, "{byte:02x}")?;
     }
     Ok(hex)
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "keeps one signature for every system"
-)]
-const fn make_executable(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]

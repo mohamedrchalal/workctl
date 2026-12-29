@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
+use crate::checkout::{LEASE_FILE, OWN_FILES};
 use crate::command;
 use crate::config::{DEFAULT_TARGET, check_branch_name};
 use crate::db::open_ledger;
@@ -233,7 +233,7 @@ fn add_ignore_rules(common_dir: &Path) -> Result<()> {
             return Err(error).with_context(|| format!("failed to read {}", show_path(&path)));
         }
     };
-    let missing: Vec<String> = [LEASE_FILE, LEASE_TEMP_FILE]
+    let missing: Vec<String> = OWN_FILES
         .iter()
         .map(|name| format!("/{name}"))
         .filter(|rule| !current.lines().any(|line| line.trim_end() == rule))

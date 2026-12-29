@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
@@ -10,13 +10,11 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    ChangeCounts, LeaseFile, Observations, has_moved_on, observe, peek_lease_file,
+    ChangeCounts, LeaseFile, Observations, has_moved_on, is_worktree_clean_except_lease, observe,
+    peek_lease_file,
 };
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
-use crate::gc::{
-    WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
-    ownership, same_path,
-};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, task_on_branch};
+use crate::gc::ownership;
 use crate::git::{git_common_dir, repo_root};
 use crate::integration_git::pending_publication;
 use crate::lease::LeaseLock;
@@ -28,6 +26,9 @@ use crate::readiness::{
 };
 use crate::rules::{self, Target};
 use crate::trust::{self, TrustStatus};
+use crate::worktrees::{
+    WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, primary, same_path,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct DoctorArgs {
@@ -290,8 +291,10 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
     })?;
     let common_dir = git_common_dir()?;
     let checkouts = observe(current_root, conn, &tasks, now);
-    let raw_worktrees = list_worktrees(current_root)?;
-    let primary_root = select_primary_root(&raw_worktrees, current_root);
+    let raw_worktrees = list_worktrees(current_root, &[])?;
+    let primary_root = primary(&raw_worktrees)
+        .unwrap_or(current_root)
+        .to_path_buf();
     let target = rules::target(Some(conn))?;
     let observed = observe_worktrees(raw_worktrees, &target, &common_dir);
     let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
@@ -356,13 +359,6 @@ fn config_finding(config: &ConfigDiagnostics) -> Option<DiagnosticFinding> {
         path: None,
         detail,
     })
-}
-
-fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf {
-    worktrees
-        .iter()
-        .find(|wt| wt.role == WorktreeRole::Primary)
-        .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
 }
 
 fn observe_worktrees(
@@ -474,7 +470,7 @@ fn evaluate_report(
     let by_id: BTreeMap<&str, &TaskRecord> =
         tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let dag = diagnose_dag(&by_id);
-    let wt_diag = diagnose_worktrees(&by_id, worktrees, primary_root, path_exists);
+    let wt_diag = diagnose_worktrees(tasks, worktrees, primary_root, path_exists);
     assemble_report(now, dag, wt_diag, leases)
 }
 
@@ -575,19 +571,17 @@ fn record_canonical_cycle(stack: &[&str], target: &str, cycles: &mut BTreeSet<Ve
 
 // @spec WCTL-DOC-002
 fn diagnose_worktrees(
-    by_id: &BTreeMap<&str, &TaskRecord>,
+    tasks: &[TaskRecord],
     worktrees: &[ObservedWorktree],
     primary_root: &Path,
     path_exists: impl Fn(&Path) -> bool,
 ) -> WorktreeDiagnostics {
-    let tasks_by_branch = index_tasks_by_branch(by_id);
     let mut prunable_done = BTreeSet::new();
     let mut dirty = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
 
     for observed in worktrees {
-        let matched_task =
-            match_worktree_to_task(&observed.entry, &tasks_by_branch, by_id, primary_root);
+        let matched_task = match_worktree_to_task(&observed.entry, tasks, primary_root);
         let path_str = observed.entry.path.to_string_lossy().into_owned();
         let branch = observed.entry.branch_name().map(ToOwned::to_owned);
 
@@ -621,7 +615,7 @@ fn diagnose_worktrees(
         }
     }
 
-    let missing_active = collect_missing_active_worktrees(by_id, primary_root, path_exists);
+    let missing_active = collect_missing_active_worktrees(tasks, primary_root, path_exists);
     WorktreeDiagnostics {
         prunable_done_worktrees: prunable_done.into_iter().collect(),
         dirty_worktrees: dirty.into_iter().collect(),
@@ -630,40 +624,20 @@ fn diagnose_worktrees(
     }
 }
 
-fn index_tasks_by_branch<'a>(
-    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
-) -> BTreeMap<String, &'a TaskRecord> {
-    let mut index = BTreeMap::new();
-    for &task in by_id.values() {
-        let default_branch = format!("task/{}", task.id.to_lowercase());
-        index.insert(default_branch, task);
-        if let Some(branch) = &task.branch {
-            index.insert(branch.clone(), task);
-        }
-    }
-    index
-}
-
 fn match_worktree_to_task<'a>(
     entry: &WorktreeEntry,
-    tasks_by_branch: &BTreeMap<String, &'a TaskRecord>,
-    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
+    tasks: &'a [TaskRecord],
     primary_root: &Path,
 ) -> Option<&'a TaskRecord> {
-    if let Some(branch) = entry.branch_name()
-        && let Some(&task) = tasks_by_branch.get(branch)
-    {
-        return Some(task);
-    }
-    for &task in by_id.values() {
-        if let Some(recorded) = non_empty_path(task.worktree_path.as_deref()) {
-            let resolved = resolve_worktree_path(primary_root, recorded);
-            if same_path(&entry.path, &resolved) {
-                return Some(task);
-            }
-        }
-    }
-    None
+    let on_branch = entry
+        .branch_name()
+        .and_then(|branch| task_on_branch(tasks, branch));
+    on_branch.or_else(|| {
+        tasks.iter().find(|task| {
+            task.recorded_checkout(primary_root)
+                .is_some_and(|recorded| same_path(&entry.path, &recorded))
+        })
+    })
 }
 
 fn is_prunable_done_candidate(observed: &ObservedWorktree, task: &TaskRecord) -> bool {
@@ -677,42 +651,29 @@ fn is_prunable_done_candidate(observed: &ObservedWorktree, task: &TaskRecord) ->
 }
 
 fn collect_missing_active_worktrees(
-    by_id: &BTreeMap<&str, &TaskRecord>,
+    tasks: &[TaskRecord],
     primary_root: &Path,
     path_exists: impl Fn(&Path) -> bool,
 ) -> Vec<MissingActiveWorktree> {
     let mut missing = BTreeSet::new();
-    for &task in by_id.values() {
+    for task in tasks {
         if task.state != "claimed" && task.state != "in_review" {
             continue;
         }
-        let Some(recorded) = non_empty_path(task.worktree_path.as_deref()) else {
-            continue;
-        };
-        let resolved = resolve_worktree_path(primary_root, recorded);
-        if !path_exists(&resolved) {
+        if let Some(raw) = &task.worktree_path
+            && let Some(place) = task.recorded_checkout(primary_root)
+            && !path_exists(&place)
+        {
             missing.insert(MissingActiveWorktree {
                 task_id: task.id.clone(),
                 state: task.state.clone(),
                 agent: task.agent.clone(),
-                worktree_path: recorded.to_owned(),
+                // As the ledger has it, also if it is relative.
+                worktree_path: raw.trim().to_owned(),
             });
         }
     }
     missing.into_iter().collect()
-}
-
-fn non_empty_path(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn resolve_worktree_path(primary_root: &Path, recorded: &str) -> PathBuf {
-    let path = Path::new(recorded);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        primary_root.join(path)
-    }
 }
 
 // @spec WCTL-DOC-002, WCTL-READY-004
@@ -832,8 +793,7 @@ fn compare_lease_files(
         .iter()
         .filter(|task| task.state == "claimed")
         .filter_map(|task| {
-            let recorded = non_empty_path(task.worktree_path.as_deref())?;
-            let root = resolve_worktree_path(primary_root, recorded);
+            let root = task.recorded_checkout(primary_root)?;
             if !root.is_dir() {
                 return None;
             }
@@ -1232,9 +1192,10 @@ pub fn run(args: &DoctorArgs) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task, init_schema, open_db};
-    use crate::git::{run_git, write_text_file};
+    use crate::git::{in_temp_dir, make_repo, run_git, write_text_file};
     use crate::integration;
     use rusqlite::params;
+    use std::path::PathBuf;
 
     const NOW: i64 = 1_700_000_000;
 
@@ -1403,31 +1364,14 @@ mod tests {
     // @spec WCTL-DOC-005
     #[test]
     fn work_that_ended_while_doctor_looked_is_no_fault() -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-ended-{}-{stamp}", std::process::id()));
-        let result = look_after_the_end(&base);
-        std::fs::remove_dir_all(&base)?;
-        result
+        in_temp_dir("ended", look_after_the_end)
     }
 
     fn look_after_the_end(base: &Path) -> Result<()> {
-        let repo = base.join("repo");
+        let repo = make_repo(base)?;
         let common_dir = repo.join(".git");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@example.invalid"],
-            &["config", "commit.gpgsign", "false"],
-            &["add", "."],
-            &["commit", "-qm", "base"],
-            &["worktree", "add", "-q", "--detach", "../wt-t-1"],
-        ] {
-            run_git(Some(&repo), args)?;
-        }
+        let add = ["worktree", "add", "-q", "--detach", "../wt-t-1"];
+        run_git(Some(&repo), &add)?;
         let tree = base.join("wt-t-1");
         write_text_file(&tree.join("a.txt"), "work of the new owner")?;
 
@@ -1436,7 +1380,7 @@ mod tests {
         assert_eq!(look_past_publication(&tree), (false, false));
 
         // Changes in a checkout that was still locked when Git listed it began after that.
-        let mut entry = list_worktrees(&repo)?.pop().context("no worktree")?;
+        let mut entry = list_worktrees(&repo, &[])?.pop().context("no worktree")?;
         let is_clean = |entry: &WorktreeEntry| {
             let found = inspect_when_complete(entry, &common_dir);
             found.transpose()

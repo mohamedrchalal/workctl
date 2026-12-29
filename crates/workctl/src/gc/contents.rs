@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
+use crate::checkout::is_own_file;
 use crate::git::complete_git_output;
 use crate::scope::{is_in_scope, matches_glob, normalize_path};
 
@@ -311,7 +311,7 @@ impl Search<'_> {
             });
             return Ok(());
         }
-        if parent.disposable || path == LEASE_FILE || path == LEASE_TEMP_FILE {
+        if parent.disposable || is_own_file(path.as_bytes()) {
             return Ok(());
         }
         if ignored {

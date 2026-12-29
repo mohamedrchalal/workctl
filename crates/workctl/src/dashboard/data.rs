@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::checkout::Observations;
 use crate::db::{TaskRecord, list_tasks, table_exists};
+use crate::integration::is_open;
 use crate::readiness::{
     ReadinessBlocker, TaskReadiness, evaluate_all, format_overlap_pairs,
     load_open_integration_leases,
@@ -186,7 +187,7 @@ fn integrations(conn: &Connection, now: i64) -> Result<Vec<Value>> {
             "fence":row.get::<_,i64>(2)?,"phase":phase,"source_oid":row.get::<_,String>(4)?,
             "base_oid":row.get::<_,String>(5)?,"candidate_oid":row.get::<_,String>(6)?,
             "expires_at":expires_at,"lease_remaining_seconds":expires_at.saturating_sub(now),
-            "live":matches!(phase.as_str(),"claimed"|"checking"|"verified") && expires_at>now}),
+            "live":is_open(&phase) && expires_at>now}),
         )
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)

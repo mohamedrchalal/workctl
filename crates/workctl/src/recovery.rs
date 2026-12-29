@@ -8,7 +8,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    AMBIGUOUS_BRANCH, ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations,
+    AMBIGUOUS_BRANCH, ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations, Operation,
     RepoLayout, UNREADABLE_BRANCH,
 };
 use crate::db::{
@@ -72,7 +72,7 @@ pub struct CheckoutReport {
     pub expected_branch: String,
     pub observed_branch: Option<String>,
     pub head: Option<String>,
-    pub operation: Option<&'static str>,
+    pub operation: Option<Operation>,
     pub lease_file: &'static str,
     pub changes: ChangeCounts,
     pub files: Vec<ChangedFile>,

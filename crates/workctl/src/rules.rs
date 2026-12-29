@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, Config, DEFAULT_TARGET, check_branch_name, show_command};
 use crate::db::{begin, now_epoch_secs, open_db_readonly, table_exists};
-use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
+use crate::git::{find_revision, git_bytes, git_common_dir, repo_root, run_git};
 use crate::integration_git::pending_publication;
 use crate::lease::LeaseLock;
 use crate::output::{self, complain, say};
@@ -130,13 +130,7 @@ pub fn target_tip(cwd: &Path, target: &Target) -> Result<Option<String>> {
 }
 
 fn branch_tip(cwd: &Path, branch: &str) -> Result<Option<String>> {
-    let revision = format!("refs/heads/{branch}^{{commit}}");
-    let args = ["rev-parse", "--verify", "--quiet", &revision];
-    let output = git_output(Some(cwd), &args)?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    checked_git_output(&output, &args).map(Some)
+    find_revision(cwd, &format!("refs/heads/{branch}^{{commit}}"))
 }
 
 /// Loads the configuration in force.
@@ -183,6 +177,15 @@ pub fn at_commit(cwd: &Path, target: Target, commit: String) -> Result<Rules> {
         blob,
         config,
     })
+}
+
+/// Loads the configuration of one commit on the branch that the operator chose as the target.
+pub fn on_target(cwd: &Path, branch: &str, commit: &str) -> Result<Rules> {
+    let target = Target {
+        branch: branch.to_owned(),
+        recorded: true,
+    };
+    at_commit(cwd, target, commit.to_owned())
 }
 
 /// Suggests a command that is safe to paste, whatever the file contained.
@@ -235,10 +238,8 @@ fn read_committed(cwd: &Path, commit: &str) -> Result<Option<(String, Vec<u8>)>>
         matches!(mode, "100644" | "100755"),
         "it is not a regular file"
     );
-    let args = ["cat-file", "blob", blob];
-    let output = git_output(Some(cwd), &args)?;
-    checked_git_output(&output, &args)?;
-    Ok(Some((blob.to_owned(), output.stdout)))
+    let bytes = git_bytes(Some(cwd), &["cat-file", "blob", blob])?;
+    Ok(Some((blob.to_owned(), bytes)))
 }
 
 /// Validates the copy in a working tree before it is committed. Returns `None` if there is none.
@@ -282,11 +283,7 @@ pub fn set_target(
     let _lock = LeaseLock::acquire(common_dir)?;
     let commit = branch_tip(root, branch)?
         .with_context(|| format!("the local branch `{branch}` does not exist"))?;
-    let chosen = Target {
-        branch: branch.to_owned(),
-        recorded: true,
-    };
-    at_commit(root, chosen, commit)?;
+    on_target(root, branch, &commit)?;
     let tx = begin(conn)?;
     let current = target(Some(&tx))?;
     if current.branch != branch {

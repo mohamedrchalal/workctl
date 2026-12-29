@@ -73,32 +73,34 @@ pub fn complete_git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Runs `git` with `args` and returns stdout exactly as it is.
+pub fn git_bytes(cwd: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
+    let output = git_output(cwd, args)?;
+    checked_git_output(&output, args)?;
+    Ok(output.stdout)
+}
+
+/// Returns the object ID that Git finds for a revision, or `None` if there is no such revision.
+pub fn find_revision(cwd: &Path, revision: &str) -> Result<Option<String>> {
+    let args = ["rev-parse", "--verify", "--quiet", revision];
+    let output = git_output(Some(cwd), &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked_git_output(&output, &args).map(Some)
+}
+
 /// Runs `git` with `args` and returns trimmed stdout.
 pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     checked_git_output(&git_output(cwd, args)?, args)
 }
 
-/// Returns what `git worktree list --porcelain -z` prints. `global` are options for Git itself.
-///
-/// Git reads its notes about every checkout for this. It stops if one is still empty, or if the lock
-/// that a new checkout has until it is complete disappears just then. So creating one can make this
-/// fail in the whole repository, and the next try succeeds. The message can be translated, so any
-/// failure gets another try.
-// @spec WCTL-LEASE-008
-pub fn worktree_list(cwd: &Path, global: &[&str]) -> Result<String> {
-    let args = [global, &["worktree", "list", "--porcelain", "-z"]].concat();
-    let list = || {
-        let output = git_output(Some(cwd), &args)?;
-        checked_git_output(&output, &args)?;
-        Ok(output.stdout)
-    };
-    String::from_utf8(try_again(list, || true)?)
-        .context("git worktree list output is not valid UTF-8")
-}
-
 /// Repeats `attempt` with short pauses until it succeeds, as long as `harmless` says that a failure
 /// left nothing behind. Slow failures are not repeated beyond [`LAST_TRY`].
-fn try_again<T>(mut attempt: impl FnMut() -> Result<T>, harmless: impl Fn() -> bool) -> Result<T> {
+pub fn try_again<T>(
+    mut attempt: impl FnMut() -> Result<T>,
+    harmless: impl Fn() -> bool,
+) -> Result<T> {
     let begin = Instant::now();
     for pause in PAUSES.map(Duration::from_millis) {
         match attempt() {
@@ -249,10 +251,7 @@ fn list_staged(against: &[&str]) -> Result<Vec<String>> {
         "-z",
     ];
     args.extend_from_slice(against);
-    let output = git_output(None, &args)?;
-    checked_git_output(&output, &args)?;
-    output
-        .stdout
+    git_bytes(None, &args)?
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| {
@@ -266,8 +265,8 @@ fn list_staged(against: &[&str]) -> Result<Vec<String>> {
 /// Creates a Git worktree on `branch`, which starts at `base` if it does not exist yet. The caller
 /// has verified that nothing is there.
 ///
-/// Git reads its notes about the other checkouts first and can stop there, as in [`worktree_list`]. No
-/// claim is creating one now, but a person can.
+/// Git reads its notes about the other checkouts first and can stop there, as in
+/// [`crate::worktrees::list_worktrees`]. No claim is creating one now, but a person can.
 // @spec WCTL-LEASE-008
 pub fn provision_worktree(
     repo_root: &Path,
@@ -295,6 +294,22 @@ pub fn provision_worktree(
     try_again(create, nothing_there).map(drop)
 }
 
+/// Lets the system start a file that workctl wrote. Windows has no such permission.
+#[cfg(unix)]
+pub fn make_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "keeps one signature for all systems"
+)]
+pub const fn make_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Reads a UTF-8 file from disk.
 pub fn read_text_file(path: &Path) -> Result<String> {
     fs::read_to_string(path).with_context(|| format!("failed to read {}", show_path(path)))
@@ -308,6 +323,35 @@ pub fn write_text_file(path: &Path, content: &str) -> Result<()> {
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
     fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Runs `test` with a new folder of its own and deletes the folder afterwards.
+#[cfg(test)]
+pub fn in_temp_dir(name: &str, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
+    let base = std::env::temp_dir().join(format!("workctl-{name}-{}-{stamp}", std::process::id()));
+    fs::create_dir(&base)?;
+    let result = test(&base);
+    fs::remove_dir_all(&base)?;
+    result
+}
+
+/// Makes a repository with one commit in `base`.
+#[cfg(test)]
+pub fn make_repo(base: &Path) -> Result<PathBuf> {
+    let repo = base.join("repo");
+    write_text_file(&repo.join("a.txt"), "base")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "-qm", "base"],
+    ] {
+        run_git(Some(&repo), args)?;
+    }
+    Ok(repo)
 }
 
 /// Runs a visible child process in an optional worktree with explicit environment overrides.
@@ -358,34 +402,6 @@ fn walk_dir(dir: &Path, suffix: &str, found: &mut BTreeSet<PathBuf>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn in_temp_dir(name: &str, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-{name}-{}-{stamp}", std::process::id()));
-        let result = test(&base);
-        fs::remove_dir_all(&base)?;
-        result
-    }
-
-    /// Makes a repository with one commit in `base`.
-    fn make_repo(base: &Path) -> Result<PathBuf> {
-        let repo = base.join("repo");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@example.invalid"],
-            &["config", "commit.gpgsign", "false"],
-            &["add", "."],
-            &["commit", "-qm", "base"],
-        ] {
-            run_git(Some(&repo), args)?;
-        }
-        Ok(repo)
-    }
 
     /// Git leaves a note about a new checkout empty for a moment, and then every other
     /// `git worktree add` stops.
@@ -462,11 +478,7 @@ mod tests {
                 Some(&repo),
                 &["config", "core.hooksPath", &show_path(&hooks)],
             )?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
-            }
+            make_executable(&hook)?;
             let place = base.join("wt-t-1");
             let error = provision_worktree(&repo, "task/t-1", "main", &place)
                 .err()

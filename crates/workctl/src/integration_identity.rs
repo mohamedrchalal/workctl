@@ -35,17 +35,15 @@ impl ReviewArg {
     /// review has none, because an older version claimed it.
     // @spec WCTL-INT-008, WCTL-INT-009
     pub fn check(&self, conn: &Connection, id: &str) -> Result<bool> {
-        let stored: Option<String> = conn
+        let stored = conn
             .query_row(
-                // A review that an older version claimed over a newer one keeps a token with an
-                // earlier fence. It proves nothing about the current holder.
-                "SELECT review_token FROM integration_leases
-                 WHERE task_id = ?1 AND review_token LIKE 'r' || fence || '-%'",
+                "SELECT review_token, fence FROM integration_leases WHERE task_id = ?1",
                 [id],
-                |row| row.get(0),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
             )
             .optional()?
-            .flatten();
+            // The identity of an earlier review proves nothing about the current holder.
+            .and_then(|(identity, fence)| identity.filter(|one| belongs_to(one, fence)));
         let Some(stored) = stored else {
             return Ok(false);
         };

@@ -176,6 +176,13 @@ pub fn violations(task: &TaskRecord, rules: &ClaimRules, files: &[String]) -> Ve
     found
 }
 
+/// Lists violations for a message, each on a line of its own.
+#[must_use]
+pub fn list_violations(task: &TaskRecord, found: &[Violation]) -> String {
+    let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
+    format!("\n  - {}", lines.join("\n  - "))
+}
+
 /// Returns all deduplicated pairs `(left_glob, right_glob)` whose matched path sets intersect,
 /// ordered deterministically. The pairs keep the spelling that the tasks declared.
 // @spec WCTL-SCOPE-001, WCTL-READY-002

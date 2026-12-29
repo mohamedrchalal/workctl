@@ -100,39 +100,32 @@ fn is_program(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::{in_temp_dir, make_executable};
 
     // @spec WCTL-CHECK-001
     #[test]
     fn relative_path_entries_are_never_searched() -> Result<()> {
-        // Tests run in the crate directory, where a relative entry would find these programs.
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("workctl-path-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let file = if cfg!(windows) { "tool.cmd" } else { "tool" };
-        std::fs::write(dir.join(file), "")?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o755))?;
-        }
-        let found = find_on_path("tool", Some(dir.as_os_str()));
-        // Reaches the same directory through a relative entry, when both are on one drive.
-        let depth = std::env::current_dir()?.components().count();
-        let inside: PathBuf = dir
-            .components()
-            .skip(if cfg!(windows) { 2 } else { 1 })
-            .collect();
-        let relative = std::iter::repeat_n("..", depth)
-            .collect::<PathBuf>()
-            .join(inside);
-        let missed = find_on_path("tool", Some(relative.as_os_str()));
-        std::fs::remove_dir_all(&dir)?;
-        assert_eq!(found, Some(dir.join(file)));
-        assert_eq!(missed, None);
-        assert_eq!(find_on_path("tool", Some(OsStr::new(""))), None);
-        assert_eq!(find_on_path("tool", None), None);
-        Ok(())
+        in_temp_dir("path", |dir| {
+            // Tests run in the crate directory, where a relative entry would find these programs.
+            let file = if cfg!(windows) { "tool.cmd" } else { "tool" };
+            std::fs::write(dir.join(file), "")?;
+            make_executable(&dir.join(file))?;
+            let found = find_on_path("tool", Some(dir.as_os_str()));
+            // Reaches the same directory through a relative entry, when both are on one drive.
+            let depth = std::env::current_dir()?.components().count();
+            let inside: PathBuf = dir
+                .components()
+                .skip(if cfg!(windows) { 2 } else { 1 })
+                .collect();
+            let relative = std::iter::repeat_n("..", depth)
+                .collect::<PathBuf>()
+                .join(inside);
+            let missed = find_on_path("tool", Some(relative.as_os_str()));
+            assert_eq!(found, Some(dir.join(file)));
+            assert_eq!(missed, None);
+            assert_eq!(find_on_path("tool", Some(OsStr::new(""))), None);
+            assert_eq!(find_on_path("tool", None), None);
+            Ok(())
+        })
     }
 }

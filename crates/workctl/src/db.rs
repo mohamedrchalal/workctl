@@ -1,7 +1,7 @@
 //! SQLite WAL task queue, fenced worktree leases, and write verification for `workctl`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -28,7 +28,7 @@ use crate::readiness::{
     is_active_task_claim, load_open_integration_leases,
 };
 use crate::rules;
-use crate::scope::{check_scopes, violations};
+use crate::scope::{check_scopes, list_violations, violations};
 
 /// Format of the ledger that this version reads and writes. It rises when an older version would
 /// misread or damage a ledger, and `workctl version --json` prints it.
@@ -61,6 +61,43 @@ pub struct TaskRecord {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub summary: Option<String>,
+}
+
+impl TaskRecord {
+    /// Branch of the task. Until the first claim records one, it is the branch that a claim creates.
+    #[must_use]
+    pub fn branch_name(&self) -> String {
+        let recorded = self.branch.clone();
+        recorded.unwrap_or_else(|| self.default_branch())
+    }
+
+    fn default_branch(&self) -> String {
+        format!("task/{}", self.id.to_lowercase())
+    }
+
+    /// Place that the ledger recorded for the task's checkout.
+    #[must_use]
+    pub fn recorded_checkout(&self, primary_root: &Path) -> Option<PathBuf> {
+        recorded_checkout(self.worktree_path.as_deref(), primary_root)
+    }
+}
+
+/// Reads a recorded place. Older ledgers hold paths relative to the primary checkout.
+#[must_use]
+pub fn recorded_checkout(worktree_path: Option<&str>, primary_root: &Path) -> Option<PathBuf> {
+    let recorded = worktree_path.map(str::trim);
+    recorded
+        .filter(|path| !path.is_empty())
+        .map(|path| primary_root.join(path))
+}
+
+/// Returns the task that `branch` is the recorded or the default branch of. If there are several, the
+/// last one counts.
+#[must_use]
+pub fn task_on_branch<'a>(tasks: &'a [TaskRecord], branch: &str) -> Option<&'a TaskRecord> {
+    tasks
+        .iter()
+        .rfind(|task| task.branch.as_deref() == Some(branch) || task.default_branch() == branch)
 }
 
 /// Append-only audit event stored in `<git-common-dir>/workctl.db`.
@@ -902,16 +939,15 @@ fn validate_file_scopes(task: &TaskRecord, rules: &ClaimRules, files: &[String])
     if found.is_empty() {
         return Ok(());
     }
-    let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
     let hint = if merge_head()?.is_some() {
         "\nThis commit completes a merge, and only files that are exactly as on the target branch are left out of the check. Take the target's version of a file that is not yours, or use `git merge --abort` if you merged another branch, whose work has to land on the target first."
     } else {
         ""
     };
     bail!(
-        "verify-write failed with {} violation(s):\n  - {}{hint}",
-        lines.len(),
-        lines.join("\n  - ")
+        "verify-write failed with {} violation(s):{}{hint}",
+        found.len(),
+        list_violations(task, &found)
     );
 }
 
@@ -981,6 +1017,7 @@ pub(super) fn append_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::in_temp_dir;
 
     fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
         let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
@@ -1067,13 +1104,7 @@ mod tests {
     // @spec WCTL-VER-004, WCTL-INT-012
     #[test]
     fn the_switch_to_wal_waits_as_long_as_it_says_and_can_be_repeated() -> Result<()> {
-        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("workctl-switch-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let outcome = switch_while_locked(&dir);
-        std::fs::remove_dir_all(&dir)?;
-        outcome
+        in_temp_dir("switch", switch_while_locked)
     }
 
     fn switch_while_locked(dir: &Path) -> Result<()> {
@@ -1111,19 +1142,15 @@ mod tests {
     // @spec WCTL-INT-012, WCTL-VER-003
     #[test]
     fn a_ledger_that_stays_locked_is_explained_also_during_an_upgrade() -> Result<()> {
-        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("workctl-locked-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let outcome = refusals_while_locked(&dir);
-        std::fs::remove_dir_all(&dir)?;
-        let (wait_millis, refusals) = outcome?;
-        assert_eq!(u128::try_from(wait_millis)?, WRITE_WAIT.as_millis());
-        for refusal in refusals {
-            let refusal = refusal.context("two transactions held the write lock")?;
-            assert!(refusal.contains("still writing"), "{refusal}");
-        }
-        Ok(())
+        in_temp_dir("locked", |dir| {
+            let (wait_millis, refusals) = refusals_while_locked(dir)?;
+            assert_eq!(u128::try_from(wait_millis)?, WRITE_WAIT.as_millis());
+            for refusal in refusals {
+                let refusal = refusal.context("two transactions held the write lock")?;
+                assert!(refusal.contains("still writing"), "{refusal}");
+            }
+            Ok(())
+        })
     }
 
     /// Returns how long a new connection waits, and how it explains that it waited too long.

@@ -290,9 +290,6 @@ fn install_latest(source: Source<'_>, mut settings: Settings) -> Result<()> {
         return say!("workctl {installed} is up to date");
     }
     apply(source, &offer, key.as_ref(), &settings, Action::Update)?;
-    if key.is_none() {
-        say!("{DAMAGE_ONLY}")?;
-    }
     let from = installed.map_or_else(String::new, |version| format!(" from {version}"));
     let message = format!(
         "Updated workctl{from} to {}. `workctl update --rollback` goes back",
@@ -308,13 +305,8 @@ fn install_version(source: Source<'_>, mut settings: Settings, wanted: Version) 
     let offer = source.look_up(Some(wanted))?;
     let message =
         format!("workctl is now {wanted}, and stays there until `workctl update --unpin`");
-    if version_of(source, &source.install.file(CURRENT)).ok() == Some(wanted) {
-        settings.pin = Some(wanted.to_string());
-        return conclude(source.install, &mut settings, &message);
-    }
-    apply(source, &offer, key.as_ref(), &settings, Action::To)?;
-    if key.is_none() {
-        say!("{DAMAGE_ONLY}")?;
+    if version_of(source, &source.install.file(CURRENT)).ok() != Some(wanted) {
+        apply(source, &offer, key.as_ref(), &settings, Action::To)?;
     }
     settings.pin = Some(wanted.to_string());
     conclude(source.install, &mut settings, &message)
@@ -322,7 +314,7 @@ fn install_version(source: Source<'_>, mut settings: Settings, wanted: Version) 
 
 /// Downloads, checks and installs one version. A failure leaves the current one in place.
 /// The change stays on record until `settings` are saved again. If a person chose the version, this
-/// says how its ledgers differ, before it is installed.
+/// says how its ledgers differ, before it is installed. Without a key it says what was not checked.
 // @spec WCTL-UPD-001, WCTL-UPD-008, WCTL-UPD-011
 fn apply(
     source: Source<'_>,
@@ -357,7 +349,11 @@ fn apply(
     if result.is_err() {
         let _ = fs::remove_file(&incoming);
     }
-    result
+    result?;
+    if key.is_none() {
+        say!("{DAMAGE_ONLY}")?;
+    }
+    Ok(())
 }
 
 /// Starts a binary and returns the version it names.

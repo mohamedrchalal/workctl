@@ -1,31 +1,22 @@
 //! `finish` and `reopen`, and the commit that a submission is pinned to.
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::fs;
-use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-use crate::checkout::{
-    ChangedFile, Checkout, CheckoutStatus, LeaseFile, RepoLayout, paused_branch_at, peek_lease_file,
-};
+use crate::checkout::{ChangedFile, CheckoutStatus, Operation, RepoLayout};
 use crate::db::{
     TaskRecord, append_event, begin, blockers_since_expiry, fetch_task, held_task, list_tasks,
     now_epoch_secs, open_ledger,
 };
-use crate::gc::same_path;
-use crate::git::{current_branch, repo_root, run_git};
+use crate::git::repo_root;
 use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
 use crate::lease::{ClaimIdentity, IdentityArg};
 use crate::output::say;
-use crate::readiness::{
-    OpenIntegrationLease, format_blocker_line, live_integration_for_task,
-    load_open_integration_leases,
-};
+use crate::readiness::{OpenIntegrationLease, find_live_review, format_blocker_line};
 use crate::rules;
 
 #[derive(Debug, clap::Args)]
@@ -112,11 +103,13 @@ fn submission_pin(conn: &Connection, task: &TaskRecord) -> Result<Option<String>
     ).optional()?)
 }
 
+/// Compares the branch with what was submitted. An older version did not record that. Claiming a
+/// review does so first, also if the claim is then refused because there is no candidate yet.
+// @spec WCTL-INT-001
 fn check_submission_tip(conn: &Connection, task: &TaskRecord, observed: &str) -> Result<()> {
     let pinned = submission_pin(conn, task)?.with_context(|| {
         format!(
-            "no submission pin for task {id} at fence {}; run `workctl integrate claim {id} --agent <NAME>` once, which records the commit",
-            task.fence_token,
+            "the commit that was submitted for `{id}` is not recorded, because an older version finished the task\nRun `workctl integrate claim {id} --agent <NAME>` once. That records it, even if the claim is refused because the target branch has moved on. Then commit again.",
             id = task.id
         )
     })?;
@@ -198,7 +191,7 @@ enum Inspection {
 struct Unfinished {
     place: String,
     files: Vec<ChangedFile>,
-    operation: Option<&'static str>,
+    operation: Option<Operation>,
 }
 
 impl Unfinished {
@@ -232,10 +225,10 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
         .expected_path
         .as_deref()
         .map_or_else(String::new, |path| layout.display(path));
-    let missing = is_missing(&checkout);
+    let missing = checkout.is_missing();
     if missing || checkout.status == CheckoutStatus::Absent {
         ensure!(
-            !is_moved_checkout(&here, task, &checkout)?,
+            !checkout.is_moved_to(&here, &task.id)?,
             "cannot finish `{0}` from this folder. It is the checkout of `{0}`, which belongs at `{place}`. Move it back and run `git worktree repair` in it. No option skips this",
             task.id
         );
@@ -248,7 +241,7 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
         }));
     }
     ensure!(
-        checkout.resumable() || is_detached_for_now(&checkout)?,
+        checkout.resumable() || checkout.is_detached_for_now()?,
         "cannot finish `{}`, because its checkout cannot be checked for uncommitted work: {}. No option skips this",
         task.id,
         checkout
@@ -266,70 +259,6 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
     } else {
         Inspection::Unfinished(left)
     })
-}
-
-/// Tells a deleted checkout that Git still has registered from one that is out of reach. A missing
-/// parent folder can be a drive that is not connected.
-// @spec WCTL-HAND-001
-fn is_missing(checkout: &Checkout) -> bool {
-    let missing = checkout
-        .problem
-        .as_ref()
-        .is_some_and(|problem| problem.code == "missing_checkout");
-    let parent_exists = checkout
-        .expected_path
-        .as_deref()
-        .and_then(Path::parent)
-        .is_some_and(Path::is_dir);
-    missing && parent_exists
-}
-
-/// Returns `true` if the caller stands in the task's checkout, although it is not where it belongs.
-///
-/// The branch alone does not show that, because a rebase detaches HEAD. Git's registration names
-/// the old place until `git worktree repair` runs, and the lease file moves with the folder.
-// @spec WCTL-HAND-001
-fn is_moved_checkout(here: &Path, task: &TaskRecord, checkout: &Checkout) -> Result<bool> {
-    if current_branch()? == checkout.expected_branch {
-        return Ok(true);
-    }
-    if matches!(peek_lease_file(here), LeaseFile::Present(lease) if lease.task_id == task.id) {
-        return Ok(true);
-    }
-    let git_dir = run_git(Some(here), &["rev-parse", "--absolute-git-dir"])?;
-    let git_dir = Path::new(&git_dir);
-    // The primary checkout has no such file.
-    let Ok(registered) = fs::read_to_string(git_dir.join("gitdir")) else {
-        return Ok(false);
-    };
-    let registered = git_dir.join(registered.trim());
-    let (Some(registered), Some(expected)) =
-        (registered.parent(), checkout.expected_path.as_deref())
-    else {
-        return Ok(false);
-    };
-    // The folder itself does not exist, so only its parent can be compared as a path.
-    Ok(registered.file_name() == expected.file_name()
-        && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
-}
-
-/// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
-/// branch, this is still the task's checkout, with an operation in progress.
-// @spec WCTL-HAND-001
-fn is_detached_for_now(checkout: &Checkout) -> Result<bool> {
-    let (Some("rebase" | "bisect"), Some(root)) =
-        (checkout.operation, checkout.observed_path.as_deref())
-    else {
-        return Ok(false);
-    };
-    if checkout
-        .problem
-        .as_ref()
-        .is_none_or(|problem| problem.code != "detached_head")
-    {
-        return Ok(false);
-    }
-    Ok(paused_branch_at(root)?.as_deref() == Some(checkout.expected_branch.as_str()))
 }
 
 /// Loads the task for its holder, who may finish it after the lease expired only if nothing is in
@@ -440,20 +369,6 @@ fn finish_task(
     Ok(found)
 }
 
-/// Returns the review of `task` that somebody is working on at `now`.
-fn live_review(
-    conn: &Connection,
-    task: &TaskRecord,
-    now: i64,
-) -> Result<Option<OpenIntegrationLease>> {
-    let open = load_open_integration_leases(conn)?;
-    let by_task: BTreeMap<&str, &OpenIntegrationLease> = open
-        .iter()
-        .map(|lease| (lease.task_id.as_str(), lease))
-        .collect();
-    Ok(live_integration_for_task(task, &by_task, now).cloned())
-}
-
 /// Lets the reviewer reopen the task, or somebody who forces it and says why. Returns whether it
 /// was forced.
 // @spec WCTL-HAND-004
@@ -505,7 +420,7 @@ fn reopen_task(conn: &mut Connection, args: &ReopenArgs) -> Result<()> {
         "previous_state": task.state,
         "reason": args.reason,
     });
-    if let Some(review) = live_review(&tx, &task, now)? {
+    if let Some(review) = find_live_review(&tx, &task, now)? {
         payload["forced"] = json!(take_from_reviewer(&tx, args, &review, now)?);
         payload["review_fence"] = json!(review.fence);
         payload["reviewer"] = json!(review.agent);
@@ -690,8 +605,6 @@ mod tests {
             .err()
             .context("a submission without a pin was accepted")?
             .to_string();
-        // The commit hook recognizes the beginning.
-        assert!(unpinned.starts_with("no submission pin"), "{unpinned}");
         let way_out = "`workctl integrate claim T-review --agent <NAME>`";
         assert!(unpinned.contains(way_out), "{unpinned}");
         observe_legacy_submission(&mut conn, "T-review", |_| Ok("first".into()))?;

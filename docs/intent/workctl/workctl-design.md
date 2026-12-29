@@ -503,6 +503,7 @@ The installers put the binary in a directory of its own with an `update.json`. T
 - `update/program.rs`: Starts other programs with a time limit and ends them with everything that they started.
 - `doctor.rs`: Read-only DAG integrity, worktree hygiene, and lease/review health diagnostics (`workctl doctor`).
 - `timeline.rs`: Read-only append-only event timeline query and deterministic per-agent throughput statistics (`workctl timeline`).
+- `worktrees.rs`: What `git worktree list` says: the only reader of it, with the retries for a checkout that Git is just creating.
 - `gc.rs`: `gc-worktrees`: which worktrees are eligible, and the report.
 - `gc/ownership.rs`: Whether a folder is the worktree that Git has registered there.
 - `gc/contents.rs`: What else is in a checkout: ignored files, other repositories, links and mount points.

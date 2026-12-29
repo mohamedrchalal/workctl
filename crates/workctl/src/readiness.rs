@@ -14,6 +14,7 @@ use crate::checkout::{
 };
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
 use crate::git::{repo_root, show_path};
+use crate::integration::is_open;
 use crate::output;
 use crate::scope::find_all_scope_overlaps;
 
@@ -231,7 +232,7 @@ pub fn is_active_task_claim(task: &TaskRecord, now: i64) -> bool {
     task.state == "claimed" && task.lease_expires_at.is_some_and(|exp| exp > now)
 }
 
-/// Loads open integration leases (`claimed`, `checking`, `verified`) without mutating the database.
+/// Loads open integration leases without mutating the database, whether or not they have expired.
 /// Returns an empty list if `integration_leases` does not exist yet.
 // @spec WCTL-READY-001, WCTL-READY-002
 pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegrationLease>> {
@@ -241,7 +242,6 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
     let mut stmt = conn.prepare(
         "SELECT task_id, agent, fence, task_fence, phase, expires_at
          FROM integration_leases
-         WHERE phase IN ('claimed', 'checking', 'verified')
          ORDER BY task_id ASC",
     )?;
     let rows = stmt.query_map([], |row| {
@@ -256,7 +256,10 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
     })?;
     let mut open = Vec::new();
     for row in rows {
-        open.push(row?);
+        let review = row?;
+        if is_open(&review.phase) {
+            open.push(review);
+        }
     }
     Ok(open)
 }
@@ -418,6 +421,7 @@ pub fn find_live_review(
     Ok(live_integration_for_task(task, &by_task, now).cloned())
 }
 
+/// Picks the review of `task` that is live at `now`. One of an earlier submission does not count.
 pub(crate) fn live_integration_for_task<'a>(
     task: &TaskRecord,
     open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
@@ -426,13 +430,10 @@ pub(crate) fn live_integration_for_task<'a>(
     if task.state != "in_review" {
         return None;
     }
-    let il = open_by_task.get(task.id.as_str()).copied()?;
-    let open_phase = matches!(il.phase.as_str(), "claimed" | "checking" | "verified");
-    if open_phase && il.task_fence == task.fence_token && il.expires_at > now {
-        Some(il)
-    } else {
-        None
-    }
+    open_by_task
+        .get(task.id.as_str())
+        .copied()
+        .filter(|il| il.task_fence == task.fence_token && il.expires_at > now)
 }
 
 fn evaluate_one(
