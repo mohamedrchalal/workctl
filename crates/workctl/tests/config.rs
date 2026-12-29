@@ -10,6 +10,8 @@ mod folder;
 #[cfg(unix)]
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 #[path = "support/unreadable.rs"]
@@ -27,6 +29,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use folder::Folder;
+use repository::git;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -47,16 +50,6 @@ fn write(path: &Path, text: &str) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(path, text).with_context(|| format!("write {}", path.display()))
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 fn on_path(name: &str, path: &OsString) -> Option<PathBuf> {
@@ -205,17 +198,8 @@ impl Shop {
             root,
             _folder: folder,
         };
-        fs::create_dir(&shop.repo)?;
         let repo = &shop.repo;
-        git(repo, &["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Config test"),
-            ("user.email", "config@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("core.autocrlf", "false"),
-        ] {
-            git(repo, &["config", "--local", key, value])?;
-        }
+        repository::create(repo, "main", "[core]\nautocrlf = false\n")?;
         write(&repo.join(".gitignore"), ".worktree-lease.json\n")?;
         write(&repo.join("package.json"), "{ \"name\": \"shop\" }\n")?;
         write(&repo.join("src/cart.js"), "export const total = () => 0;\n")?;

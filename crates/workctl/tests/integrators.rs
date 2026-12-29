@@ -6,6 +6,8 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 
@@ -47,17 +49,7 @@ fn write(dir: &Path, name: &str, contents: &str) -> Result<()> {
 fn repository(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl review")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Local integration test"),
-        ("user.email", "tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-        ("review.check", "ok"),
-        ("review.test", "ok"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(&repo, "main", "[review]\ncheck = ok\ntest = ok\n")?;
     write(&repo, ".gitignore", ".worktree-lease.json\n")?;
     write(
         &repo,

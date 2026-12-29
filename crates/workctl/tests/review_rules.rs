@@ -10,6 +10,8 @@ mod command;
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
 
 use std::fs;
 use std::io::{Write, pipe};
@@ -22,6 +24,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use folder::Folder;
+use repository::git;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 /// The one check leaves a trace, so a test can tell whether anything ran.
@@ -41,11 +44,6 @@ fn succeeded(out: &Output, what: &str) -> Result<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    Ok(succeeded(&out, &format!("git {args:?}"))?.trim().to_owned())
 }
 
 /// Runs Git with `input` on its standard input.
@@ -130,16 +128,7 @@ impl Desk {
             root,
         };
         let repo = &desk.repo;
-        fs::create_dir(repo)?;
-        git(repo, &["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Review test"),
-            ("user.email", "review@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("core.autocrlf", "false"),
-        ] {
-            git(repo, &["config", "--local", key, value])?;
-        }
+        repository::create(repo, "main", "[core]\nautocrlf = false\n")?;
         write(&repo.join("workctl.toml"), config)?;
         write(&repo.join("docs/a.txt"), "docs\n")?;
         write(&repo.join("other/a.txt"), "a file that moves as a whole\n")?;

@@ -7,10 +7,12 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::Output;
@@ -59,15 +61,7 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-readiness")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Readiness test"),
-        ("user.email", "readiness-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(&repo, "main", "")?;
     write_file(&repo, ".gitignore", ".worktree-lease.json\n")?;
     write_file(&repo, "base.txt", "base\n")?;
     ok(&repo, "git", &["add", "."])?;

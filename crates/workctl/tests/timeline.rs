@@ -6,6 +6,8 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -44,15 +46,7 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-timeline")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Timeline test"),
-        ("user.email", "timeline-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(&repo, "main", "")?;
     write_file(&repo, "base.txt", "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;

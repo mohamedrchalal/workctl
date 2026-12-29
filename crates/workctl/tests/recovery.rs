@@ -6,6 +6,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 #[path = "support/unreadable.rs"]
@@ -25,6 +27,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use folder::Folder;
+use repository::git;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -106,16 +109,6 @@ impl<'a> Call<'a> {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
-}
-
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -125,18 +118,11 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn init_repo(repo: &Path) -> Result<()> {
-    fs::create_dir_all(repo)?;
-    git(repo, &["init", "-q", "-b", "main"])?;
-    for (key, value) in [
-        ("user.name", "Recovery test"),
-        ("user.email", "recovery@example.invalid"),
-        ("commit.gpgsign", "false"),
-        ("core.autocrlf", "false"),
-        ("review.check", "ok"),
-        ("review.test", "ok"),
-    ] {
-        git(repo, &["config", "--local", key, value])?;
-    }
+    repository::create(
+        repo,
+        "main",
+        "[core]\nautocrlf = false\n[review]\ncheck = ok\ntest = ok\n",
+    )?;
     write(&repo.join(".gitignore"), b".worktree-lease.json\n")?;
     write(&repo.join("demo/greeting.txt"), b"hello\n")?;
     write(

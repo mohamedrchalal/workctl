@@ -8,6 +8,8 @@ mod command;
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/resolved.rs"]
 mod resolved;
 #[path = "support/review.rs"]
@@ -22,6 +24,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use folder::Folder;
+use repository::git;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const NOW: i64 = 1_800_000_000;
@@ -33,16 +36,6 @@ const FAULT_EXIT: i32 = 86;
 struct Desk {
     root: Folder,
     repo: PathBuf,
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -65,15 +58,7 @@ impl Desk {
             repo: root.join("repo"),
             root,
         };
-        fs::create_dir(&desk.repo)?;
-        git(&desk.repo, &["init", "-q", "-b", branch])?;
-        for (key, value) in [
-            ("user.name", "Claim test"),
-            ("user.email", "claim@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            git(&desk.repo, &["config", "--local", key, value])?;
-        }
+        repository::create(&desk.repo, branch, "")?;
         fs::write(desk.repo.join("base.txt"), "base\n")?;
         git(&desk.repo, &["add", "."])?;
         git(&desk.repo, &["commit", "-qm", "base"])?;

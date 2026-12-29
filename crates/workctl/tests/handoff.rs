@@ -5,6 +5,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -18,6 +20,7 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use folder::Folder;
+use repository::git;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -29,16 +32,6 @@ struct Lab {
     root: PathBuf,
     _folder: Folder,
     repo: PathBuf,
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 /// Writes a file and commits it.
@@ -96,18 +89,12 @@ impl Lab {
             root,
             _folder: folder,
         };
-        fs::create_dir(&lab.repo)?;
-        git(&lab.repo, &["init", "-q", "-b", branch])?;
-        for (key, value) in [
-            ("user.name", "Handoff test"),
-            ("user.email", "handoff@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("core.autocrlf", "false"),
-            // The user's own settings may allow long paths.
-            ("core.longpaths", "false"),
-        ] {
-            git(&lab.repo, &["config", "--local", key, value])?;
-        }
+        // The user's own settings may allow long paths.
+        repository::create(
+            &lab.repo,
+            branch,
+            "[core]\nautocrlf = false\nlongpaths = false\n",
+        )?;
         commit(&lab.repo, ".gitignore", "/build/\n")?;
         commit(&lab.repo, "demo/greeting.txt", "hello\n")?;
         check_ok(&lab.at(T0, &["init"])?)?;

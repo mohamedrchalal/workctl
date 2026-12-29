@@ -7,6 +7,8 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 
@@ -88,15 +90,7 @@ fn canonical_plain(path: &Path) -> Result<PathBuf> {
 fn with_repo(test: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-target-iso")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Target Isolation Test"),
-        ("user.email", "tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(&repo, "main", "")?;
     write_file(&repo, ".gitignore", ".worktree-lease.json\n/target\n")?;
     write_file(
         &repo,

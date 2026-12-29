@@ -65,7 +65,7 @@ impl Shop {
         fs::create_dir(&shop.repo)?;
         fs::write(
             shop.root.join("gitconfig"),
-            "[user]\n\tname = Hook test\n\temail = hook@example.invalid\n",
+            "[user]\n\tname = Hook test\n\temail = hook@example.invalid\n[maintenance]\n\tauto = false\n",
         )?;
         shop.git(&["init", "-q", "-b", "main"])?;
         fs::create_dir(shop.repo.join("a"))?;

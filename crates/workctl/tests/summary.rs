@@ -4,6 +4,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -40,15 +42,7 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
 fn temp_repo(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-summary")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Summary test"),
-        ("user.email", "summary-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(&repo, "main", "")?;
     write_file(&repo, ".gitignore", ".worktree-lease.json\n")?;
     write_file(&repo, "base.txt", "base\n")?;
     ok(&repo, "git", &["add", "."])?;

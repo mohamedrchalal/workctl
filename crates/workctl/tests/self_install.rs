@@ -4,6 +4,8 @@
 //! So no test shows that this repository itself builds in a temporary folder, that the real program
 //! migrates a ledger there, or how long that takes.
 
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "../examples/self_install.rs"]
 mod self_install;
 
@@ -96,14 +98,7 @@ impl Bench {
         };
         fs::create_dir_all(bench.repo.join("src"))?;
         fs::create_dir(&bench.temp)?;
-        bench.git(&["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Self install test"),
-            ("user.email", "self@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            bench.git(&["config", "--local", key, value])?;
-        }
+        repository::create(&bench.repo, "main", "")?;
         fs::write(bench.repo.join("Cargo.toml"), MANIFEST)?;
         fs::write(bench.repo.join("Cargo.lock"), LOCK)?;
         bench.commit(&program("one", 1))?;
@@ -111,9 +106,7 @@ impl Bench {
     }
 
     fn git(&self, args: &[&str]) -> Result<String> {
-        let out = command::at(Some(&self.repo), "git").args(args).output()?;
-        ensure!(out.status.success(), "git {args:?}: {}", shown(&out));
-        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        repository::git(&self.repo, args)
     }
 
     /// Commits another version of the program on the current branch.

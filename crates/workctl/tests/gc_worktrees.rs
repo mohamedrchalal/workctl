@@ -8,6 +8,8 @@ mod folder;
 mod identity;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -68,15 +70,7 @@ fn temp_repo(ignore_lease_file: bool, test: impl FnOnce(&Path) -> Result<()>) ->
 }
 
 fn create_repo(repo: &Path, ignore_lease_file: bool) -> Result<()> {
-    fs::create_dir(repo)?;
-    ok(repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "GC test"),
-        ("user.email", "gc-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(repo, "main", "")?;
     if ignore_lease_file {
         write_file(repo, ".gitignore", ".worktree-lease.json\n")?;
     }

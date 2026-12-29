@@ -6,6 +6,8 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,15 +55,7 @@ impl Fixture {
             root: folder::create("workctl-scopes")?,
         };
         let repo = fixture.repo();
-        fs::create_dir(&repo)?;
-        ok(&repo, "git", &["init", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Scope test"),
-            ("user.email", "scope-tests@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            ok(&repo, "git", &["config", "--local", key, value])?;
-        }
+        repository::create(&repo, "main", "")?;
         fs::write(repo.join("base.txt"), "base\n")?;
         ok(&repo, "git", &["add", "."])?;
         ok(&repo, "git", &["commit", "-m", "base"])?;

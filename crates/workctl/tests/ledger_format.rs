@@ -4,6 +4,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -108,23 +110,12 @@ impl Bench {
             repo: root.join("project"),
             root,
         };
-        fs::create_dir(&bench.repo)?;
-        bench.git(&["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Ledger test"),
-            ("user.email", "ledger@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            bench.git(&["config", "--local", key, value])?;
-        }
-        bench.git(&["commit", "-q", "--allow-empty", "-m", "base"])?;
+        repository::create(&bench.repo, "main", "")?;
+        repository::git(
+            &bench.repo,
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        )?;
         Ok(bench)
-    }
-
-    fn git(&self, args: &[&str]) -> Result<()> {
-        let out = command::at(Some(&self.repo), "git").args(args).output()?;
-        ensure!(out.status.success(), "git {args:?}: {out:?}");
-        Ok(())
     }
 
     fn run(&self, args: &[&str]) -> Result<Output> {
