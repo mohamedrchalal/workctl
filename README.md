@@ -347,3 +347,7 @@ workctl is developed with workctl. [AGENTS.md](AGENTS.md) describes how, and app
 - [Hardening record](docs/hardening-plan.md): what a review of the first version found, how it was fixed, and what is still open
 - [Portability plan](docs/portability-test-plan.md): what has been tested on which system
 - [Changelog](CHANGELOG.md)
+
+## License
+
+Use workctl under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer.
