@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
-use self_install::{command, folder};
+use self_install::command;
+use self_install::folder::{self, Folder};
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 /// Names the folder of the test for the copy of this suite that plays the command.
@@ -66,15 +67,9 @@ fn one_run() -> Result<()> {
 
 /// A repository with the stand-in on `main`, and a folder for temporary files.
 struct Bench {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
     temp: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn shown(out: &Output) -> String {
@@ -143,7 +138,7 @@ impl Bench {
         }
         Ok(run
             .args(["--exact", "one_run", "--nocapture"])
-            .env(PLACE, &self.root)
+            .env(PLACE, &*self.root)
             .env(ARGUMENTS, arguments)
             // Settings that would change where Cargo puts the result.
             .env("CARGO_TARGET_DIR", self.root.join("elsewhere"))

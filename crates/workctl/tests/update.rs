@@ -22,6 +22,8 @@ use minisign::KeyPair;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
@@ -29,7 +31,7 @@ const EXE: &str = std::env::consts::EXE_SUFFIX;
 const CAN_INSTALL: bool = cfg!(debug_assertions) || include_str!("../release-key.pub").is_empty();
 
 struct Shelf {
-    root: PathBuf,
+    root: Folder,
     /// Signs what is published from now on, and is the key that the copies trust.
     key: Option<KeyPair>,
 }
@@ -41,12 +43,6 @@ impl Drop for Running {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
-    }
-}
-
-impl Drop for Shelf {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -191,7 +187,7 @@ impl Shelf {
             .env("WORKCTL_RELEASE_URL", url)
             // Whatever key this was built with. Only debug builds listen to it.
             .env("WORKCTL_FIXTURE_RELEASE_KEY", key.unwrap_or_default())
-            .env("GIT_CEILING_DIRECTORIES", &self.root);
+            .env("GIT_CEILING_DIRECTORIES", &*self.root);
         command
     }
 

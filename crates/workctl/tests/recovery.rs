@@ -4,6 +4,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/review.rs"]
 mod review;
 #[path = "support/unreadable.rs"]
@@ -16,13 +18,13 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use folder::Folder;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -32,17 +34,10 @@ const LATER: i64 = T0 + 30 * 60 + 1;
 const FAULT_EXIT: i32 = 86;
 const BINARY: &[u8] = b"\x00\x01\xfe\xffunfinished\x00binary\r\n\x80";
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
-
 struct Lab {
     root: PathBuf,
+    _folder: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 /// One CLI call with an explicit clock, optional identity and optional fault point.
@@ -184,20 +179,15 @@ fn files_under(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) ->
 
 impl Lab {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
         // The space keeps quoting mistakes visible.
-        let root = std::env::temp_dir().join(format!(
-            "workctl recovery {}-{slot}-{stamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let folder = folder::create("workctl recovery")?;
+        let root = folder.canonicalize()?;
         #[cfg(windows)]
         let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
         let lab = Self {
             repo: root.join("project"),
             root,
+            _folder: folder,
         };
         init_repo(&lab.repo)?;
         lab.at(T0).ok(&["init"])?;

@@ -18,6 +18,8 @@ use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use serde_json::Value;
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const IDENTITY: &str = "f1-00000000000000000000000000000000";
 
@@ -95,14 +97,8 @@ const COMMANDS: &[&[&str]] = &[
 ];
 
 struct Bench {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 impl Bench {

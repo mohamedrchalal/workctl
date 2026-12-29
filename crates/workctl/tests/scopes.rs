@@ -15,6 +15,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 fn run(dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
@@ -42,13 +44,7 @@ fn refused(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 struct Fixture {
-    root: PathBuf,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.root);
-    }
+    root: Folder,
 }
 
 impl Fixture {

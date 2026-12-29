@@ -6,7 +6,7 @@ mod command;
 mod folder;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Result, ensure};
@@ -16,20 +16,6 @@ const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 /// Tells a copy of this suite which part of a test it plays.
 const STEP: &str = "CLI_TEST_STEP";
-
-struct Folder(PathBuf);
-
-impl Folder {
-    fn new() -> Result<Self> {
-        Ok(Self(folder::create("workctl-cli")?))
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn ok(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
     let out = command::at(Some(dir), program)
@@ -105,9 +91,9 @@ fn child_processes_do_not_see_the_session_that_runs_the_tests() -> Result<()> {
 #[test]
 fn every_override_and_identity_option_is_accepted() -> Result<()> {
     const MISUSE: Option<i32> = Some(2);
-    let folder = Folder::new()?;
+    let folder = folder::create("workctl-cli")?;
     let code = |line: &str| -> Result<Option<i32>> {
-        let out = command::at(Some(&folder.0), WORKCTL)
+        let out = command::at(Some(&folder), WORKCTL)
             .args(line.split(' '))
             .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
             .output()?;
@@ -147,16 +133,16 @@ fn every_override_and_identity_option_is_accepted() -> Result<()> {
             "{command}"
         );
     }
-    ensure!(!folder.0.join(".git").exists());
+    ensure!(!folder.join(".git").exists());
     Ok(())
 }
 
 // @spec WCTL-VER-001
 #[test]
 fn the_version_and_ledger_format_are_readable_outside_a_repository() -> Result<()> {
-    let folder = Folder::new()?;
+    let folder = folder::create("workctl-cli")?;
     let version = env!("CARGO_PKG_VERSION");
-    let doc: Value = serde_json::from_str(&ok(&folder.0, WORKCTL, &["version", "--json"])?)?;
+    let doc: Value = serde_json::from_str(&ok(&folder, WORKCTL, &["version", "--json"])?)?;
     ensure!(doc["version"] == version, "{doc}");
     ensure!(
         doc["ledger_format"].as_i64().is_some_and(|f| f >= 1),
@@ -164,17 +150,17 @@ fn the_version_and_ledger_format_are_readable_outside_a_repository() -> Result<(
     );
     // The updater of earlier versions compares this line.
     for args in ["version", "--version"] {
-        ensure!(ok(&folder.0, WORKCTL, &[args])?.trim() == format!("workctl {version}"));
+        ensure!(ok(&folder, WORKCTL, &[args])?.trim() == format!("workctl {version}"));
     }
-    ensure!(!folder.0.join(".git").exists());
+    ensure!(!folder.join(".git").exists());
     Ok(())
 }
 
 // @spec WCTL-CFG-008, WCTL-CFG-011, WCTL-CFG-012
 #[test]
 fn review_and_cleanup_settings_are_shown_with_their_origin() -> Result<()> {
-    let folder = Folder::new()?;
-    let repo = folder.0.as_path();
+    let folder = folder::create("workctl-cli")?;
+    let repo = &*folder;
     ok(repo, "git", &["init", "-q", "-b", "main"])?;
     ok(repo, WORKCTL, &["init"])?;
     let settings = || -> Result<Value> {

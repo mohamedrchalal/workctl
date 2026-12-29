@@ -5,6 +5,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[cfg(unix)]
 #[path = "support/program.rs"]
 mod program;
@@ -19,13 +21,12 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use folder::Folder;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -33,19 +34,12 @@ const T0: i64 = 1_800_000_000;
 const HOUR: i64 = 3600;
 const GENERIC: &str = "schema_version = 1\nprofile = \"generic\"\n";
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
-
 /// A web project with its own `lint` tool, kept in a directory of its own on `PATH`.
 struct Shop {
     root: PathBuf,
+    _folder: Folder,
     repo: PathBuf,
     path: OsString,
-}
-
-impl Drop for Shop {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn write(path: &Path, text: &str) -> Result<()> {
@@ -197,15 +191,9 @@ const fn review<'a>(verb: &'a str, id: &'a str, fence: &'a str) -> [&'a str; 7] 
 impl Shop {
     /// A repository on `develop`, with `main` at the same commit, and no configuration.
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
         // The space keeps quoting mistakes visible.
-        let root = std::env::temp_dir().join(format!(
-            "workctl config {}-{slot}-{stamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let folder = folder::create("workctl config")?;
+        let root = folder.canonicalize()?;
         #[cfg(windows)]
         let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
         let tools = root.join("tools");
@@ -215,6 +203,7 @@ impl Shop {
             repo: root.join("shop"),
             path: bare_path(&tools)?,
             root,
+            _folder: folder,
         };
         fs::create_dir(&shop.repo)?;
         let repo = &shop.repo;

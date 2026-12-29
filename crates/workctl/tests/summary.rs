@@ -54,9 +54,7 @@ fn temp_repo(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;
     ok(&repo, WORKCTL, &["init"])?;
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 // @spec WCTL-SUM-001

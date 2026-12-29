@@ -20,17 +20,13 @@ use std::process::Output;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
+use folder::Folder;
+
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 
 /// A release and one home directory for each installation.
 struct Bench {
-    root: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
+    root: Folder,
 }
 
 fn shown(out: &Output) -> String {

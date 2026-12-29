@@ -21,6 +21,8 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const NOW: i64 = 1_800_000_000;
 /// A moment when every lease granted at `NOW` has ended.
@@ -29,14 +31,8 @@ const FAULT_EXIT: i32 = 86;
 
 /// A disposable repository with one commit on `main` and an empty ledger.
 struct Desk {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {

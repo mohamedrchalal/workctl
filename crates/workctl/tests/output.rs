@@ -15,18 +15,14 @@ use std::process::{Output, Stdio};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 /// A disposable repository with two branches and one task, `APP-1`.
 struct Desk {
-    root: PathBuf,
     repo: PathBuf,
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
+    _folder: Folder,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
@@ -41,10 +37,10 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 
 impl Desk {
     fn new() -> Result<Self> {
-        let root = folder::create("workctl output")?;
+        let folder = folder::create("workctl output")?;
         let desk = Self {
-            repo: root.join("repo"),
-            root,
+            repo: folder.join("repo"),
+            _folder: folder,
         };
         fs::create_dir(&desk.repo)?;
         git(&desk.repo, &["init", "-q", "-b", "main"])?;

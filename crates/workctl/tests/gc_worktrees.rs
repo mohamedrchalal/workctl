@@ -64,9 +64,7 @@ fn temp_repo(ignore_lease_file: bool, test: impl FnOnce(&Path) -> Result<()>) ->
     let root = folder::create("workctl-gc")?;
     let repo = root.join("repo");
     create_repo(&repo, ignore_lease_file)?;
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 fn create_repo(repo: &Path, ignore_lease_file: bool) -> Result<()> {

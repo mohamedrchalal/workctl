@@ -15,6 +15,8 @@ use std::process::Output;
 
 use anyhow::{Context, Result, ensure};
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 fn repository() -> PathBuf {
@@ -144,15 +146,9 @@ fn the_workflow_and_the_instructions_name_every_check() -> Result<()> {
 
 /// A repository with the scripts in it, and a folder that is in no repository.
 struct Bench {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
     outside: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 impl Bench {
@@ -180,7 +176,7 @@ impl Bench {
     fn run(&self, program: &str, dir: &Path, args: &[&str]) -> Result<Output> {
         Ok(command::at(Some(dir), program)
             .args(args)
-            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CEILING_DIRECTORIES", &*self.root)
             .output()?)
     }
 

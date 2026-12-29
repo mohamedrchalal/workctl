@@ -21,20 +21,16 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 /// The one check leaves a trace, so a test can tell whether anything ran.
 const CONFIG: &str = "schema_version = 1\nprofile = \"generic\"\nprotected_files = [\"guarded/**\"]\nchecks = [[\"git\", \"config\", \"ran.check\", \"yes\"]]\n";
 
 /// A disposable repository on `main` with trusted checks.
 struct Desk {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn succeeded(out: &Output, what: &str) -> Result<String> {

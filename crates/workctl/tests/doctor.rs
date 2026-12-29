@@ -2,6 +2,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/identity.rs"]
 mod identity;
 
@@ -9,15 +11,13 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
     command::at(Some(dir), bin)
@@ -43,13 +43,7 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
 }
 
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "workctl-doctor-{}-{stamp}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir(&root)?;
+    let root = folder::create("workctl-doctor")?;
     let repo = root.join("repo");
     fs::create_dir(&repo)?;
     ok(&repo, "git", &["init", "-b", "main"])?;
@@ -66,9 +60,7 @@ fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()
     if init_db {
         ok(&repo, WORKCTL, &["init"])?;
     }
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 fn add_task(repo: &Path, id: &str, scope: &str, depends: &str) -> Result<()> {

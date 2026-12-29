@@ -75,9 +75,7 @@ fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()
     if init_db {
         ok(&repo, WORKCTL, &["init"])?;
     }
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 fn add_task(repo: &Path, id: &str, scope: &str, depends: &str, hotspot: bool) -> Result<()> {

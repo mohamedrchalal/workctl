@@ -13,18 +13,14 @@ use std::process::{Command, Output};
 
 use anyhow::{Result, ensure};
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 /// An empty directory inside a disposable one, with Git settings of its own.
 struct Place {
-    root: PathBuf,
+    root: Folder,
     dir: PathBuf,
-}
-
-impl Drop for Place {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -55,7 +51,7 @@ impl Place {
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             // A repository around the temporary directory must not be found.
-            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CEILING_DIRECTORIES", &*self.root)
             .env_remove("EMAIL");
         command
     }

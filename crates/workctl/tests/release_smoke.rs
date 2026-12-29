@@ -16,19 +16,15 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const CONFIG: &str = "schema_version = 1\nprofile = \"generic\"\nchecks = [[\"git\", \"config\", \"ran.check\", \"yes\"]]\n";
 
 /// A disposable repository with one configured check and one task.
 struct Bench {
-    root: PathBuf,
     repo: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
+    _folder: Folder,
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -74,10 +70,10 @@ fn refused(dir: &Path, claim: Option<&str>, args: &[&str], part: &str) -> Result
 
 impl Bench {
     fn new() -> Result<Self> {
-        let root = folder::create("workctl smoke")?;
+        let folder = folder::create("workctl smoke")?;
         let bench = Self {
-            repo: root.join("repo"),
-            root,
+            repo: folder.join("repo"),
+            _folder: folder,
         };
         let repo = &bench.repo;
         fs::create_dir(repo)?;

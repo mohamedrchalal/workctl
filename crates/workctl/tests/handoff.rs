@@ -17,6 +17,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use folder::Folder;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -26,13 +27,8 @@ const LATER: i64 = T0 + 30 * 60 + 1;
 
 struct Lab {
     root: PathBuf,
+    _folder: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -91,12 +87,14 @@ fn call(dir: &Path, now: i64, envs: &[(&str, &str)], args: &[&str]) -> Result<Ou
 
 impl Lab {
     fn on_branch(branch: &str) -> Result<Self> {
-        let root = folder::create("workctl handoff")?.canonicalize()?;
+        let folder = folder::create("workctl handoff")?;
+        let root = folder.canonicalize()?;
         #[cfg(windows)]
         let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
         let lab = Self {
             repo: root.join("project"),
             root,
+            _folder: folder,
         };
         fs::create_dir(&lab.repo)?;
         git(&lab.repo, &["init", "-q", "-b", branch])?;

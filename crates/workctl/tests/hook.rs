@@ -21,20 +21,16 @@ use std::process::{Command, Output};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 const PERSON: Option<&str> = None;
 
 /// A repository with one task, `APP-1`, whose scope is `a/**`.
 struct Shop {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Shop {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn shown(out: &Output) -> String {
@@ -104,7 +100,7 @@ impl Shop {
         command
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CEILING_DIRECTORIES", &*self.root)
             .env("GIT_EDITOR", "true")
             .env("PATH", plain_path()?);
         Ok(command)
