@@ -1328,16 +1328,17 @@ fn a_branch_that_git_cannot_read_is_not_blamed_on_the_checkout() -> Result<()> {
     Ok(())
 }
 
-/// Removes the folder once Git's own log says that it was asked for the worktrees, and had the time to
-/// fail.
+/// Removes the folder once Git's own log says that it was asked for the worktrees a second time, so
+/// the first try has failed. No fixed time would be long enough for that on a busy computer.
 fn remove_after_a_try(lock: &Path, trace: &Path) -> std::io::Result<()> {
     for _ in 0..500 {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        if fs::read_to_string(trace).is_ok_and(|log| log.contains("worktree list")) {
-            break;
+        let again =
+            fs::read_to_string(trace).is_ok_and(|log| log.matches("worktree list").count() > 1);
+        if again && fs::remove_dir(lock).is_ok() {
+            return Ok(());
         }
     }
-    std::thread::sleep(std::time::Duration::from_millis(60));
     fs::remove_dir(lock)
 }
 
