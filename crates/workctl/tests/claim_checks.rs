@@ -8,6 +8,8 @@ mod command;
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/resolved.rs"]
+mod resolved;
 #[path = "support/review.rs"]
 mod review;
 
@@ -306,17 +308,20 @@ fn an_unrecorded_branch_in_a_checkout_is_named_with_its_place() -> Result<()> {
     let place = tree.to_string_lossy().into_owned();
     git(&desk.repo, &["worktree", "add", "-q", &place, "task/app-1"])?;
 
-    let same = |text: &str| text.replace('\\', "/").contains(&place.replace('\\', "/"));
+    // Git knows the checkout by its resolved name.
+    let known = format!("`{}`", resolved::name(&tree)?);
     let errors = refused(&desk.run(&["claim", "APP-1", "--agent", "ada"])?)?;
     ensure!(
-        same(&errors) && errors.contains("move or remove the checkout"),
+        errors.contains(&known) && errors.contains("move or remove the checkout"),
         "{errors}"
     );
     let inspected = desk.json(&["recover", "APP-1", "--json"])?;
     let advice = &inspected["suggested_action"];
     let detail = advice["detail"].as_str().context("detail")?;
     ensure!(
-        advice["code"] == "adopt_branch" && same(detail) && detail.contains("move or remove"),
+        advice["code"] == "adopt_branch"
+            && detail.contains(&known)
+            && detail.contains("move or remove"),
         "{inspected:#}"
     );
 

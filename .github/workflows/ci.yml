@@ -31,14 +31,23 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust and just
+        id: install
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
           rustup default "$RUST_VERSION"
           cargo install just --locked --version "$JUST_VERSION"
+      # Each check also runs after another one has failed, so that one run shows every fault.
       - run: cargo fmt --check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: cargo clippy --locked --all-targets -- -D warnings
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: cargo test --locked --no-fail-fast
-      - run: cargo test --locked --release
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo test --locked --release --no-fail-fast
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: cargo run --locked -- spec-check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: cargo run --locked -- config --check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: cargo run --locked --example recovery_demo
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}

@@ -4,10 +4,12 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/resolved.rs"]
+mod resolved;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 use anyhow::{Result, ensure};
 
@@ -46,15 +48,35 @@ impl Place {
         Ok(place)
     }
 
-    fn run(&self, dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
-        Ok(command::at(Some(dir), program)
+    fn command(&self, dir: &Path, program: &str, args: &[&str]) -> Command {
+        let mut command = command::at(Some(dir), program);
+        command
             .args(args)
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             // A repository around the temporary directory must not be found.
             .env("GIT_CEILING_DIRECTORIES", &self.root)
-            .env_remove("EMAIL")
-            .output()?)
+            .env_remove("EMAIL");
+        command
+    }
+
+    fn run(&self, dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
+        Ok(self.command(dir, program, args).output()?)
+    }
+
+    /// Git's own words, not translated, about a folder where it finds no usable repository. They
+    /// differ between versions, so the test asks instead of knowing them.
+    fn complaint(&self) -> Result<String> {
+        let out = self
+            .command(&self.dir, "git", &["rev-parse", "--git-common-dir"])
+            .env("LC_ALL", "C")
+            .output()?;
+        let words = text(&out.stderr).trim().to_owned();
+        ensure!(
+            !out.status.success() && words.starts_with("fatal: "),
+            "{out:?}"
+        );
+        Ok(words)
     }
 
     /// Runs workctl and returns both of its outputs.
@@ -116,8 +138,12 @@ fn a_repository_is_never_created_without_consent() -> Result<()> {
 
     // A checkout whose repository is gone is a problem to look at, not a place for a new one.
     fs::write(place.dir.join(".git"), "gitdir: ./gone\n")?;
-    place.refused(&["init", "--create-repo"], "not a git repository")?;
+    let wanted = format!("failed (exit Some(128)): {}", place.complaint()?);
+    for args in [&["init"][..], &["init", "--create-repo"], &["status"]] {
+        place.refused(args, &wanted)?;
+    }
     ensure!(fs::read_to_string(place.dir.join(".git"))? == "gitdir: ./gone\n");
+    ensure!(fs::read_dir(&place.dir)?.count() == 1);
     Ok(())
 }
 
@@ -127,10 +153,12 @@ fn a_repository_is_never_created_without_consent() -> Result<()> {
 #[test]
 fn init_shows_a_path_with_one_kind_of_separator() -> Result<()> {
     let place = Place::new(true)?;
-    let mut here = place.dir.to_string_lossy().into_owned();
-    if cfg!(windows) {
-        here = here.replace('\\', "/");
-    }
+    // Windows keeps the name by which somebody went to a folder. Other systems resolve links.
+    let here = if cfg!(windows) {
+        place.dir.to_string_lossy().replace('\\', "/")
+    } else {
+        resolved::name(&place.dir)?
+    };
     place.refused(&["init"], &format!("`{here}` is not in a Git repository"))?;
     let shown = place.ok(&["init", "--create-repo"])?;
     for message in [

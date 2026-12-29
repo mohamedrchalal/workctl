@@ -103,10 +103,19 @@ fn programs_are_started_only_through_the_shared_helpers() -> Result<()> {
 fn the_workflow_and_the_instructions_name_every_check() -> Result<()> {
     let root = repository();
     let workflow = read(&root.join(".github/workflows/ci.yml"))?;
-    let steps: Vec<&str> = workflow
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("- run: "))
-        .collect();
+    // One run shows every fault, but nothing can work without the tools.
+    let condition = "if: ${{ !cancelled() && steps.install.outcome == 'success' }}";
+    let mut lines = workflow.lines().map(str::trim);
+    let mut steps = Vec::new();
+    while let Some(line) = lines.next() {
+        if let Some(step) = line.strip_prefix("- run: ") {
+            ensure!(
+                lines.next() == Some(condition),
+                "`{step}` in ci.yml needs `{condition}`"
+            );
+            steps.push(step);
+        }
+    }
     let instructions = read(&root.join("AGENTS.md"))?;
 
     let settings: toml::Table = read(&root.join("workctl.toml"))?.parse()?;
@@ -124,11 +133,12 @@ fn the_workflow_and_the_instructions_name_every_check() -> Result<()> {
             "AGENTS.md does not name `{check}`"
         );
     }
-    let validation = "cargo run --locked -- config --check";
-    ensure!(
-        steps.contains(&validation),
-        "ci.yml does not run `{validation}`"
-    );
+    for more in [
+        "cargo test --locked --release --no-fail-fast",
+        "cargo run --locked -- config --check",
+    ] {
+        ensure!(steps.contains(&more), "ci.yml does not run `{more}`");
+    }
     Ok(())
 }
 
@@ -280,15 +290,18 @@ fn the_launcher_stops_in_a_checkout_that_git_cannot_read() -> Result<()> {
     let below = bench.outside.join("a folder/below");
     fs::create_dir_all(&below)?;
     fs::write(bench.outside.join(".git"), "gitdir: /no/such/place\n")?;
-    for (program, first) in launchers(&bench.repo)? {
-        let first: Vec<&str> = first.iter().map(String::as_str).collect();
-        for dir in [&bench.outside, &below] {
+    for dir in [&bench.outside, &below] {
+        // Git says what is wrong, in words that differ between its versions.
+        let out = bench.run("git", dir, &["rev-parse", "--git-common-dir"])?;
+        let words = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        ensure!(!out.status.success() && !words.is_empty(), "{out:?}");
+        for (program, first) in launchers(&bench.repo)? {
+            let first: Vec<&str> = first.iter().map(String::as_str).collect();
             let out = bench.run(&program, dir, &[&first[..], &["init"]].concat())?;
             let error = String::from_utf8_lossy(&out.stderr);
             ensure!(out.status.code() == Some(1), "{program}: {out:?}");
             ensure!(error.contains("Git cannot read"), "{program}: {out:?}");
-            // Git says what is wrong.
-            ensure!(error.contains("/no/such/place"), "{program}: {out:?}");
+            ensure!(error.contains(&words), "{program}: no {words}: {out:?}");
         }
     }
     ensure!(!bench.repo.join(".git/workctl.db").exists());

@@ -10,6 +10,8 @@ mod folder;
 mod identity;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/resolved.rs"]
+mod resolved;
 
 use std::ffi::OsString;
 use std::fs;
@@ -1269,18 +1271,20 @@ fn a_hook_folder_that_others_share_is_not_written_to() -> Result<()> {
     let shop = Shop::bare()?;
     let shared = shop.root.join("everyone");
     let absolute = shared.to_string_lossy().replace('\\', "/");
-    for (setting, file) in [
-        (absolute.as_str(), shared.join("pre-commit")),
-        (".githooks", shop.repo.join(".githooks/pre-commit")),
+    // Git answers with the resolved name of a folder, also if the setting has another one.
+    let root = resolved::name(&shop.root)?;
+    for (setting, name) in [
+        (absolute.as_str(), "everyone/pre-commit"),
+        (".githooks", "shop/.githooks/pre-commit"),
         // husky generates `_` and starts the hooks beside it.
-        (".husky/_", shop.repo.join(".husky/pre-commit")),
+        (".husky/_", "shop/.husky/pre-commit"),
     ] {
+        let file = shop.root.join(name);
         shop.git(&["config", "core.hooksPath", setting])?;
         let shown = shop.ok(&["init", "--hook"])?;
         ensure!(shown.contains("was not installed"), "{shown}");
-        let named = shown.replace('\\', "/");
-        let wanted = file.to_string_lossy().replace('\\', "/");
-        ensure!(named.contains(&wanted), "`{wanted}` missing: {shown}");
+        let wanted = format!(" {root}/{name}, near the top");
+        ensure!(shown.contains(&wanted), "`{wanted}` missing: {shown}");
         ensure!(shown.contains("every checkout has its own") == (setting != absolute));
         ensure!(!file.exists() && !shop.hook().exists());
         ensure!(!shared.exists() && !shop.repo.join(".husky").exists());
