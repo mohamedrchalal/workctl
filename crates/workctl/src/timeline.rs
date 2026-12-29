@@ -96,7 +96,7 @@ pub struct TimelineReport {
 pub fn query_timeline(conn: &Connection, filter: &TimelineFilter) -> Result<TimelineReport> {
     filter.validate()?;
     in_read_snapshot(conn, || {
-        if !table_exists(conn, "events")? || !table_exists(conn, "tasks")? {
+        if !table_exists(conn, "events")? {
             bail!("task ledger is uninitialized; initialize it with workctl init");
         }
         let all_events = load_matching_events(conn, filter)?;

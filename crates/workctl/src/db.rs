@@ -1,7 +1,7 @@
 //! SQLite WAL task queue, fenced worktree leases, and write verification for `workctl`.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -61,6 +61,43 @@ pub struct TaskRecord {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub summary: Option<String>,
+}
+
+impl TaskRecord {
+    /// Branch of the task. Until the first claim records one, it is the branch that a claim creates.
+    #[must_use]
+    pub fn branch_name(&self) -> String {
+        let recorded = self.branch.clone();
+        recorded.unwrap_or_else(|| self.default_branch())
+    }
+
+    fn default_branch(&self) -> String {
+        format!("task/{}", self.id.to_lowercase())
+    }
+
+    /// Place that the ledger recorded for the task's checkout.
+    #[must_use]
+    pub fn recorded_checkout(&self, primary_root: &Path) -> Option<PathBuf> {
+        recorded_checkout(self.worktree_path.as_deref(), primary_root)
+    }
+}
+
+/// Reads a recorded place. Older ledgers hold paths relative to the primary checkout.
+#[must_use]
+pub fn recorded_checkout(worktree_path: Option<&str>, primary_root: &Path) -> Option<PathBuf> {
+    let recorded = worktree_path.map(str::trim);
+    recorded
+        .filter(|path| !path.is_empty())
+        .map(|path| primary_root.join(path))
+}
+
+/// Returns the task that `branch` is the recorded or the default branch of. If there are several, the
+/// last one counts.
+#[must_use]
+pub fn task_on_branch<'a>(tasks: &'a [TaskRecord], branch: &str) -> Option<&'a TaskRecord> {
+    tasks
+        .iter()
+        .rfind(|task| task.branch.as_deref() == Some(branch) || task.default_branch() == branch)
 }
 
 /// Append-only audit event stored in `<git-common-dir>/workctl.db`.

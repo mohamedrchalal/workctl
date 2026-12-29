@@ -4,7 +4,6 @@ mod contents;
 pub(crate) mod ownership;
 mod removal;
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +11,7 @@ use anyhow::{Result, bail, ensure};
 use rusqlite::Connection;
 
 use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
-use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, table_exists};
+use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, task_on_branch};
 use crate::git::{git_common_dir, git_output, repo_root, run_git};
 use crate::output;
 use crate::readiness::{OpenIntegrationLease, load_open_integration_leases};
@@ -121,11 +120,6 @@ impl GcReport {
     }
 }
 
-struct DbSnapshot {
-    tasks_by_branch: BTreeMap<String, TaskRecord>,
-    open_reviews: Vec<OpenIntegrationLease>,
-}
-
 /// One request for cleanup. It holds nothing that can change while it runs.
 struct Cleanup {
     common_dir: PathBuf,
@@ -139,7 +133,8 @@ struct EvalContext<'a> {
     worktrees: Vec<WorktreeEntry>,
     git_cwd: PathBuf,
     target: Target,
-    snapshot: DbSnapshot,
+    tasks: Vec<TaskRecord>,
+    open_reviews: Vec<OpenIntegrationLease>,
     /// Globs of ignored files that can be produced again.
     disposable: Vec<String>,
     /// Why no glob is known.
@@ -153,12 +148,9 @@ impl Cleanup {
         let worktrees = list_worktrees(&self.current_root, &[])?;
         let target = rules::target(ledger)?;
         rules::target_tip(&self.current_root, &target)?;
-        let snapshot = match ledger {
-            Some(conn) => load_db_state(conn)?,
-            None => DbSnapshot {
-                tasks_by_branch: BTreeMap::new(),
-                open_reviews: Vec::new(),
-            },
+        let (tasks, open_reviews) = match ledger {
+            Some(conn) => (list_tasks(conn)?, load_open_integration_leases(conn)?),
+            None => (Vec::new(), Vec::new()),
         };
         let (disposable, rules_problem) = match rules::load(ledger, &self.current_root) {
             Ok(rules) => (rules.config.disposable_files, None),
@@ -169,7 +161,8 @@ impl Cleanup {
             git_cwd: self.select_git_cwd(&worktrees, &target.branch),
             worktrees,
             target,
-            snapshot,
+            tasks,
+            open_reviews,
             disposable,
             rules_problem,
         })
@@ -296,23 +289,6 @@ fn one_line(message: &str) -> String {
     visible(&message.lines().collect::<Vec<_>>().join("; "))
 }
 
-fn load_db_state(conn: &Connection) -> Result<DbSnapshot> {
-    let mut tasks_by_branch = BTreeMap::new();
-    if table_exists(conn, "tasks")? {
-        for task in list_tasks(conn)? {
-            let default_branch = format!("task/{}", task.id.to_lowercase());
-            tasks_by_branch.insert(default_branch, task.clone());
-            if let Some(branch) = &task.branch {
-                tasks_by_branch.insert(branch.clone(), task);
-            }
-        }
-    }
-    Ok(DbSnapshot {
-        tasks_by_branch,
-        open_reviews: load_open_integration_leases(conn)?,
-    })
-}
-
 fn evaluate_worktrees(ctx: &EvalContext<'_>) -> GcReport {
     let mut report = GcReport::default();
     if let Some(problem) = &ctx.rules_problem {
@@ -337,7 +313,7 @@ fn evaluate_worktrees(ctx: &EvalContext<'_>) -> GcReport {
 // @spec WCTL-GC-002
 fn classify_worktree(wt: &WorktreeEntry, ctx: &EvalContext<'_>) -> Result<EligibleWorktree, Skip> {
     let branch = check_worktree_structure(wt, ctx)?;
-    let task = check_task_and_lease(branch, &ctx.snapshot)?;
+    let task = check_task_and_lease(branch, ctx)?;
     check_recorded_path(wt, task, ctx)?;
     // Until this succeeds, Git commands in the folder may speak for another repository.
     let git_dir = ownership::own_git_dir(&wt.path, &ctx.cleanup.common_dir)
@@ -400,15 +376,15 @@ fn check_branch_eligibility<'a>(
 
 fn check_task_and_lease<'a>(
     branch: &str,
-    snapshot: &'a DbSnapshot,
+    ctx: &'a EvalContext<'_>,
 ) -> Result<&'a TaskRecord, String> {
-    let Some(task) = snapshot.tasks_by_branch.get(branch) else {
+    let Some(task) = task_on_branch(&ctx.tasks, branch) else {
         return Err(format!("unregistered task branch ({branch})"));
     };
     if task.state != "done" {
         return Err(format!("task {} is {} (not done)", task.id, task.state));
     }
-    let mut reviews = snapshot.open_reviews.iter();
+    let mut reviews = ctx.open_reviews.iter();
     if let Some(review) = reviews.find(|review| review.task_id == task.id) {
         return Err(format!(
             "task {} has open integration lease (phase={}, agent={})",
@@ -425,16 +401,9 @@ fn check_recorded_path(
     task: &TaskRecord,
     ctx: &EvalContext<'_>,
 ) -> Result<(), String> {
-    let recorded = task
-        .worktree_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty());
-    let primary = primary(&ctx.worktrees);
-    let is_recorded = recorded.zip(primary).is_some_and(|(recorded, primary)| {
-        // Older ledgers hold paths relative to the primary checkout. A link at the recorded place
-        // may lead to a checkout that somebody else made.
-        let recorded = primary.join(recorded);
+    let recorded = primary(&ctx.worktrees).and_then(|primary| task.recorded_checkout(primary));
+    // A link at the recorded place may lead to a checkout that somebody else made.
+    let is_recorded = recorded.is_some_and(|recorded| {
         contents::is_plain_folder(&recorded) && same_path(&recorded, &wt.path)
     });
     if !is_recorded {

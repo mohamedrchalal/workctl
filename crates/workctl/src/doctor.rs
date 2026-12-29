@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow};
@@ -12,7 +12,7 @@ use serde::Serialize;
 use crate::checkout::{
     ChangeCounts, LeaseFile, Observations, has_moved_on, observe, peek_lease_file,
 };
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, task_on_branch};
 use crate::gc::{is_worktree_clean_except_lease, ownership};
 use crate::git::{git_common_dir, repo_root};
 use crate::integration_git::pending_publication;
@@ -469,7 +469,7 @@ fn evaluate_report(
     let by_id: BTreeMap<&str, &TaskRecord> =
         tasks.iter().map(|task| (task.id.as_str(), task)).collect();
     let dag = diagnose_dag(&by_id);
-    let wt_diag = diagnose_worktrees(&by_id, worktrees, primary_root, path_exists);
+    let wt_diag = diagnose_worktrees(tasks, worktrees, primary_root, path_exists);
     assemble_report(now, dag, wt_diag, leases)
 }
 
@@ -570,19 +570,17 @@ fn record_canonical_cycle(stack: &[&str], target: &str, cycles: &mut BTreeSet<Ve
 
 // @spec WCTL-DOC-002
 fn diagnose_worktrees(
-    by_id: &BTreeMap<&str, &TaskRecord>,
+    tasks: &[TaskRecord],
     worktrees: &[ObservedWorktree],
     primary_root: &Path,
     path_exists: impl Fn(&Path) -> bool,
 ) -> WorktreeDiagnostics {
-    let tasks_by_branch = index_tasks_by_branch(by_id);
     let mut prunable_done = BTreeSet::new();
     let mut dirty = BTreeSet::new();
     let mut unreadable = BTreeSet::new();
 
     for observed in worktrees {
-        let matched_task =
-            match_worktree_to_task(&observed.entry, &tasks_by_branch, by_id, primary_root);
+        let matched_task = match_worktree_to_task(&observed.entry, tasks, primary_root);
         let path_str = observed.entry.path.to_string_lossy().into_owned();
         let branch = observed.entry.branch_name().map(ToOwned::to_owned);
 
@@ -616,7 +614,7 @@ fn diagnose_worktrees(
         }
     }
 
-    let missing_active = collect_missing_active_worktrees(by_id, primary_root, path_exists);
+    let missing_active = collect_missing_active_worktrees(tasks, primary_root, path_exists);
     WorktreeDiagnostics {
         prunable_done_worktrees: prunable_done.into_iter().collect(),
         dirty_worktrees: dirty.into_iter().collect(),
@@ -625,40 +623,20 @@ fn diagnose_worktrees(
     }
 }
 
-fn index_tasks_by_branch<'a>(
-    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
-) -> BTreeMap<String, &'a TaskRecord> {
-    let mut index = BTreeMap::new();
-    for &task in by_id.values() {
-        let default_branch = format!("task/{}", task.id.to_lowercase());
-        index.insert(default_branch, task);
-        if let Some(branch) = &task.branch {
-            index.insert(branch.clone(), task);
-        }
-    }
-    index
-}
-
 fn match_worktree_to_task<'a>(
     entry: &WorktreeEntry,
-    tasks_by_branch: &BTreeMap<String, &'a TaskRecord>,
-    by_id: &BTreeMap<&'a str, &'a TaskRecord>,
+    tasks: &'a [TaskRecord],
     primary_root: &Path,
 ) -> Option<&'a TaskRecord> {
-    if let Some(branch) = entry.branch_name()
-        && let Some(&task) = tasks_by_branch.get(branch)
-    {
-        return Some(task);
-    }
-    for &task in by_id.values() {
-        if let Some(recorded) = non_empty_path(task.worktree_path.as_deref()) {
-            let resolved = resolve_worktree_path(primary_root, recorded);
-            if same_path(&entry.path, &resolved) {
-                return Some(task);
-            }
-        }
-    }
-    None
+    let on_branch = entry
+        .branch_name()
+        .and_then(|branch| task_on_branch(tasks, branch));
+    on_branch.or_else(|| {
+        tasks.iter().find(|task| {
+            task.recorded_checkout(primary_root)
+                .is_some_and(|recorded| same_path(&entry.path, &recorded))
+        })
+    })
 }
 
 fn is_prunable_done_candidate(observed: &ObservedWorktree, task: &TaskRecord) -> bool {
@@ -672,42 +650,29 @@ fn is_prunable_done_candidate(observed: &ObservedWorktree, task: &TaskRecord) ->
 }
 
 fn collect_missing_active_worktrees(
-    by_id: &BTreeMap<&str, &TaskRecord>,
+    tasks: &[TaskRecord],
     primary_root: &Path,
     path_exists: impl Fn(&Path) -> bool,
 ) -> Vec<MissingActiveWorktree> {
     let mut missing = BTreeSet::new();
-    for &task in by_id.values() {
+    for task in tasks {
         if task.state != "claimed" && task.state != "in_review" {
             continue;
         }
-        let Some(recorded) = non_empty_path(task.worktree_path.as_deref()) else {
-            continue;
-        };
-        let resolved = resolve_worktree_path(primary_root, recorded);
-        if !path_exists(&resolved) {
+        if let Some(raw) = &task.worktree_path
+            && let Some(place) = task.recorded_checkout(primary_root)
+            && !path_exists(&place)
+        {
             missing.insert(MissingActiveWorktree {
                 task_id: task.id.clone(),
                 state: task.state.clone(),
                 agent: task.agent.clone(),
-                worktree_path: recorded.to_owned(),
+                // As the ledger has it, also if it is relative.
+                worktree_path: raw.trim().to_owned(),
             });
         }
     }
     missing.into_iter().collect()
-}
-
-fn non_empty_path(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn resolve_worktree_path(primary_root: &Path, recorded: &str) -> PathBuf {
-    let path = Path::new(recorded);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        primary_root.join(path)
-    }
 }
 
 // @spec WCTL-DOC-002, WCTL-READY-004
@@ -827,8 +792,7 @@ fn compare_lease_files(
         .iter()
         .filter(|task| task.state == "claimed")
         .filter_map(|task| {
-            let recorded = non_empty_path(task.worktree_path.as_deref())?;
-            let root = resolve_worktree_path(primary_root, recorded);
+            let root = task.recorded_checkout(primary_root)?;
             if !root.is_dir() {
                 return None;
             }
@@ -1230,6 +1194,7 @@ mod tests {
     use crate::git::{run_git, write_text_file};
     use crate::integration;
     use rusqlite::params;
+    use std::path::PathBuf;
 
     const NOW: i64 = 1_700_000_000;
 

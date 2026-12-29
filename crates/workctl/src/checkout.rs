@@ -628,10 +628,7 @@ impl RepoLayout {
     #[must_use]
     pub fn inspect(&self, task: &TaskRecord, all: &[TaskRecord]) -> Checkout {
         let slug = task.id.to_lowercase();
-        let branch = task
-            .branch
-            .clone()
-            .unwrap_or_else(|| format!("task/{slug}"));
+        let branch = task.branch_name();
         if let Err(problem) = check_id(&task.id, all) {
             return Checkout::new(None, branch).refuse(problem);
         }
@@ -815,12 +812,7 @@ impl RepoLayout {
     /// Looks where the task's checkout is known to be before looking where a new one would go.
     // @spec WCTL-CFG-005
     fn locate(&self, task: &TaskRecord, slug: &str, branch: &str) -> Checkout {
-        let recorded = task
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(|path| self.primary_root.join(path));
+        let recorded = task.recorded_checkout(&self.primary_root);
         // A note matters only for a checkout that the ledger never heard of.
         let present = recorded
             .clone()

@@ -18,8 +18,8 @@ use crate::checkout::{
     LEASE_FILE, LeaseFile, Operation, operation_at, paused_branch_at, peek_lease_file, same_branch,
 };
 use crate::db::{
-    TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger, table_exists,
-    verify_write,
+    TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger,
+    recorded_checkout, verify_write,
 };
 use crate::git::{
     git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git, show_path,
@@ -231,11 +231,9 @@ fn find_task(
     }))
 }
 
-/// Finds the task whose recorded checkout or branch is the current one.
+/// Finds the task whose recorded checkout or branch is the current one. It reads nothing else, so
+/// that a damaged entry in another column stops no commit.
 fn recorded_task(ledger: &Connection, common_dir: &Path, root: &Path) -> Result<Option<String>> {
-    if !table_exists(ledger, "tasks")? {
-        return Ok(None);
-    }
     let branch = checked_out_branch()?;
     let primary = primary_root(common_dir)?;
     let mut stmt = ledger.prepare("SELECT id, branch, worktree_path FROM tasks ORDER BY id")?;
@@ -245,10 +243,8 @@ fn recorded_task(ledger: &Connection, common_dir: &Path, root: &Path) -> Result<
             (Some(recorded), Some(current)) => same_branch(common_dir, &recorded, current)?,
             _ => false,
         };
-        let at_path = row
-            .get::<_, Option<String>>(2)?
-            .filter(|path| !path.trim().is_empty())
-            .is_some_and(|path| same_path(&primary.join(path.trim()), root));
+        let at_path = recorded_checkout(row.get::<_, Option<String>>(2)?.as_deref(), &primary)
+            .is_some_and(|path| same_path(&path, root));
         if on_branch || at_path {
             return Ok(Some(row.get(0)?));
         }
