@@ -1,13 +1,16 @@
 //! The main flows with the real clock and no fault points, so that `cargo test --release` covers
 //! the binary that people would install. The larger suites need a debug build.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
@@ -40,10 +43,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 fn run(dir: &Path, claim: Option<&str>, args: &[&str]) -> Result<Output> {
     let mut cmd = command::at(Some(dir), WORKCTL);
-    cmd.args(args)
-        .env_remove("WORKCTL_CLAIM")
-        .env_remove("WORKCTL_FIXTURE_NOW")
-        .env_remove("WORKCTL_FIXTURE_FAULT");
+    cmd.args(args);
+    review::lend(&mut cmd, dir, args)?;
     if let Some(claim) = claim {
         cmd.env("WORKCTL_CLAIM", claim);
     }
@@ -73,10 +74,7 @@ fn refused(dir: &Path, claim: Option<&str>, args: &[&str], part: &str) -> Result
 
 impl Bench {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("workctl smoke {}-{stamp}", std::process::id()));
-        fs::create_dir(&root)?;
+        let root = folder::create("workctl smoke")?;
         let bench = Self {
             repo: root.join("repo"),
             root,
@@ -231,7 +229,9 @@ fn a_release_build_ignores_the_fixture_clock_and_fault_points() -> Result<()> {
     ensure!(out.status.success(), "{out:?}");
     let doc: Value = serde_json::from_slice(&out.stdout)?;
     let expires = doc["lease_expires_at"].as_u64().context("expiry")?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
     ensure!(
         expires > now,
         "the lease expires at {expires}, now is {now}"

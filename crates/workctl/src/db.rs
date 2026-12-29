@@ -1,25 +1,49 @@
 //! SQLite WAL task queue, fenced worktree leases, and write verification for `workctl`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use rusqlite::config::DbConfig;
+use rusqlite::ffi::SQLITE_READONLY_ROLLBACK;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::{Checkout, LEASE_FILE, Observations, validate_task_id};
 use crate::config::ClaimRules;
 use crate::fixture::{FaultPoint, fault};
-use crate::git::{changed_files, current_branch, read_text_file, repo_root};
+use crate::git::{
+    current_branch, git_common_dir, merge_head, read_text_file, repo_root, show_path,
+    staged_against, staged_files,
+};
+use crate::integration;
+use crate::integration_git::is_ancestor;
 use crate::lease::{ClaimIdentity, WorktreeLease};
 use crate::readiness::{
     ReadinessBlocker, TaskReadiness, evaluate_task, format_blocker_line, format_claim_rejection,
     is_active_task_claim, load_open_integration_leases,
 };
 use crate::rules;
-use crate::scope::is_in_scope;
+use crate::scope::{check_scopes, violations};
+
+/// Format of the ledger that this version reads and writes. It rises when an older version would
+/// misread or damage a ledger, and `workctl version --json` prints it.
+// @spec WCTL-VER-001
+pub const LEDGER_FORMAT: i64 = 1;
+
+/// How long a command waits for another one that is writing, as long as for the lease lock.
+///
+/// A publication holds the write lock while Git moves the branch and updates its checkout. With a
+/// slow hook or a large checkout that takes many seconds, and a short wait would make the renewal
+/// of another agent fail although nothing is wrong with its claim.
+// @spec WCTL-INT-012
+const WRITE_WAIT: Duration = Duration::from_secs(60);
+/// Pause between two attempts to switch a new ledger to WAL mode.
+const SWITCH_PAUSE: Duration = Duration::from_millis(10);
 
 /// Task row stored in `<git-common-dir>/workctl.db`.
 #[derive(Debug, Clone)]
@@ -72,35 +96,175 @@ pub fn now_epoch_secs() -> Result<i64> {
     i64::try_from(dur.as_secs()).context("epoch timestamp overflowed i64")
 }
 
+/// Returns the format number of a ledger. 0 means that it is new, or older than the number.
+fn ledger_format(conn: &Connection) -> Result<i64> {
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
+        .context("the ledger's format number cannot be read")
+}
+
+/// Refuses a ledger that a newer version wrote. This version would miss the rules behind columns
+/// that it does not know.
+// @spec WCTL-VER-002
+pub fn check_format(conn: &Connection) -> Result<()> {
+    let found = ledger_format(conn)?;
+    ensure!(
+        found <= LEDGER_FORMAT,
+        "this repository's ledger has format {found}, but this copy of workctl supports format {LEDGER_FORMAT} at most; run `workctl update`"
+    );
+    Ok(())
+}
+
 /// Opens `<git-common-dir>/workctl.db` configured for WAL concurrency.
+///
+/// Nothing is written before the format is known, not even the journal mode. SQLite also copies the
+/// log into the ledger when the last connection closes, so that waits until the ledger is accepted.
+// @spec WCTL-VER-002
 pub fn open_db(git_common_dir: &Path) -> Result<Connection> {
     let db_path = git_common_dir.join("workctl.db");
     let conn = Connection::open(&db_path)
-        .with_context(|| format!("failed to open {}", db_path.display()))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA busy_timeout = 5000;
-         PRAGMA foreign_keys = ON;",
-    )
-    .context("failed to configure SQLite WAL pragmas")?;
+        .with_context(|| format!("failed to open {}", show_path(&db_path)))?;
+    // Before anything else, so that the first upgrade of an older ledger waits as long as any other
+    // change.
+    conn.busy_timeout(WRITE_WAIT)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    check_format(&conn)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    use_wal(&conn, WRITE_WAIT).context("failed to switch the ledger to WAL mode")?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(conn)
 }
 
-/// Opens `<git-common-dir>/workctl.db` in strictly read-only mode if it already exists.
-// @spec WCTL-GC-001
+/// Switches a new ledger to WAL mode and waits up to `wait` for others that do the same. Nothing
+/// happens if the ledger is in that mode already.
+///
+/// The busy timeout is not enough. For the switch, SQLite reads the ledger first and asks for the
+/// write lock while it still holds the read lock. If somebody else has the write lock then, two
+/// connections could wait for each other, so SQLite fails at once instead of waiting. A failed
+/// attempt gives up the read lock, so the other one can go on and it is safe to try again.
+// @spec WCTL-VER-004
+fn use_wal(conn: &Connection, wait: Duration) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        // SQLite does wait for some of the locks, but no attempt may do so beyond the end.
+        conn.busy_timeout(wait.saturating_sub(started.elapsed()))?;
+        match conn.execute_batch("PRAGMA journal_mode = WAL;") {
+            Ok(()) => break,
+            Err(error) if is_busy(&error) && started.elapsed() < wait => {
+                std::thread::sleep(SWITCH_PAUSE);
+            }
+            Err(error) => return Err(explain_wait(error, started)),
+        }
+    }
+    conn.busy_timeout(wait)?;
+    Ok(())
+}
+
+/// Starts a transaction that writes, and says in plain words if the wait for another one was too
+/// long.
+// @spec WCTL-INT-012
+pub fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
+    let started = Instant::now();
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| explain_wait(error, started))
+}
+
+/// Like [`begin`] for an upgrade, which runs before anything else can have started a transaction on
+/// this connection.
+fn begin_upgrade(conn: &Connection) -> Result<Transaction<'_>> {
+    let started = Instant::now();
+    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|error| explain_wait(error, started))
+}
+
+fn is_busy(error: &rusqlite::Error) -> bool {
+    error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+}
+
+/// Names the time that really passed since `started`, because SQLite can also refuse without
+/// waiting.
+// @spec WCTL-INT-012
+fn explain_wait(error: rusqlite::Error, started: Instant) -> anyhow::Error {
+    if !is_busy(&error) {
+        return error.into();
+    }
+    match started.elapsed().as_secs() {
+        0 => anyhow!("another workctl command is still writing to the ledger; try again"),
+        waited => anyhow!(
+            "another workctl command is still writing to the ledger after {waited}s, probably a publication that waits for Git; try again"
+        ),
+    }
+}
+
+/// Opens `<git-common-dir>/workctl.db` in strictly read-only mode if it already exists. An older
+/// ledger is read as it is.
+///
+/// A ledger without tables counts as none. Somebody is just creating it, or could not finish.
+// @spec WCTL-GC-001, WCTL-VER-002, WCTL-VER-003, WCTL-VER-004
 pub fn open_db_readonly(git_common_dir: &Path) -> Result<Option<Connection>> {
     let db_path = git_common_dir.join("workctl.db");
     if !db_path.exists() {
         return Ok(None);
     }
     let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("failed to open {} read-only", db_path.display()))?;
+        .with_context(|| format!("failed to open {} read-only", show_path(&db_path)))?;
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA query_only = ON;",
     )
     .context("failed to configure SQLite read-only pragmas")?;
-    Ok(Some(conn))
+    check_format(&conn).map_err(explain_interruption)?;
+    Ok(table_exists(&conn, "tasks")?.then_some(conn))
+}
+
+/// Names the way out if a command died during the first write to a new ledger. Its journal has to
+/// be rolled back first, and a connection that only reads cannot do that.
+// @spec WCTL-VER-004
+fn explain_interruption(error: anyhow::Error) -> anyhow::Error {
+    let unfinished = error
+        .downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error)
+        .is_some_and(|found| found.extended_code == SQLITE_READONLY_ROLLBACK);
+    if unfinished {
+        error.context("a command was interrupted while it was writing to the ledger; run `workctl init`, which repairs it")
+    } else {
+        error
+    }
+}
+
+/// Opens this clone's ledger for a command that may write, and creates or upgrades its tables.
+pub fn open_ledger() -> Result<Connection> {
+    let conn = open_db(&git_common_dir()?)?;
+    upgrade(&conn)?;
+    Ok(conn)
+}
+
+/// Brings a new or older ledger to this version's format, completely or not at all.
+///
+/// A column can be new without a new format number, so a ledger with the current number is looked at
+/// as well. That takes no write lock unless something is missing.
+// @spec WCTL-VER-003
+fn upgrade(conn: &Connection) -> Result<()> {
+    if ledger_format(conn)? == LEDGER_FORMAT {
+        return create_tables(conn);
+    }
+    let tx = begin_upgrade(conn)?;
+    // Another process may have upgraded the ledger while this one waited for the write lock.
+    check_format(&tx)?;
+    create_tables(&tx)?;
+    tx.pragma_update(None, "user_version", LEDGER_FORMAT)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn create_tables(conn: &Connection) -> Result<()> {
+    init_schema(conn)?;
+    integration::init_schema(conn)
+}
+
+/// Opens this clone's ledger for a command that only reads. The ledger must exist.
+pub fn read_ledger() -> Result<Connection> {
+    open_db_readonly(&git_common_dir()?)?
+        .context("task ledger is unavailable; initialize it with workctl init")
 }
 
 /// Returns true when the named SQLite table exists in `conn`.
@@ -113,34 +277,6 @@ pub fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
         )
         .optional()?;
     Ok(found.is_some())
-}
-
-/// Appends an auditable `worktree_gc` event inside a `BEGIN IMMEDIATE` transaction.
-// @spec WCTL-GC-003
-pub fn record_worktree_gc_event(
-    conn: &mut Connection,
-    task_id: &str,
-    fence_token: i64,
-    worktree_path: &Path,
-    branch: &str,
-) -> Result<()> {
-    let now = now_epoch_secs()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    append_event(
-        &tx,
-        task_id,
-        "worktree_gc",
-        None,
-        Some(fence_token),
-        &serde_json::json!({
-            "worktree_path": worktree_path.to_string_lossy(),
-            "branch": branch,
-        })
-        .to_string(),
-        now,
-    )?;
-    tx.commit()?;
-    Ok(())
 }
 
 /// Creates `tasks` and append-only `events` tables if absent.
@@ -188,22 +324,33 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     )
 }
 
-/// Upgrades a table written by an older version. Older binaries ignore the new columns.
-// @spec WCTL-LEASE-004, WCTL-CFG-006
+/// Upgrades a table written by an older version, in the caller's transaction if there is one.
+// @spec WCTL-LEASE-004, WCTL-CFG-006, WCTL-VER-003
 pub fn add_missing_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     if missing_columns(conn, table, columns)?.is_empty() {
         return Ok(());
     }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    // Another process may have upgraded the ledger while this one waited for the write lock.
-    for (name, kind) in missing_columns(&tx, table, columns)? {
-        tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
+    if !conn.is_autocommit() {
+        return add_columns(conn, table, columns);
     }
+    let tx = begin_upgrade(conn)?;
+    check_format(&tx)?;
+    add_columns(&tx, table, columns)?;
     tx.commit()?;
     Ok(())
 }
 
-fn missing_columns<'a>(
+/// Adds what is still missing. Another process may have added it while this one waited for the
+/// write lock.
+fn add_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    for (name, kind) in missing_columns(conn, table, columns)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {name} {kind}"))?;
+    }
+    Ok(())
+}
+
+/// Returns those of `columns` that `table` lacks. A table that does not exist lacks all of them.
+pub fn missing_columns<'a>(
     conn: &Connection,
     table: &str,
     columns: &[(&'a str, &'a str)],
@@ -223,13 +370,11 @@ fn missing_columns<'a>(
 // @spec WCTL-LEASE-006
 pub fn add_task(conn: &mut Connection, spec: &NewTaskSpec) -> Result<()> {
     validate_task_id(&spec.id).map_err(anyhow::Error::msg)?;
-    if spec.scope_paths.is_empty() {
-        bail!("task `{}` must declare at least one scope glob", spec.id);
-    }
+    check_scopes(&spec.id, &spec.scope_paths)?;
     let now = now_epoch_secs()?;
     let scopes_json = serde_json::to_string(&spec.scope_paths)?;
     let deps_json = serde_json::to_string(&spec.depends_on)?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let clash: Option<String> = tx
         .query_row(
             "SELECT id FROM tasks WHERE lower(id) = lower(?1) ORDER BY id <> ?1 LIMIT 1",
@@ -399,12 +544,7 @@ struct StoredRules {
 /// an earlier fence behind. Both had the built-in rules.
 // @spec WCTL-CFG-006
 fn claim_rules(conn: &Connection, task: &TaskRecord) -> Result<ClaimRules> {
-    let raw: Option<String> = conn.query_row(
-        "SELECT claim_rules FROM tasks WHERE id = ?1",
-        params![task.id],
-        |row| row.get(0),
-    )?;
-    let Some(raw) = raw else {
+    let Some(raw) = claim_column(conn, "claim_rules", &task.id)? else {
         return Ok(ClaimRules::builtin());
     };
     let stored: StoredRules = serde_json::from_str(&raw)
@@ -426,7 +566,7 @@ pub fn commit_grant(
     recheck: impl FnOnce(&TaskRecord, &[TaskRecord]) -> Result<Checkout>,
 ) -> Result<i64> {
     let id = &grant.lease.task_id;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
     let all = list_tasks(&tx)?;
     let task = all
@@ -531,7 +671,7 @@ pub fn last_holder(conn: &Connection, id: &str) -> Result<Option<String>> {
 
 /// Loads a claimed task and proves that the caller holds its current claim.
 // @spec WCTL-LEASE-004
-fn held_task(
+pub(super) fn held_task(
     conn: &Connection,
     action: &str,
     id: &str,
@@ -557,12 +697,34 @@ fn held_task(
 }
 
 fn check_identity(conn: &Connection, task: &TaskRecord, identity: &ClaimIdentity) -> Result<()> {
-    let stored: Option<String> = conn.query_row(
-        "SELECT claim_token FROM tasks WHERE id = ?1",
-        params![task.id],
-        |row| row.get(0),
-    )?;
+    let stored = claim_column(conn, "claim_token", &task.id)?;
     identity.check(task, stored.as_deref())
+}
+
+/// Reads what a claim stored in a column that an older ledger lacks. There, no claim stored it.
+/// `verify-write` can therefore check a commit without upgrading the ledger.
+// @spec WCTL-VER-003
+fn claim_column(conn: &Connection, column: &str, id: &str) -> Result<Option<String>> {
+    if !missing_columns(conn, "tasks", &[(column, "TEXT")])?.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!("SELECT {column} FROM tasks WHERE id = ?1");
+    Ok(conn.query_row(&sql, params![id], |row| row.get(0))?)
+}
+
+/// Returns what stops the holder of an expired lease from going on, or nothing while the lease is
+/// live. Another task may have been claimed since it ran out, so only an answer from inside the
+/// transaction that acts on it counts.
+// @spec WCTL-LEASE-005, WCTL-HAND-003
+pub(super) fn blockers_since_expiry(
+    conn: &Connection,
+    task: &TaskRecord,
+    now: i64,
+) -> Result<Vec<ReadinessBlocker>> {
+    if is_active_task_claim(task, now) {
+        return Ok(Vec::new());
+    }
+    Ok(evaluate_in_ledger(conn, &task.id, None, now)?.blockers)
 }
 
 /// Extends a lease by the length it was claimed with, for the caller that holds it.
@@ -573,19 +735,15 @@ pub fn heartbeat_task(
     agent: &str,
     identity: &ClaimIdentity,
 ) -> Result<i64> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let now = now_epoch_secs()?;
     let task = held_task(&tx, "heartbeat", id, agent, identity)?;
     let expires_at = now + claim_rules(&tx, &task)?.lease_secs;
-    if !is_active_task_claim(&task, now) {
-        // Another task may have been claimed since this lease ran out.
-        let verdict = evaluate_in_ledger(&tx, id, None, now)?;
-        if let Some(blocker) = verdict.blockers.first() {
-            bail!(
-                "the lease on `{id}` expired and can no longer be renewed: {}",
-                format_blocker_line(blocker)
-            );
-        }
+    if let Some(blocker) = blockers_since_expiry(&tx, &task, now)?.first() {
+        bail!(
+            "the lease on `{id}` expired and can no longer be renewed: {}",
+            format_blocker_line(blocker)
+        );
     }
     tx.execute(
         "UPDATE tasks SET lease_expires_at = ?1, updated_at = ?2 WHERE id = ?3",
@@ -604,18 +762,15 @@ pub fn heartbeat_task(
     Ok(expires_at)
 }
 
-/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment.
+/// Verifies branch protection, the caller's claim, Hotspot rules, and scope containment of what is
+/// staged on a branch. Only reads the ledger.
 // @spec WCTL-LEASE-001, WCTL-LEASE-004, WCTL-SCOPE-002, WCTL-HOTSPOT-001, WCTL-CFG-004
-pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Result<usize> {
+pub fn verify_write(conn: &Connection, claim: Option<&str>) -> Result<usize> {
     let branch = current_branch()?;
-    if rules::target(Some(conn))?.protects(&branch) {
+    let target = rules::target(Some(conn))?;
+    if target.protects(&branch) {
         bail!(
             "direct commits or pushes to `{branch}` are forbidden; claim a task via `workctl claim <ID> --agent <name>`"
-        );
-    }
-    if branch == "HEAD" {
-        bail!(
-            "detached HEAD is not permitted for leased writes; work inside a claimed worktree branch"
         );
     }
 
@@ -624,24 +779,44 @@ pub fn verify_write(conn: &Connection, staged: bool, claim: Option<&str>) -> Res
     let raw_lease = read_text_file(&lease_path).with_context(|| {
         format!(
             "missing or unreadable {}; claim a task before committing",
-            lease_path.display()
+            show_path(&lease_path)
         )
     })?;
     let lease: WorktreeLease =
         serde_json::from_str(&raw_lease).context("invalid JSON in .worktree-lease.json")?;
 
-    let identity = ClaimIdentity::from_caller(claim)?;
-    let task = validate_active_lease(conn, &lease, &branch, &identity)?;
-    let files = changed_files(staged)?;
+    let task = validate_active_lease(conn, &lease, &branch, claim)?;
+    let mut files = staged_files()?;
+    if let Some(landed) = merged_from_target(&root, &target)? {
+        // Whatever is the same there was changed by others, reviewed and published.
+        let own: BTreeSet<String> = staged_against(&landed)?.into_iter().collect();
+        files.retain(|file| own.contains(file));
+    }
     validate_file_scopes(&task, &claim_rules(conn, &task)?, &files)?;
     Ok(files.len())
+}
+
+/// Returns the commit that is being merged if it has landed on the target branch.
+///
+/// A commit that this branch has already is not one that Git would merge. Somebody could name one to
+/// bring back old versions of files that are not theirs.
+// @spec WCTL-SCOPE-002
+fn merged_from_target(root: &Path, target: &rules::Target) -> Result<Option<String>> {
+    let Some(merged) = merge_head()? else {
+        return Ok(None);
+    };
+    let Some(tip) = rules::target_tip(root, target)? else {
+        return Ok(None);
+    };
+    let landed = is_ancestor(&merged, &tip)? && !is_ancestor(&merged, "HEAD")?;
+    Ok(landed.then_some(merged))
 }
 
 fn validate_active_lease(
     conn: &Connection,
     lease: &WorktreeLease,
     current_branch_name: &str,
-    identity: &ClaimIdentity,
+    claim: Option<&str>,
 ) -> Result<TaskRecord> {
     let now = now_epoch_secs()?;
     let task = fetch_task(conn, &lease.task_id)?.with_context(|| {
@@ -651,14 +826,11 @@ fn validate_active_lease(
         )
     })?;
 
+    // Nobody has an identity for such a task, so asking for one would hide the reason.
     if task.state != "claimed" {
-        bail!(
-            "task `{}` is in state `{}`, not `claimed`",
-            task.id,
-            task.state
-        );
+        bail!("{}", explain_unclaimed(&task)?);
     }
-    check_identity(conn, &task, identity)?;
+    check_identity(conn, &task, &ClaimIdentity::from_caller(claim)?)?;
     if task.agent.as_deref() != Some(lease.agent.as_str()) {
         bail!(
             "lease agent mismatch for `{}`: lease=`{}`, db=`{}`",
@@ -694,183 +866,53 @@ fn validate_active_lease(
     Ok(task)
 }
 
+/// Says why nobody may commit to the branch of a task that is not claimed, and what to do instead.
+// @spec WCTL-HOOK-002
+fn explain_unclaimed(task: &TaskRecord) -> Result<String> {
+    let id = &task.id;
+    let next = next_step(task);
+    let state = format!("task `{id}` is in state `{}`, not `claimed`", task.state);
+    if task.state != "in_review" {
+        return Ok(format!("{state}; {next}"));
+    }
+    // `git switch` refuses to leave a merge, and `git checkout` forgets it.
+    let detach = if merge_head()?.is_some() {
+        "`git update-ref --no-deref HEAD HEAD`, which keeps the merge in progress"
+    } else {
+        "`git switch --detach`, which keeps your staged changes"
+    };
+    Ok(format!(
+        "{state}, and a commit here would change what was submitted\nTo prepare a merge candidate, leave the branch with {detach}. Commit there, then pin the result with `workctl integrate claim {id} --agent <NAME> --candidate HEAD`.\nTo change the submission itself, {next}."
+    ))
+}
+
+/// How somebody gets to work on a task that nobody holds.
+#[must_use]
+pub fn next_step(task: &TaskRecord) -> String {
+    let id = &task.id;
+    match task.state.as_str() {
+        "ready" => format!("claim it with `workctl claim {id} --agent <NAME>`"),
+        "done" => "add a new task for more work".to_owned(),
+        _ => format!("run `workctl reopen {id}` and claim the task again"),
+    }
+}
+
 fn validate_file_scopes(task: &TaskRecord, rules: &ClaimRules, files: &[String]) -> Result<()> {
-    let mut violations = Vec::new();
-    for file in files {
-        if rules.protects(file) && !task.allow_hotspot {
-            violations.push(format!(
-                "hotspot file `{file}` blocked (task `{}` does not have allow_hotspot)",
-                task.id
-            ));
-        }
-        if !is_in_scope(file, &task.scope_paths) {
-            violations.push(format!(
-                "out-of-scope file `{file}` (allowed: {})",
-                task.scope_paths.join(", ")
-            ));
-        }
+    let found = violations(task, rules, files);
+    if found.is_empty() {
+        return Ok(());
     }
-    if !violations.is_empty() {
-        bail!(
-            "verify-write failed with {} violation(s):\n  - {}",
-            violations.len(),
-            violations.join("\n  - ")
-        );
-    }
-    Ok(())
-}
-
-fn task_branch_oid(task: &TaskRecord) -> Result<String> {
-    let branch = task
-        .branch
-        .as_deref()
-        .context("task has no submitted branch")?;
-    crate::integration_git::resolve(&format!("refs/heads/{branch}"))
-}
-
-fn submission_pin(conn: &Connection, task: &TaskRecord) -> Result<Option<String>> {
-    Ok(conn.query_row(
-        "SELECT json_extract(payload, '$.submitted_oid') FROM events
-         WHERE task_id=?1 AND fence_token=?2 AND event_type IN ('task_finished','task_submission_pinned')
-           AND json_type(payload, '$.submitted_oid')='text'
-         ORDER BY id LIMIT 1",
-        params![task.id, task.fence_token],
-        |row| row.get(0),
-    ).optional()?)
-}
-
-fn check_submission_tip(conn: &Connection, task: &TaskRecord, observed: &str) -> Result<()> {
-    let pinned = submission_pin(conn, task)?.with_context(|| {
-        format!(
-            "no submission pin for task {} at fence {}; retry review",
-            task.id, task.fence_token
-        )
-    })?;
-    if pinned != observed {
-        bail!(
-            "submitted task {} moved: expected {pinned}, found {observed}; reopen and finish the revision",
-            task.id
-        );
-    }
-    Ok(())
-}
-
-/// Returns the submitted branch tip after checking the immutable receipt at this task fence.
-// @spec WCTL-INT-001, WCTL-INT-004
-pub(super) fn reviewed_source(conn: &Connection, task: &TaskRecord) -> Result<String> {
-    let observed = task_branch_oid(task)?;
-    check_submission_tip(conn, task, &observed)?;
-    Ok(observed)
-}
-
-/// Migrates one legacy submission before the review transaction so a later failure cannot
-/// roll back its first observation. The normal finish path already supplies this receipt.
-// @spec WCTL-INT-001, WCTL-INT-004
-pub(super) fn pin_legacy_submission(conn: &mut Connection, id: &str) -> Result<()> {
-    observe_legacy_submission(conn, id, task_branch_oid)
-}
-
-fn observe_legacy_submission(
-    conn: &mut Connection,
-    id: &str,
-    current_tip: impl FnOnce(&TaskRecord) -> Result<String>,
-) -> Result<()> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = fetch_task(&tx, id)?.with_context(|| format!("unknown task {id}"))?;
-    if task.state == "in_review" && submission_pin(&tx, &task)?.is_none() {
-        // A preexisting reviewer may already have observed a tip before the branch moved.
-        // integration_claimed records the task fence in its payload and the review fence in its column.
-        let prior: Option<String> = tx.query_row(
-            "SELECT json_extract(payload,'$.source_oid') FROM events
-             WHERE task_id=?1 AND event_type='integration_claimed'
-               AND json_extract(payload,'$.task_fence')=?2 AND json_extract(payload,'$.source_branch')=?3
-               AND json_type(payload,'$.source_oid')='text'
-             ORDER BY id LIMIT 1",
-            params![id, task.fence_token, task.branch],
-            |row| row.get(0),
-        ).optional()?;
-        let oid = match prior {
-            Some(previous) => previous,
-            None => current_tip(&task)?,
-        };
-        append_event(
-            &tx,
-            id,
-            "task_submission_pinned",
-            None,
-            Some(task.fence_token),
-            &serde_json::json!({"source_branch":task.branch,"submitted_oid":oid}).to_string(),
-            now_epoch_secs()?,
-        )?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// Transitions a claimed task to `in_review`, pinning the submitted branch and commit.
-// @spec WCTL-INT-001, WCTL-INT-004, WCTL-LEASE-004
-pub fn finish_task(
-    conn: &mut Connection,
-    id: &str,
-    agent: &str,
-    identity: &ClaimIdentity,
-    summary: &str,
-) -> Result<()> {
-    let now = now_epoch_secs()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = held_task(&tx, "finish", id, agent, identity)?;
-    let submitted_oid = task_branch_oid(&task)?;
-    tx.execute(
-        "UPDATE tasks SET state = 'in_review', summary = ?1, claim_token = NULL, updated_at = ?2
-         WHERE id = ?3",
-        params![summary, now, id],
-    )?;
-    append_event(
-        &tx,
-        id,
-        "task_finished",
-        Some(agent),
-        Some(task.fence_token),
-        &serde_json::json!({ "summary": summary, "source_branch": task.branch, "submitted_oid": submitted_oid }).to_string(),
-        now,
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Transitions an `in_review` or `blocked` task back to `ready` for a sanctioned re-claim.
-// @spec WCTL-LEASE-003
-pub fn reopen_task(conn: &mut Connection, id: &str, reason: &str) -> Result<()> {
-    let now = now_epoch_secs()?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let task = fetch_task(&tx, id)?.with_context(|| format!("task `{id}` not found"))?;
-    if task.state != "in_review" && task.state != "blocked" {
-        bail!(
-            "cannot reopen `{id}`: expected state=`in_review` or `blocked`, found state=`{}`",
-            task.state
-        );
-    }
-    tx.execute(
-        "UPDATE tasks
-         SET state = 'ready', agent = NULL, lease_expires_at = NULL, updated_at = ?1
-         WHERE id = ?2",
-        params![now, id],
-    )?;
-    append_event(
-        &tx,
-        id,
-        "task_reopened",
-        task.agent.as_deref(),
-        Some(task.fence_token),
-        &serde_json::json!({
-            "previous_state": task.state,
-            "reason": reason,
-        })
-        .to_string(),
-        now,
-    )?;
-    tx.commit()?;
-    Ok(())
+    let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
+    let hint = if merge_head()?.is_some() {
+        "\nThis commit completes a merge, and only files that are exactly as on the target branch are left out of the check. Take the target's version of a file that is not yours, or use `git merge --abort` if you merged another branch, whose work has to land on the target first."
+    } else {
+        ""
+    };
+    bail!(
+        "verify-write failed with {} violation(s):\n  - {}{hint}",
+        lines.len(),
+        lines.join("\n  - ")
+    );
 }
 
 pub(super) fn fetch_task(conn: &Connection, id: &str) -> Result<Option<TaskRecord>> {
@@ -913,6 +955,11 @@ fn decode_task_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
     })
 }
 
+/// Appends to the history in the transaction of the change that it describes.
+///
+/// A command can run for a long time after it opened the ledger, such as a verification. If a newer
+/// version upgraded the ledger meanwhile, this fails and the transaction changes nothing.
+// @spec WCTL-VER-002
 pub(super) fn append_event(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -922,6 +969,7 @@ pub(super) fn append_event(
     payload: &str,
     now: i64,
 ) -> Result<()> {
+    check_format(tx)?;
     tx.execute(
         "INSERT INTO events (task_id, event_type, agent, fence_token, payload, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -934,215 +982,164 @@ pub(super) fn append_event(
 mod tests {
     use super::*;
 
-    fn open_test_db() -> Result<Connection> {
+    fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+        let names = stmt.query_map([table], |row| row.get(0))?;
+        Ok(names.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // @spec WCTL-VER-003
+    #[test]
+    fn an_upgrade_that_fails_leaves_the_old_ledger() -> Result<()> {
         let conn = Connection::open_in_memory()?;
-        init_schema(&conn)?;
-        Ok(conn)
-    }
-
-    fn claim_task_in_db(
-        conn: &mut Connection,
-        id: &str,
-        agent: &str,
-        branch: &str,
-        worktree: &str,
-    ) -> Result<(WorktreeLease, i64)> {
-        let previous = fetch_task(conn, id)?.context("missing test task")?;
-        let lease = WorktreeLease {
-            task_id: id.to_owned(),
-            agent: agent.to_owned(),
-            fence_token: previous.fence_token + 1,
-            branch: branch.to_owned(),
-        };
-        let identity = ClaimIdentity::issue(conn, lease.fence_token)?;
-        let grant = Grant {
-            lease: &lease,
-            identity: &identity,
-            worktree,
-            previous: &previous,
-            event: "task_claimed",
-            rules: &ClaimRules::builtin(),
-            detail: serde_json::json!({}),
-        };
-        let expires_at = commit_grant(conn, grant, |_, _| Ok(Checkout::absent(branch)))?;
-        Ok((lease, expires_at))
-    }
-
-    fn seed_task(conn: &mut Connection, id: &str) -> Result<()> {
-        add_task(
-            conn,
-            &NewTaskSpec {
-                id: id.to_owned(),
-                segment: "video".to_owned(),
-                title: "Test task".to_owned(),
-                scope_paths: vec![
-                    "docs/intent/video/**".to_owned(),
-                    "crates/video/**".to_owned(),
-                ],
-                depends_on: Vec::new(),
-                allow_hotspot: false,
-            },
-        )
-    }
-
-    // @spec WCTL-LEASE-003
-    #[test]
-    fn reopen_transitions_in_review_and_blocked_to_ready_preserving_fence_and_worktree()
-    -> Result<()> {
-        let mut conn = open_test_db()?;
-        seed_task(&mut conn, "T-006")?;
-
-        let (lease, _) = claim_task_in_db(
-            &mut conn,
-            "T-006",
-            "video-dev",
-            "task/t-006",
-            "C:/demo/work/wt-t-006",
+        create_tables(&conn)?;
+        // The review table cannot be upgraded, because a view has its name.
+        conn.execute_batch(
+            "ALTER TABLE tasks DROP COLUMN claim_rules;
+             DROP TABLE integration_leases;
+             CREATE VIEW integration_leases AS SELECT id AS task_id FROM tasks;",
         )?;
-        assert_eq!(lease.fence_token, 1);
+        assert!(upgrade(&conn).is_err());
+        assert!(!columns(&conn, "tasks")?.contains(&"claim_rules".to_owned()));
+        assert_eq!(ledger_format(&conn)?, 0);
 
-        conn.execute("UPDATE tasks SET state='in_review' WHERE id='T-006'", [])?;
-        reopen_task(
-            &mut conn,
-            "T-006",
-            "fix 1-line LLD mismatch from verifier-2",
-        )?;
-
-        let (task, events) = get_task_context(&conn, "T-006")?;
-        assert_eq!(task.state, "ready");
-        assert_eq!(task.agent, None);
-        assert_eq!(task.lease_expires_at, None);
-        assert_eq!(task.fence_token, 1);
-        assert_eq!(task.branch.as_deref(), Some("task/t-006"));
-        assert_eq!(task.worktree_path.as_deref(), Some("C:/demo/work/wt-t-006"));
-
-        let reopen_event = events
-            .last()
-            .context("expected task_reopened event in audit log")?;
-        assert_eq!(reopen_event.event_type, "task_reopened");
-        assert_eq!(reopen_event.fence_token, Some(1));
-        assert!(reopen_event.payload.contains("in_review"));
-        assert!(
-            reopen_event
-                .payload
-                .contains("fix 1-line LLD mismatch from verifier-2")
-        );
-
-        // Re-claiming after reopen increments fence_token monotonically.
-        let (reclaimed, _) = claim_task_in_db(
-            &mut conn,
-            "T-006",
-            "video-dev",
-            "task/t-006",
-            "C:/demo/work/wt-t-006",
-        )?;
-        assert_eq!(reclaimed.fence_token, 2);
-
-        // Blocked tasks can also be reopened back to ready.
-        conn.execute("UPDATE tasks SET state = 'blocked' WHERE id = 'T-006'", [])?;
-        reopen_task(&mut conn, "T-006", "unblocked upstream")?;
-        let (unblocked, _) = get_task_context(&conn, "T-006")?;
-        assert_eq!(unblocked.state, "ready");
-        assert_eq!(unblocked.fence_token, 2);
+        conn.execute_batch("DROP VIEW integration_leases")?;
+        upgrade(&conn)?;
+        assert!(columns(&conn, "tasks")?.contains(&"claim_rules".to_owned()));
+        assert_eq!(ledger_format(&conn)?, LEDGER_FORMAT);
         Ok(())
     }
 
-    // @spec WCTL-INT-001, WCTL-INT-004
+    // @spec WCTL-VER-003
     #[test]
-    fn legacy_pin_survives_a_failed_review_and_a_new_fence_uses_its_own_pin() -> Result<()> {
-        let mut conn = open_test_db()?;
-        seed_task(&mut conn, "T-review")?;
-        conn.execute(
-            "UPDATE tasks SET state='in_review', fence_token=1, branch='task/review' WHERE id='T-review'",
-            [],
+    fn a_column_without_a_new_number_is_added_too() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        upgrade(&conn)?;
+        conn.execute_batch("ALTER TABLE integration_leases DROP COLUMN review_token")?;
+        upgrade(&conn)?;
+        assert!(columns(&conn, "integration_leases")?.contains(&"review_token".to_owned()));
+        Ok(())
+    }
+
+    // @spec WCTL-VER-003, WCTL-CFG-006
+    #[test]
+    fn a_claim_in_an_older_ledger_is_read_without_its_columns() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        create_tables(&conn)?;
+        conn.execute_batch(
+            "INSERT INTO tasks (id, segment, title, state, scope_paths, depends_on, agent, fence_token, created_at, updated_at)
+             VALUES ('T-1', 's', 't', 'claimed', '[]', '[]', 'a', 1, 1, 1);
+             ALTER TABLE tasks DROP COLUMN claim_token;
+             ALTER TABLE tasks DROP COLUMN claim_rules;",
         )?;
-        {
-            let tx = conn.transaction()?;
-            append_event(
-                &tx,
-                "T-review",
-                "task_finished",
-                Some("author"),
-                Some(1),
-                r#"{"summary":"legacy"}"#,
-                1,
-            )?;
-            tx.commit()?;
+        let task = fetch_task(&conn, "T-1")?.context("task")?;
+        assert_eq!(claim_rules(&conn, &task)?, ClaimRules::builtin());
+        let identity = ClaimIdentity::from_caller(Some("f1-00000000000000000000000000000000"))?;
+        let refused = check_identity(&conn, &task, &identity).map_err(|error| error.to_string());
+        assert!(refused.is_err_and(|why| why.contains("older version")));
+        Ok(())
+    }
+
+    // @spec WCTL-VER-002
+    #[test]
+    fn a_connection_from_before_an_upgrade_can_no_longer_write() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        upgrade(&conn)?;
+        let spec = |id: &str| NewTaskSpec {
+            id: id.to_owned(),
+            segment: "s".to_owned(),
+            title: "t".to_owned(),
+            scope_paths: vec!["a/**".to_owned()],
+            depends_on: Vec::new(),
+            allow_hotspot: false,
+        };
+        add_task(&mut conn, &spec("T-1"))?;
+        conn.pragma_update(None, "user_version", LEDGER_FORMAT + 1)?;
+        assert!(add_task(&mut conn, &spec("T-2")).is_err());
+        assert!(fetch_task(&conn, "T-2")?.is_none());
+        assert!(upgrade(&conn).is_err());
+        assert_eq!(ledger_format(&conn)?, LEDGER_FORMAT + 1);
+        Ok(())
+    }
+
+    /// The first of two connections has the write lock of a ledger that is not in WAL mode yet, as
+    /// while it is being created.
+    // @spec WCTL-VER-004, WCTL-INT-012
+    #[test]
+    fn the_switch_to_wal_waits_as_long_as_it_says_and_can_be_repeated() -> Result<()> {
+        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("workctl-switch-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let outcome = switch_while_locked(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        outcome
+    }
+
+    fn switch_while_locked(dir: &Path) -> Result<()> {
+        let path = dir.join("workctl.db");
+        let creating = Connection::open(&path)?;
+        creating.execute_batch("BEGIN IMMEDIATE")?;
+        for (wait, claimed) in [(Duration::ZERO, None), (Duration::from_secs(1), Some(1))] {
+            let waiting = Connection::open(&path)?;
+            let started = Instant::now();
+            let refused = use_wal(&waiting, wait).err().context("the lock is held")?;
+            assert!(started.elapsed() >= wait);
+            // The machine may be slow, so the time can be longer than the wait but never shorter.
+            let text = refused.to_string();
+            let named = text
+                .split_once("ledger after ")
+                .and_then(|(_, rest)| rest.split_once("s,"))
+                .map(|(seconds, _)| seconds.parse::<u64>())
+                .transpose()?;
+            assert!(text.contains("still writing"), "{text}");
+            assert!(named >= claimed, "{text}");
+            assert!(named.unwrap_or(0) <= started.elapsed().as_secs(), "{text}");
         }
-        observe_legacy_submission(&mut conn, "T-review", |_| Ok("first".into()))?;
-        let task = fetch_task(&conn, "T-review")?.context("missing test task")?;
-        assert!(check_submission_tip(&conn, &task, "changed").is_err());
-        observe_legacy_submission(&mut conn, "T-review", |_| Ok("changed".into()))?;
-        check_submission_tip(&conn, &task, "first")?;
-
-        conn.execute("UPDATE tasks SET fence_token=2 WHERE id='T-review'", [])?;
-        let tx = conn.transaction()?;
-        append_event(
-            &tx,
-            "T-review",
-            "task_finished",
-            Some("author"),
-            Some(2),
-            r#"{"summary":"revised","submitted_oid":"second"}"#,
-            3,
-        )?;
-        tx.commit()?;
-        let revised = fetch_task(&conn, "T-review")?.context("missing revised test task")?;
-        assert!(check_submission_tip(&conn, &revised, "first").is_err());
-        check_submission_tip(&conn, &revised, "second")?;
+        creating.execute_batch("ROLLBACK")?;
+        let next = open_db(dir)?;
+        upgrade(&next)?;
+        let mode: String = next.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(
+            (mode.as_str(), ledger_format(&next)?),
+            ("wal", LEDGER_FORMAT)
+        );
         Ok(())
     }
 
-    // @spec WCTL-INT-001, WCTL-INT-004
+    /// The upgrade of an older ledger comes before any other change, so it needs the same patience.
+    // @spec WCTL-INT-012, WCTL-VER-003
     #[test]
-    fn legacy_migration_uses_the_existing_review_evidence_before_the_moving_branch() -> Result<()> {
-        let mut conn = open_test_db()?;
-        seed_task(&mut conn, "T-existing")?;
-        conn.execute(
-            "UPDATE tasks SET state='in_review', fence_token=2, branch='task/existing' WHERE id='T-existing'", [])?;
-        let tx = conn.transaction()?;
-        append_event(
-            &tx,
-            "T-existing",
-            "integration_claimed",
-            Some("reviewer"),
-            Some(4),
-            r#"{"task_fence":2,"source_branch":"task/existing","source_oid":"reviewed"}"#,
-            1,
-        )?;
-        tx.commit()?;
-        observe_legacy_submission(&mut conn, "T-existing", |_| Ok("moved".into()))?;
-        let task = fetch_task(&conn, "T-existing")?.context("missing test task")?;
-        check_submission_tip(&conn, &task, "reviewed")?;
-        assert!(check_submission_tip(&conn, &task, "moved").is_err());
+    fn a_ledger_that_stays_locked_is_explained_also_during_an_upgrade() -> Result<()> {
+        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("workctl-locked-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let outcome = refusals_while_locked(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let (wait_millis, refusals) = outcome?;
+        assert_eq!(u128::try_from(wait_millis)?, WRITE_WAIT.as_millis());
+        for refusal in refusals {
+            let refusal = refusal.context("two transactions held the write lock")?;
+            assert!(refusal.contains("still writing"), "{refusal}");
+        }
         Ok(())
     }
 
-    // @spec WCTL-LEASE-003
-    #[test]
-    fn reopen_rejects_done_claimed_ready_and_missing_tasks() -> Result<()> {
-        let mut conn = open_test_db()?;
-        seed_task(&mut conn, "T-900")?;
-
-        // Ready -> rejected
-        assert!(reopen_task(&mut conn, "T-900", "already ready").is_err());
-
-        // Claimed -> rejected
-        let _ = claim_task_in_db(
-            &mut conn,
-            "T-900",
-            "agent-a",
-            "task/t-900",
-            "C:/demo/work/wt-t-900",
-        )?;
-        assert!(reopen_task(&mut conn, "T-900", "currently claimed").is_err());
-
-        // Done -> rejected
-        conn.execute("UPDATE tasks SET state = 'done' WHERE id = 'T-900'", [])?;
-        assert!(reopen_task(&mut conn, "T-900", "already done").is_err());
-
-        // Missing -> rejected
-        assert!(reopen_task(&mut conn, "T-MISSING", "missing").is_err());
-        Ok(())
+    /// Returns how long a new connection waits, and how it explains that it waited too long.
+    fn refusals_while_locked(dir: &Path) -> Result<(i64, [Option<String>; 2])> {
+        let mut writer = open_db(dir)?;
+        let mut waiting = open_db(dir)?;
+        let wait = waiting.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        waiting.busy_timeout(Duration::ZERO)?;
+        let _held = begin(&mut writer)?;
+        let text = |error: anyhow::Error| error.to_string();
+        Ok((
+            wait,
+            [
+                begin(&mut waiting).err().map(text),
+                upgrade(&waiting).err().map(text),
+            ],
+        ))
     }
 }

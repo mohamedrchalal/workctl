@@ -1,17 +1,20 @@
 //! End-to-end CLI tests for checkout-isolated `CARGO_TARGET_DIR` enforcement in
 //! `workctl integrate verify` and `workctl exec-build`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/review.rs"]
+mod review;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -26,6 +29,7 @@ fn run_with_env(
 ) -> Result<Output> {
     let mut cmd = command::at(Some(dir), bin);
     cmd.args(args);
+    review::lend(&mut cmd, dir, args)?;
     for (key, value) in envs {
         match value {
             Some(val) => {
@@ -82,10 +86,7 @@ fn canonical_plain(path: &Path) -> Result<PathBuf> {
 }
 
 fn with_repo(test: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("workctl-target-iso-{}-{stamp}", std::process::id()));
-    fs::create_dir(&root)?;
+    let root = folder::create("workctl-target-iso")?;
     let repo = root.join("repo");
     fs::create_dir(&repo)?;
     ok(&repo, "git", &["init", "-b", "main"])?;

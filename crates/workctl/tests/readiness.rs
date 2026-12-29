@@ -1,16 +1,19 @@
 //! End-to-end CLI integration tests for authoritative read-only readiness explanations
 //! (`workctl ready`, `workctl explain`) and 1-to-1 parity with `workctl claim` and `workctl summary`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 use std::process::Output;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
@@ -19,7 +22,9 @@ use serde_json::Value;
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
+    let mut command = command::at(Some(dir), bin);
+    review::lend(&mut command, dir, args)?;
+    command
         .args(args)
         .output()
         .with_context(|| format!("launch {bin} {args:?}"))
@@ -52,10 +57,7 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
 }
 
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("workctl-readiness-{}-{stamp}", std::process::id()));
-    fs::create_dir(&root)?;
+    let root = folder::create("workctl-readiness")?;
     let repo = root.join("repo");
     fs::create_dir(&repo)?;
     ok(&repo, "git", &["init", "-b", "main"])?;
@@ -403,6 +405,47 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
                 .is_some_and(Vec::is_empty)
         );
         ok(repo, WORKCTL, &["claim", "T-WAIT", "--agent", "author-2"])?;
+        Ok(())
+    })
+}
+
+// @spec WCTL-READY-002, WCTL-SUM-001
+#[test]
+fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<()> {
+    temp_repo(true, |repo| {
+        ensure!(ok(repo, WORKCTL, &["ready"])?.trim() == "No ready tasks.");
+        add_task(repo, "T-REV", "rev.txt", "", false)?;
+        add_task(repo, "T-NEXT", "next.txt", "T-REV", false)?;
+        add_task(repo, "T-LAST", "last.txt", "T-NEXT", false)?;
+        ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
+        let wt = repo.with_file_name("wt-t-rev");
+        write_file(&wt, "rev.txt", "review commit\n")?;
+        ok(&wt, "git", &["add", "rev.txt"])?;
+        ok(&wt, "git", &["commit", "-m", "rev change"])?;
+        let blocked = "2 tasks in state ready are blocked. `workctl ready --all` says why.";
+        ensure!(ok(repo, WORKCTL, &["ready"])?.trim() == format!("No ready tasks.\n{blocked}"));
+
+        let claim = identity::of(repo, "T-REV")?;
+        let finish = ["finish", "T-REV", "--agent", "author", "--summary", "done"];
+        ok(repo, WORKCTL, &[&finish[..], &["--claim", &claim]].concat())?;
+        let waiting = "Waiting for a review: T-REV";
+        let shown = ok(repo, WORKCTL, &["ready"])?;
+        ensure!(
+            shown.trim() == format!("No ready tasks.\n{blocked}\n{waiting}"),
+            "{shown}"
+        );
+        let summary = ok(repo, WORKCTL, &["summary"])?;
+        ensure!(
+            summary.contains("review | T-REV | WAITING |")
+                && summary.contains("blocked | 2 of 2 ready cannot be claimed now"),
+            "{summary}"
+        );
+
+        // Somebody reviews it now.
+        let review = ["integrate", "claim", "T-REV", "--agent", "rita"];
+        ok(repo, WORKCTL, &review)?;
+        ensure!(!ok(repo, WORKCTL, &["ready"])?.contains("Waiting"));
+        ensure!(!ok(repo, WORKCTL, &["summary"])?.contains("WAITING"));
         Ok(())
     })
 }

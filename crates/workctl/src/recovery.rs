@@ -8,24 +8,50 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations, RepoLayout,
+    AMBIGUOUS_BRANCH, ChangeCounts, ChangedFile, Checkout, CheckoutStatus, Observations,
+    RepoLayout, UNREADABLE_BRANCH,
 };
 use crate::db::{
     TaskRecord, describe_stale_fence, evaluate_in_ledger, last_holder, list_tasks, now_epoch_secs,
+    open_ledger, read_ledger,
 };
 use crate::doctor::lease_file_standing;
-use crate::git::{git_common_dir, repo_root};
-use crate::lease::{ClaimOutcome, LeaseLock, Transfer, transfer};
+use crate::git::{git_common_dir, repo_root, show_path};
+use crate::lease::{ClaimOutcome, LeaseLock, SCHEMA_VERSION, Transfer, print_outcome, transfer};
+use crate::output::{self, say};
 use crate::readiness::{
     ReadinessBlocker, ReadinessStatus, TaskReadiness, evaluate_task, format_blocker_line,
     format_claim_rejection, in_read_snapshot, load_open_integration_leases,
 };
+use crate::rules::note_unlanded_file;
 
-/// Version of the JSON documents printed by `claim --json` and `recover --json`.
-pub const SCHEMA_VERSION: u32 = 1;
 /// Changed files listed in JSON before the list is cut short. Counts are always complete.
 const MAX_JSON_FILES: usize = 200;
 const MAX_TEXT_FILES: usize = 12;
+
+#[derive(Debug, clap::Args)]
+pub struct RecoverArgs {
+    /// Task ID to inspect or resume.
+    id: String,
+    /// Take over the inspected checkout in place. Nothing in it is reset, cleaned or committed.
+    #[arg(long, default_value_t = false, requires_all = ["agent", "fence", "state", "reason"])]
+    resume: bool,
+    /// New owner of the task.
+    #[arg(long, requires = "resume")]
+    agent: Option<String>,
+    /// Fence shown by the inspection.
+    #[arg(long, requires = "resume")]
+    fence: Option<i64>,
+    /// State digest shown by the inspection.
+    #[arg(long, requires = "resume")]
+    state: Option<String>,
+    /// Why the task is changing hands. Recorded in the task history.
+    #[arg(long, requires = "resume")]
+    reason: Option<String>,
+    /// Emit versioned machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
 
 /// Who held the task before, and until when.
 #[derive(Debug, Clone, Serialize)]
@@ -98,7 +124,7 @@ fn may_resume(verdict: &TaskReadiness, checkout: &Checkout) -> bool {
 }
 
 /// Inspects one task without changing the ledger, the index, the working tree or any ref.
-// @spec WCTL-REC-001, WCTL-REC-004
+// @spec WCTL-REC-001, WCTL-REC-004, WCTL-READY-005
 pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
     let now = now_epoch_secs()?;
     let (tasks, integrations, holder) = in_read_snapshot(conn, || {
@@ -110,7 +136,7 @@ pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
     })?;
     let task = find(&tasks, id)?;
     let layout = RepoLayout::discover(cwd, conn)?;
-    let checkout = layout.inspect(task, &tasks);
+    let checkout = layout.inspect_unlocked(task, &tasks);
     let observations = Observations::from([(id.to_owned(), checkout.clone())]);
     let verdict = evaluate_task(task, &tasks, &integrations, &observations, now);
     let resumable = may_resume(&verdict, &checkout);
@@ -175,6 +201,37 @@ fn report_checkout(layout: &RepoLayout, task: &TaskRecord, checkout: &Checkout) 
     }
 }
 
+/// Whether somebody has to repair a branch, for the reason `wanted`. That says nothing about the
+/// checkout.
+fn has_branch_problem(blockers: &[ReadinessBlocker], wanted: &str) -> bool {
+    blockers
+        .iter()
+        .any(|blocker| matches!(blocker, ReadinessBlocker::Recovery { code, .. } if code == wanted))
+}
+
+/// Advises on a branch that stands in the way. The advice for a checkout would not help there.
+// @spec WCTL-LEASE-007
+fn suggest_for_branch(id: &str, blockers: &[ReadinessBlocker]) -> Option<SuggestedAction> {
+    let (code, detail) = if has_branch_problem(blockers, AMBIGUOUS_BRANCH) {
+        (
+            "separate_branches",
+            "Follow the steps in the blocker, then inspect the task again.",
+        )
+    } else if has_branch_problem(blockers, UNREADABLE_BRANCH) {
+        (
+            "repair_branch",
+            "Git cannot read a branch, and the blocker says why. Inspect the task again, and repair the branch if that does not help. The checkout is not the reason.",
+        )
+    } else {
+        return None;
+    };
+    Some(SuggestedAction {
+        code,
+        detail: detail.to_owned(),
+        command: ["workctl", "recover", id].map(str::to_owned).to_vec(),
+    })
+}
+
 fn suggest(
     task: &TaskRecord,
     verdict: &TaskReadiness,
@@ -208,6 +265,47 @@ fn suggest(
                 "Repair the configuration, then inspect the task again. Nothing here was changed."
                     .to_owned(),
             command: argv(&["workctl", "config"]),
+        };
+    }
+    if let Some(action) = suggest_for_branch(id, &verdict.blockers) {
+        return action;
+    }
+    if let ([ReadinessBlocker::Recovery { .. }], Some(found)) =
+        (verdict.blockers.as_slice(), &checkout.unrecorded)
+    {
+        // The task's own checkout would go to the same place, and a renamed branch stays in it.
+        let place = checkout
+            .observed_path
+            .as_ref()
+            .map_or_else(String::new, |path| {
+                format!(
+                    " and move or remove its checkout at `{}`, which is in the way as well",
+                    show_path(path)
+                )
+            });
+        return SuggestedAction {
+            code: "adopt_branch",
+            detail: format!(
+                "Look at the commits on `{0}` first. If they belong to this task, claim it with them. If not, rename `{0}`{place}.",
+                found.branch
+            ),
+            command: argv(&[
+                "workctl",
+                "claim",
+                id,
+                "--agent",
+                "<AGENT>",
+                "--adopt-branch",
+            ]),
+        };
+    }
+    if checkout.status == CheckoutStatus::Dirty && checkout.unrecorded.is_some() {
+        return SuggestedAction {
+            code: "fix_checkout",
+            detail:
+                "Commit or remove the changes by hand, then inspect it again. Its branch also has commits that nobody has accepted, so workctl will not hand it over."
+                    .to_owned(),
+            command: Vec::new(),
         };
     }
     if checkout.status == CheckoutStatus::Unsafe
@@ -284,6 +382,8 @@ pub fn resume(conn: &mut Connection, request: ResumeRequest<'_>) -> Result<Claim
             root: checkout.verified_root()?,
             branch: &checkout.expected_branch,
             observed: &checkout,
+            adopted: &[],
+            warnings: verdict.warnings,
             event: "task_recovered",
             detail: serde_json::json!({
                 "previous_agent": previous_agent,
@@ -357,7 +457,11 @@ pub fn format_text(report: &Inspection) -> Result<String> {
         .head
         .as_deref()
         .map_or_else(|| "-".to_owned(), |oid| oid.chars().take(12).collect());
-    if checkout.status == CheckoutStatus::Absent {
+    let branch_only = [AMBIGUOUS_BRANCH, UNREADABLE_BRANCH]
+        .iter()
+        .any(|code| has_branch_problem(&report.blockers, code));
+    let none = checkout.observed_path.is_none() && branch_only;
+    if checkout.status == CheckoutStatus::Absent || none {
         writeln!(out, "  checkout:   none")?;
     } else {
         writeln!(
@@ -410,6 +514,37 @@ fn write_files(out: &mut String, files: &[ChangedFile], truncated: bool) -> Resu
     }
     if files.len() > MAX_TEXT_FILES || truncated {
         writeln!(out, "              and more; use --json for the list")?;
+    }
+    Ok(())
+}
+
+/// Runs `workctl recover`.
+// @spec WCTL-REC-001, WCTL-REC-003
+pub fn run(args: &RecoverArgs) -> Result<()> {
+    if let (true, Some(agent), Some(fence), Some(state), Some(reason)) = (
+        args.resume,
+        &args.agent,
+        args.fence,
+        &args.state,
+        &args.reason,
+    ) {
+        let request = ResumeRequest {
+            id: &args.id,
+            agent,
+            fence,
+            state,
+            reason,
+        };
+        let mut conn = open_ledger()?;
+        note_unlanded_file(&conn)?;
+        let outcome = resume(&mut conn, request)?;
+        return print_outcome("recovery", "Recovered", &outcome, args.json);
+    }
+    let report = inspect(&read_ledger()?, &repo_root()?, &args.id)?;
+    if args.json {
+        say!("{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        output::report(&format_text(&report)?)?;
     }
     Ok(())
 }

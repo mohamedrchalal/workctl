@@ -8,8 +8,33 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::db::table_exists;
+use crate::db::{read_ledger, table_exists};
+use crate::output;
 use crate::readiness::in_read_snapshot;
+
+#[derive(Debug, clap::Args)]
+pub struct TimelineArgs {
+    /// Show only the events of this task, like `--task`.
+    id: Option<String>,
+    /// Filter events to a specific task ID.
+    #[arg(long, conflicts_with = "id")]
+    task: Option<String>,
+    /// Filter events to a specific agent name.
+    #[arg(long)]
+    agent: Option<String>,
+    /// Filter events to a specific event type (e.g. `task_claimed`, `task_finished`).
+    #[arg(long)]
+    event: Option<String>,
+    /// Maximum number of most recent matching events to return (must be >= 1).
+    #[arg(long)]
+    limit: Option<usize>,
+    /// Include per-agent throughput and handoff statistics in text output.
+    #[arg(long, default_value_t = false)]
+    stats: bool,
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
 
 /// Filter criteria for querying the authoritative `events` table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -319,6 +344,29 @@ pub fn format_timeline_json(report: &TimelineReport) -> Result<String> {
         serde_json::to_string_pretty(report).context("failed to serialize timeline JSON")?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+/// Runs `workctl timeline`.
+// @spec WCTL-LOG-001
+// @spec WCTL-LOG-002
+// @spec WCTL-LOG-003
+pub fn run(args: &TimelineArgs) -> Result<()> {
+    let filter = TimelineFilter {
+        task_id: args.id.as_ref().or(args.task.as_ref()).cloned(),
+        agent: args.agent.clone(),
+        event_type: args.event.clone(),
+        limit: args.limit,
+    };
+    filter.validate()?;
+    let conn = read_ledger()?;
+    let report = query_timeline(&conn, &filter)?;
+    let rendered = if args.json {
+        format_timeline_json(&report)?
+    } else {
+        format_timeline_text(&report, args.stats)?
+    };
+    output::report(&rendered)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,11 +7,15 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 
 use crate::checkout::{Observations, observe};
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
+use crate::git::repo_root;
+use crate::output;
 use crate::readiness::{
-    OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
-    is_active_task_claim, load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, TaskReadiness, awaiting_review,
+    count_blocked_ready, evaluate_all, in_read_snapshot, is_active_task_claim,
+    load_open_integration_leases,
 };
+use crate::trust;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct StateCounts {
@@ -33,11 +37,20 @@ impl StateCounts {
     }
 }
 
+/// Runs `workctl summary`.
+pub fn run() -> Result<()> {
+    output::report(&render(&read_ledger()?, &repo_root()?)?)
+}
+
 /// Renders the compact multi-agent dashboard for the open queue.
-// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-REC-002
-pub fn render(conn: &Connection, cwd: &Path) -> Result<String> {
+// @spec WCTL-SUM-001, WCTL-READY-001, WCTL-READY-004, WCTL-REC-002, WCTL-TRUST-001
+fn render(conn: &Connection, cwd: &Path) -> Result<String> {
     let now = now_epoch_secs()?;
-    render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))
+    let mut out = render_with(conn, now, |tasks| observe(cwd, conn, tasks, now))?;
+    if let Some(problem) = trust::unapproved(conn, cwd) {
+        writeln!(out, "checks | {problem}")?;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -60,10 +73,50 @@ fn render_with(
     let queue = format_ready_queue(&evaluated);
     let recover = format_recovery(&evaluated);
     let mut out = assemble(&counts, &leases, &integrations, &queue, &recover)?;
+    for task in awaiting_review(&evaluated) {
+        writeln!(
+            out,
+            "review | {} | WAITING | segment={} | {}",
+            task.id, task.segment, task.title
+        )?;
+    }
+    let blocked = count_blocked_ready(&evaluated);
+    if blocked > 0 {
+        writeln!(
+            out,
+            "blocked | {blocked} of {} ready cannot be claimed now | workctl ready --all",
+            counts.ready
+        )?;
+    }
     if let Some(reason) = config_problem(&evaluated) {
         writeln!(out, "config | {reason}")?;
     }
+    for warning in format_warnings(&evaluated) {
+        writeln!(out, "warn | {warning}")?;
+    }
     Ok(out)
+}
+
+// @spec WCTL-SUM-001, WCTL-READY-004
+fn format_warnings(evaluated: &[TaskReadiness]) -> Vec<String> {
+    evaluated
+        .iter()
+        .flat_map(|eval| eval.warnings.iter().map(move |warning| (eval, warning)))
+        .map(|(eval, warning)| {
+            let ReadinessWarning::InReviewOverlap {
+                task_id, overlaps, ..
+            } = warning;
+            let pairs: Vec<String> = overlaps
+                .iter()
+                .map(|pair| format!("{} ~ {}", pair.task_scope, pair.conflicting_scope))
+                .collect();
+            format!(
+                "{} | in_review_overlap | task={task_id} | {}",
+                eval.id,
+                pairs.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// Returns why the configuration blocks new claims. Every affected task reports the same file.
@@ -508,6 +561,10 @@ integrate | T-10 | agent=cara | fence=7 | phase=checking | ttl=1800s
 queue | T-01 | READY | segment=workctl | Title T-01
 queue | T-03 | EXPIRED-RECLAIMABLE | segment=workctl | Title T-03
 recover | (none)
+review | T-08 | WAITING | segment=workctl | Title T-08
+review | T-11 | WAITING | segment=workctl | Title T-11
+review | T-14 | WAITING | segment=workctl | Title T-14
+blocked | 2 of 3 ready cannot be claimed now | workctl ready --all
 "
         );
         Ok(())
@@ -610,6 +667,11 @@ recover | (none)
         ] {
             insert_integration(conn, &seed)?;
         }
+        // The reviews are about these submissions, which have the first fence.
+        conn.execute(
+            "UPDATE tasks SET fence_token = 1 WHERE state = 'in_review'",
+            [],
+        )?;
         Ok(())
     }
 }

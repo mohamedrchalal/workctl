@@ -2,8 +2,10 @@
 //! Every test owns a disposable repository, ledger and set of worktrees.
 #![cfg(debug_assertions)] // The fixture clock and fault points exist only in debug builds.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/review.rs"]
+mod review;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -70,9 +72,8 @@ impl<'a> Call<'a> {
     fn run(self, args: &[&str]) -> Result<Output> {
         let mut cmd = command::at(Some(self.dir), WORKCTL);
         cmd.args(args)
-            .env("WORKCTL_FIXTURE_NOW", self.now.to_string())
-            .env_remove("WORKCTL_CLAIM")
-            .env_remove("WORKCTL_FIXTURE_FAULT");
+            .env("WORKCTL_FIXTURE_NOW", self.now.to_string());
+        review::lend(&mut cmd, self.dir, args)?;
         if let Some(claim) = self.claim {
             cmd.env("WORKCTL_CLAIM", claim);
         }
@@ -371,7 +372,7 @@ fn an_overlapping_claim_is_explained_and_unrelated_work_proceeds() -> Result<()>
     Ok(())
 }
 
-// @spec WCTL-LEASE-002, WCTL-READY-001
+// @spec WCTL-LEASE-002, WCTL-LEASE-008, WCTL-READY-001
 #[test]
 fn simultaneous_claims_on_overlapping_tasks_have_one_winner() -> Result<()> {
     let lab = Lab::new()?;
@@ -396,6 +397,13 @@ fn simultaneous_claims_on_overlapping_tasks_have_one_winner() -> Result<()> {
                 .join()
                 .map_err(|_| anyhow::anyhow!("thread failed"))??;
             won += usize::from(out.status.success());
+            // Another claim may win. Its half-made checkout must not get in the way.
+            let error = String::from_utf8_lossy(&out.stderr);
+            let expected = ["scope conflict", "is not claimable"];
+            ensure!(
+                out.status.success() || expected.iter().any(|part| error.contains(part)),
+                "{error}"
+            );
         }
         Ok(won)
     })?;
@@ -811,7 +819,7 @@ fn a_late_owner_and_a_late_transfer_both_respect_newer_overlapping_claims() -> R
     check_work_survived(&lab.tree("DEMO-1"))
 }
 
-// @spec WCTL-REC-005
+// @spec WCTL-REC-005, WCTL-DOC-005
 #[test]
 fn an_interrupted_transfer_keeps_the_previous_owner_and_the_same_command_finishes_it() -> Result<()>
 {
@@ -853,6 +861,15 @@ fn an_interrupted_transfer_keeps_the_previous_owner_and_the_same_command_finishe
         ensure!(
             mismatches.is_empty() == (lease_file == "current"),
             "{fault}"
+        );
+        // While somebody holds the lock, the transfer may still be running.
+        let lock = fs::File::open(lab.repo.join(".git/workctl-lease.lock"))?;
+        lock.lock()?;
+        let doctor = lab.at(LATER).json(&["doctor", "--json"])?;
+        lock.unlock()?;
+        ensure!(
+            doctor["leases"]["lease_file_mismatches"] == serde_json::json!([]),
+            "{fault}: {doctor:#}"
         );
         // Neither side can write while the ledger and lease file disagree.
         if lease_file == "ahead" {
@@ -1305,6 +1322,102 @@ fn clean_expired_work_keeps_its_ordinary_route_and_its_commits() -> Result<()> {
     Ok(())
 }
 
+/// The first commit conflicted and was resolved. Git still has a list of what comes next, and no
+/// file shows that.
+// @spec WCTL-REC-001, WCTL-REC-002
+#[test]
+fn a_paused_sequence_needs_recovery() -> Result<()> {
+    for operation in ["cherry-pick", "revert"] {
+        let lab = Lab::new()?;
+        lab.add("DEMO-1", "demo/**")?;
+        lab.claim("DEMO-1", "agent-a", T0)?;
+        let tree = lab.tree("DEMO-1");
+        let commit = |name: &str, text: &str| -> Result<String> {
+            write(&tree.join(name), text.as_bytes())?;
+            git(&tree, &["add", "demo"])?;
+            git(&tree, &["commit", "-qm", name])?;
+            git(&tree, &["rev-parse", "HEAD"])
+        };
+        git(&tree, &["switch", "-qc", "side"])?;
+        let second = commit("demo/second.txt", "second\n")?;
+        let greeting = commit("demo/greeting.txt", "theirs\n")?;
+        if operation == "cherry-pick" {
+            git(&tree, &["switch", "-q", "task/demo-1"])?;
+        } else {
+            git(&tree, &["switch", "-qC", "task/demo-1"])?;
+        }
+        commit("demo/greeting.txt", "ours\n")?;
+        let out = command::at(Some(&tree), "git")
+            .args([operation, &greeting, &second])
+            .output()?;
+        ensure!(!out.status.success(), "{out:?}");
+        commit("demo/greeting.txt", "both\n")?;
+
+        let doc = lab.inspect("DEMO-1")?;
+        ensure!(doc["checkout"]["operation"] == operation, "{doc:#}");
+        ensure!(
+            doc["blockers"][0]["code"] == "operation_in_progress" && doc["resumable"] == true,
+            "{doc:#}"
+        );
+        let error = lab
+            .at(LATER)
+            .refused(&["claim", "DEMO-1", "--agent", "agent-b"])?;
+        ensure!(
+            error.contains(&format!("a {operation} in progress")),
+            "{error}"
+        );
+        let report = lab.at(LATER).ok(&["doctor"])?;
+        ensure!(report.contains("lease_recovery_required"), "{report}");
+    }
+    Ok(())
+}
+
+/// Git keeps both in the same folder, and `git rebase --abort` does not end a `git am`.
+// @spec WCTL-REC-001, WCTL-REC-002
+#[test]
+fn stopped_patches_are_not_taken_for_a_rebase() -> Result<()> {
+    for operation in ["git am", "rebase"] {
+        let lab = Lab::new()?;
+        lab.add("DEMO-1", "demo/**")?;
+        lab.claim("DEMO-1", "agent-a", T0)?;
+        let tree = lab.tree("DEMO-1");
+        let commit = |text: &str| -> Result<String> {
+            write(&tree.join("demo/greeting.txt"), text.as_bytes())?;
+            git(&tree, &["add", "demo"])?;
+            git(&tree, &["commit", "-qm", text])
+        };
+        git(&tree, &["switch", "-qc", "side"])?;
+        commit("theirs")?;
+        let patches = lab.root.join("patches").to_string_lossy().into_owned();
+        let patch = git(&tree, &["format-patch", "-1", "-o", &patches])?;
+        git(&tree, &["switch", "-q", "task/demo-1"])?;
+        commit("ours")?;
+        let args = if operation == "rebase" {
+            ["rebase", "--apply", "side"]
+        } else {
+            ["am", "--quiet", &patch]
+        };
+        let run = |args: &[&str]| command::at(Some(&tree), "git").args(args).output();
+        let out = run(&args)?;
+        ensure!(!out.status.success(), "{out:?}");
+
+        let doc = lab.inspect("DEMO-1")?;
+        ensure!(doc["checkout"]["operation"] == operation, "{doc:#}");
+        if operation == "git am" {
+            let error = lab
+                .at(LATER)
+                .refused(&["claim", "DEMO-1", "--agent", "agent-b"])?;
+            ensure!(error.contains("a git am in progress"), "{error}");
+            let refused = run(&["rebase", "--abort"])?;
+            ensure!(!refused.status.success(), "{refused:?}");
+        }
+        let name = operation.trim_start_matches("git ");
+        git(&tree, &[name, "--abort"])?;
+        ensure!(lab.inspect("DEMO-1")?["checkout"]["operation"].is_null());
+    }
+    Ok(())
+}
+
 // @spec WCTL-REC-002
 #[test]
 fn reopened_work_with_leftovers_and_a_merge_in_progress_also_need_recovery() -> Result<()> {
@@ -1312,6 +1425,9 @@ fn reopened_work_with_leftovers_and_a_merge_in_progress_also_need_recovery() -> 
     lab.add("DEMO-1", "demo/**")?;
     let identity = lab.claim("DEMO-1", "agent-a", T0)?;
     let tree = lab.tree("DEMO-1");
+    write(&tree.join("demo/committed.txt"), b"submitted")?;
+    git(&tree, &["add", "demo"])?;
+    git(&tree, &["commit", "-qm", "first attempt"])?;
     lab.at(T0 + 1).claim(&identity).ok(&[
         "finish",
         "DEMO-1",
@@ -1488,6 +1604,13 @@ fn a_write_check_sees_both_sides_of_a_rename_type_changes_and_unusual_names() ->
     git(&tree, &["mv", "other/notes.txt", "demo/notes.txt"])?;
     let error = check.refused(&["verify-write"])?;
     ensure!(error.contains("other/notes.txt"), "{error}");
+    git(&tree, &["reset", "-q", "--hard"])?;
+
+    // A space in front makes it another folder.
+    write(&tree.join(" demo/notes.txt"), b"elsewhere")?;
+    git(&tree, &["add", " demo"])?;
+    let error = check.refused(&["verify-write"])?;
+    ensure!(error.contains("` demo/notes.txt`"), "{error}");
     git(&tree, &["reset", "-q", "--hard"])?;
 
     write(&tree.join("demo/caf\u{e9} menu.txt"), b"ok")?;

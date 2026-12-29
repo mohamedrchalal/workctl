@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.0"
+  JUST_VERSION: "1.59.0"
+
+jobs:
+  test:
+    name: Test on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and just
+        id: install
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_VERSION"
+          cargo install just --locked --version "$JUST_VERSION"
+      # Each check also runs after another one has failed, so that one run shows every fault.
+      - run: cargo fmt --check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo test --locked --no-fail-fast
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo test --locked --release --no-fail-fast
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo run --locked -- spec-check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo run --locked -- config --check
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      - run: cargo run --locked --example recovery_demo
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}

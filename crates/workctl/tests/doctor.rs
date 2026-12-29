@@ -1,6 +1,6 @@
 //! End-to-end CLI integration tests for read-only `workctl doctor [--json] [--strict]`.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
 #[path = "support/identity.rs"]
 mod identity;
@@ -248,6 +248,18 @@ fn detects_prunable_done_dirty_and_missing_active_worktrees() -> Result<()> {
         ensure!(warn_json["error_count"] == 0);
         ensure!(warn_json["warning_count"] == 2, "got:\n{warn_json}");
         ensure!(warn_json["worktrees"]["prunable_done_worktrees"][0]["task_id"] == "T-DONE");
+        // The command that is suggested only reports until it gets this option.
+        ensure!(
+            warn_json["findings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|finding| finding["code"] == "worktree_prunable_done"
+                    && finding["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("--apply"))),
+            "got:\n{warn_json}"
+        );
         ensure!(warn_json["worktrees"]["dirty_worktrees"][0]["task_id"] == "T-DIRTY");
 
         // Now remove an active claimed worktree from disk -> error & strict exit non-zero.
@@ -382,6 +394,30 @@ fn detects_expired_claimed_leases_unintegrated_reviews_and_expired_integrations(
     })
 }
 
+/// Every finished task waits for a while, so that is nothing to warn about.
+// @spec WCTL-DOC-002, WCTL-DOC-003
+#[test]
+fn a_task_that_only_waits_for_a_review_is_listed_without_a_warning() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-1", "t-1.txt", "")?;
+        ok(repo, WORKCTL, &["claim", "T-1", "--agent", "author"])?;
+        commit_task_file(&repo.with_file_name("wt-t-1"), "T-1", "rev\n")?;
+        let claim = identity::of(repo, "T-1")?;
+        let finish = ["finish", "T-1", "--agent", "author", "--summary", "done"];
+        ok(repo, WORKCTL, &[&finish[..], &["--claim", &claim]].concat())?;
+
+        let json = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json", "--strict"])?)?;
+        ensure!(json["schema_version"] == 2, "{json:#}");
+        ensure!(
+            json["healthy"] == true && json["warning_count"] == 0,
+            "{json:#}"
+        );
+        let waiting = &json["leases"]["unintegrated_in_review_tasks"];
+        ensure!(waiting[0]["task_id"] == "T-1", "{json:#}");
+        Ok(())
+    })
+}
+
 // @spec WCTL-DOC-001
 #[test]
 fn doctor_is_strictly_read_only_preserving_db_mtime_contents_and_missing_db() -> Result<()> {
@@ -449,6 +485,127 @@ fn doctor_is_strictly_read_only_preserving_db_mtime_contents_and_missing_db() ->
             table_count == 0,
             "doctor must not migrate missing integration_leases table"
         );
+        Ok(())
+    })
+}
+
+/// Git keeps a new checkout locked until its files are there, and writes the index last. A claim holds
+/// the lease lock meanwhile. Without one, only looking again shows whether anybody is still at it.
+// @spec WCTL-DOC-005
+#[test]
+fn a_checkout_without_an_index_is_not_called_changed() -> Result<()> {
+    temp_repo(true, |repo| {
+        let tree = repo.with_file_name("by-hand");
+        let place = tree.to_string_lossy();
+        let add = ["worktree", "add", "-b", "by-hand", "--no-checkout", &place];
+        ok(repo, "git", &add)?;
+        write_file(repo, ".git/worktrees/by-hand/locked", "initializing\n")?;
+
+        let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+        ensure!(seen["worktrees"]["dirty_worktrees"] == serde_json::json!([]));
+        let reason = seen["worktrees"]["unreadable_worktrees"][0]["reason"]
+            .as_str()
+            .with_context(|| format!("{seen:#}"))?;
+        ensure!(
+            reason.contains("look again") && reason.contains("--no-checkout"),
+            "{reason}"
+        );
+
+        let lock = File::open(repo.join(".git/workctl-lease.lock"))?;
+        lock.lock()?;
+        let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+        lock.unlock()?;
+        ensure!(
+            seen["worktrees"]["unreadable_worktrees"] == serde_json::json!([]),
+            "{seen:#}"
+        );
+
+        // Somebody can lock a complete checkout too. Then its changes are real.
+        ok(&tree, "git", &["reset", "--hard"])?;
+        write_file(&tree, "base.txt", "changed\n")?;
+        let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+        ensure!(
+            seen["worktrees"]["dirty_worktrees"][0]["branch"] == "by-hand",
+            "{seen:#}"
+        );
+        Ok(())
+    })
+}
+
+/// A checkout can disappear after `doctor` has looked into it. Here it does so while Git looks into the
+/// next one: Git asks a filter there whether a file with a new time has changed.
+// @spec WCTL-DOC-005
+#[test]
+fn a_checkout_that_disappears_while_doctor_looks_is_left_out() -> Result<()> {
+    temp_repo(true, |repo| {
+        let root = repo.parent().context("no parent")?;
+        for name in ["a-leaving", "b-staying"] {
+            let place = root.join(name).to_string_lossy().into_owned();
+            ok(repo, "git", &["worktree", "add", "-b", name, &place])?;
+        }
+        let leaving = root.join("a-leaving");
+        let staying = root.join("b-staying");
+        commit_task_file(&staying, "T-1", "same\n")?;
+        write_file(&leaving, "new.txt", "new\n")?;
+        let dirty = || -> Result<Value> {
+            let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+            ensure!(
+                seen["worktrees"]["unreadable_worktrees"] == serde_json::json!([]),
+                "{seen:#}"
+            );
+            Ok(seen["worktrees"]["dirty_worktrees"].clone())
+        };
+        let before = dirty()?;
+        ensure!(before[0]["branch"] == "a-leaving", "{before:#}");
+
+        write_file(
+            root,
+            "leave.sh",
+            "cd \"$(dirname \"$0\")\" && [ -d a-leaving ] && mv a-leaving left\ncat\n",
+        )?;
+        let script = root.join("leave.sh").to_string_lossy().replace('\\', "/");
+        let clean = format!("sh '{script}'");
+        ok(repo, "git", &["config", "filter.leave.clean", &clean])?;
+        write_file(repo, ".git/info/attributes", "t-1.txt filter=leave\n")?;
+        let file = File::options().write(true).open(staying.join("t-1.txt"))?;
+        file.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))?;
+        drop(file);
+
+        let after = dirty()?;
+        ensure!(root.join("left").is_dir(), "the filter did not run");
+        ensure!(after == serde_json::json!([]), "{after:#}");
+        Ok(())
+    })
+}
+
+/// A publication moves the target branch first and updates its checkout right after that.
+// @spec WCTL-DOC-005
+#[test]
+fn a_target_checkout_that_a_publication_updates_is_explained() -> Result<()> {
+    temp_repo(true, |repo| {
+        let base = ok(repo, "git", &["rev-parse", "HEAD"])?;
+        ok(repo, "git", &["switch", "-c", "candidate"])?;
+        commit_task_file(repo, "T-1", "new\n")?;
+        ok(repo, "git", &["switch", "main"])?;
+        let marker = format!("refs/workctl/pending-main/{}", base.trim());
+        for name in ["refs/heads/main", &marker] {
+            ok(repo, "git", &["update-ref", name, "candidate"])?;
+        }
+        let detail = || -> Result<String> {
+            let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
+            let findings = seen["findings"].as_array().context("findings")?;
+            let found = findings.iter().find(|one| one["code"] == "worktree_dirty");
+            let detail = found.and_then(|one| one["detail"].as_str());
+            Ok(detail.with_context(|| format!("{seen:#}"))?.to_owned())
+        };
+        let shown = detail()?;
+        ensure!(
+            shown.contains("a publication is updating it") && shown.contains("look again"),
+            "{shown}"
+        );
+        ok(repo, "git", &["update-ref", "-d", &marker])?;
+        let shown = detail()?;
+        ensure!(shown.ends_with("has uncommitted changes"), "{shown}");
         Ok(())
     })
 }

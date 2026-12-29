@@ -1,17 +1,21 @@
 //! Git operations for verified local integration.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::build_target::CARGO_TARGET_DIR_ENV;
+use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
 use crate::checks;
-use crate::config::{Checks, DEFAULT_TARGET};
+use crate::config::{Checks, DEFAULT_TARGET, show_command};
 use crate::git::{
     checked_git_output, complete_git_output, git_output, repo_root, run_git, run_git_input,
-    spawn_inherited_with_env,
+    spawn_inherited_with_env, worktree_list,
 };
+use crate::output::say;
+use crate::scope::is_in_scope;
 
 /// Everything below this prefix marks a publication whose checkout may not be updated yet.
 const PENDING: &str = "refs/workctl/pending";
@@ -72,6 +76,70 @@ fn ancestor_at(root: Option<&Path>, older: &str, newer: &str) -> Result<bool> {
     }
 }
 
+/// Lists every path that differs between two commits, exactly as Git stores it. A rename counts as
+/// a removal and an addition.
+///
+/// `diff-tree` ignores the settings that change what `git diff` shows. Replacement objects and
+/// grafts are off for every Git command here (`command::at`), because publication moves the branch
+/// to the real commit.
+// @spec WCTL-INT-005
+pub fn changed_between(root: &Path, old: &str, new: &str) -> Result<Vec<String>> {
+    let args = [
+        "diff-tree",
+        "-r",
+        "--name-only",
+        "--no-renames",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "-z",
+        old,
+        new,
+        "--",
+    ];
+    let output = git_output(Some(root), &args)?;
+    checked_git_output(&output, &args)?;
+    output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            std::str::from_utf8(path)
+                .map(str::to_owned)
+                .with_context(|| {
+                    format!(
+                        "the changed path {:?} is not valid UTF-8 and cannot be compared with a scope",
+                        String::from_utf8_lossy(path)
+                    )
+                })
+        })
+        .collect()
+}
+
+/// Returns the commit at which two histories parted.
+// @spec WCTL-INT-007
+pub fn merge_base(root: &Path, left: &str, right: &str) -> Result<String> {
+    run_git(Some(root), &["merge-base", "--", left, right])
+}
+
+/// Returns the target as it was before a merge brought `source` in, or `None` if no merge on the
+/// target did, as after a fast-forward.
+// @spec WCTL-INT-007
+pub fn base_before_merge(root: &Path, source: &str, tip: &str) -> Result<Option<String>> {
+    let range = format!("{source}..{tip}");
+    let containing = run_git(Some(root), &["rev-list", "--ancestry-path", &range, "--"])?;
+    let containing: BTreeSet<&str> = containing.lines().collect();
+    let own = run_git(Some(root), &["rev-list", "--first-parent", &range, "--"])?;
+    // The newest commit comes first, so the last one that contains the work brought it in.
+    let Some(merge) = own.lines().rfind(|commit| containing.contains(commit)) else {
+        return Ok(None);
+    };
+    let before = run_git(
+        Some(root),
+        &["rev-parse", "--verify", &format!("{merge}^1")],
+    )?;
+    Ok((!ancestor_at(Some(root), source, &before)?).then_some(before))
+}
+
 fn ensure_clean(root: &Path) -> Result<()> {
     let status = complete_git_output(
         root,
@@ -110,31 +178,70 @@ fn ensure_candidate(root: &Path, candidate: &str) -> Result<()> {
 }
 
 /// Runs the repository checks from the clean, pinned candidate worktree. In the `rust` profile they
-/// get an explicit checkout-isolated `CARGO_TARGET_DIR`.
-// @spec WCTL-INT-002, WCTL-BUILD-001, WCTL-BUILD-002, WCTL-CHECK-001
+/// get an explicit checkout-isolated `CARGO_TARGET_DIR`. Returns how many ignored files they could
+/// see, apart from `disposable` ones.
+// @spec WCTL-INT-002, WCTL-INT-011, WCTL-BUILD-001, WCTL-BUILD-002, WCTL-CHECK-001
 pub fn check_candidate(
     root: &Path,
     oid: &str,
     checks: &Checks,
     target_dir: Option<&Path>,
-) -> Result<()> {
+    disposable: &[String],
+) -> Result<usize> {
     ensure_candidate(root, oid)?;
+    let ignored = count_ignored(root, disposable)?;
+    if ignored > 0 {
+        say!(
+            "note: this checkout has {ignored} ignored file(s) that are not part of the candidate; the checks can see them"
+        )?;
+    }
     match checks {
         Checks::BuiltIn => {
-            for recipe in ["check", "test"] {
+            let recipes = ["check", "test"];
+            for (index, recipe) in recipes.into_iter().enumerate() {
+                announce(index, recipes.len(), &format!("just {recipe}"))?;
                 run_recipe(root, recipe, target_dir)?;
                 ensure_candidate(root, oid)?;
             }
         }
         Checks::Repository(commands) => {
-            for command in commands {
+            for (index, command) in commands.iter().enumerate() {
+                announce(index, commands.len(), &show_command(command))?;
                 checks::run(root, command, target_dir)?;
                 ensure_candidate(root, oid)?;
             }
         }
         Checks::Missing => bail!("no checks are configured"),
     }
-    Ok(())
+    Ok(ignored)
+}
+
+/// Names a check before it starts, because a check can be silent for a long time.
+fn announce(index: usize, count: usize, check: &str) -> Result<()> {
+    say!("Check {} of {count}: {check}", index + 1)
+}
+
+/// Counts the files that Git ignores in a checkout, without lease files and `disposable` ones. A
+/// repository inside counts as one. A folder that Git cannot open is left out, because the number
+/// is a hint and never refuses anything.
+// @spec WCTL-INT-011
+fn count_ignored(root: &Path, disposable: &[String]) -> Result<usize> {
+    let args = [
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+    ];
+    let output = git_output(Some(root), &args)?;
+    checked_git_output(&output, &args)?;
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .map(String::from_utf8_lossy)
+        .filter(|path| !matches!(path.as_ref(), "" | LEASE_FILE | LEASE_TEMP_FILE))
+        .filter(|path| !is_in_scope(path.trim_end_matches('/'), disposable))
+        .count())
 }
 
 fn run_recipe(root: &Path, recipe: &str, target_dir: Option<&Path>) -> Result<()> {
@@ -198,10 +305,8 @@ fn publish_at(
 
 fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
     let wanted = format!("branch {}", full_ref(target));
-    let args = ["worktree", "list", "--porcelain", "-z"];
-    let out = git_output(Some(root), &args)?;
-    checked_git_output(&out, &args)?;
-    let records = std::str::from_utf8(&out.stdout)?.split("\0\0");
+    let listed = worktree_list(root, &[])?;
+    let records = listed.split("\0\0");
     let mut trees = Vec::new();
     for record in records {
         if record.split('\0').any(|field| field == wanted) {
@@ -469,11 +574,21 @@ mod tests {
         std::fs::remove_file(&artifact)?;
 
         let hook = hooks.join("reference-transaction");
-        write_text_file(&hook, "#!/bin/sh\ntest \"$1\" != prepared\n")?;
+        let script = "#!/bin/sh\ntest \"$1\" != prepared\n";
+        #[cfg(windows)]
+        write_text_file(&hook, script)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+            // A program that another test starts meanwhile can inherit a file that this process has
+            // open, and Unix does not start a file that is open for writing. So `cp` writes the hook.
+            let draft = root.join(".git/draft");
+            write_text_file(&draft, script)?;
+            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
+            let copied = crate::command::at(None, "cp")
+                .args([&draft, &hook])
+                .status()?;
+            assert!(copied.success(), "{copied}");
         }
         assert!(publish().is_err());
         assert_eq!(git(&["rev-parse", "HEAD"])?, base);

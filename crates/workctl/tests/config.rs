@@ -3,8 +3,13 @@
 //! only Git and the project's own tool. Neither `cargo` nor `just` can be found.
 #![cfg(debug_assertions)] // The fixture clock and fault points exist only in debug builds.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[cfg(unix)]
+#[path = "support/program.rs"]
+mod program;
+#[path = "support/review.rs"]
+mod review;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
@@ -79,15 +84,16 @@ fn install_tool(dir: &Path, name: &str, label: &str) -> Result<()> {
 #[cfg(unix)]
 fn install_tool(dir: &Path, name: &str, label: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let file = dir.join(name);
+    let draft = dir.join("draft");
     write(
-        &file,
+        &draft,
         &format!(
             "#!/bin/sh\nprintf '%s %s cwd=%s target=[%s]\\n' '{label}' \"$2\" \"$PWD\" \"$CARGO_TARGET_DIR\" >> \"$1\"\n"
         ),
     )?;
-    fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
-    Ok(())
+    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
+    program::copy(&draft, &dir.join(name))?;
+    Ok(fs::remove_file(draft)?)
 }
 
 /// Builds a `PATH` that can find Git and nothing from a Rust toolchain.
@@ -135,10 +141,8 @@ impl<'a> Call<'a> {
         cmd.args(args)
             .env("PATH", &self.shop.path)
             .env("WORKCTL_FIXTURE_NOW", self.now.to_string())
-            .env_remove("CARGO_TARGET_DIR")
-            .env_remove("WORKCTL_CARGO_TARGET_ROOT")
-            .env_remove("WORKCTL_CLAIM")
-            .env_remove("WORKCTL_FIXTURE_FAULT");
+            .env_remove("CARGO_TARGET_DIR");
+        review::lend(&mut cmd, self.dir, args)?;
         if let Some(claim) = self.claim {
             cmd.env("WORKCTL_CLAIM", claim);
         }
@@ -686,7 +690,11 @@ fn check_one_answer(shop: &Shop, server: &Server) -> Result<()> {
     );
     now.refused(&["claim", "FREE-1", "--agent", "bob"], &[detail])?;
     ensure!(!shop.root.join("wt-free-1").exists());
-    ensure!(now.ok(&["ready"])? == "No ready tasks.\n");
+    let ready = now.ok(&["ready"])?;
+    ensure!(
+        ready.starts_with("No ready tasks.\n") && ready.contains("`workctl ready --all` says why"),
+        "{ready}"
+    );
     ensure!(now.ok(&["ready", "--all"])?.contains(detail));
     ensure!(now.ok(&["summary"])?.contains("config | "));
     let task = server.task("FREE-1")?;
@@ -761,7 +769,7 @@ fn a_broken_file_stops_new_ownership_with_one_answer_and_strands_nobody() -> Res
     Ok(())
 }
 
-// @spec WCTL-CFG-003, WCTL-CFG-007, WCTL-TRUST-001, WCTL-TRUST-003
+// @spec WCTL-CFG-003, WCTL-CFG-007, WCTL-TRUST-001, WCTL-TRUST-003, WCTL-INT-005
 #[test]
 fn a_task_branch_cannot_change_its_own_rules() -> Result<()> {
     let shop = Shop::new()?;
@@ -791,17 +799,20 @@ fn a_task_branch_cannot_change_its_own_rules() -> Result<()> {
     let renewed = holder.ok(&["heartbeat", "SNEAK-1", "--agent", "ada"])?;
     ensure!(!renewed.contains(&(T0 + 999 * 60).to_string()), "{renewed}");
     shop.finish("SNEAK-1", &identity)?;
-    // Even its verification runs the target's commands.
+    // The review compares the commit with the target's rules, so nothing of it is even checked.
     shop.review_claim("SNEAK-1")?;
-    shop.at(T0).dir(&tree).review("verify", "SNEAK-1", "1")?;
-    ensure!(shop.logged().contains("tool old") && !shop.logged().contains("tool new"));
+    shop.at(T0).dir(&tree).refused(
+        &review("verify", "SNEAK-1", "1"),
+        &["`package.json`", "`workctl.toml`"],
+    )?;
+    ensure!(shop.logged().is_empty(), "{}", shop.logged());
     shop.at(T0).review("release", "SNEAK-1", "1")?;
 
     // An allowed change is reviewed under the old rules. The new ones start once it lands.
     let tree = shop.submit("RULES-1", &[("workctl.toml", &lax)])?;
     shop.review_claim("RULES-1")?;
     shop.at(T0).dir(&tree).review("verify", "RULES-1", "1")?;
-    ensure!(!shop.logged().contains("tool new"), "{}", shop.logged());
+    ensure!(shop.logged().contains("tool old") && !shop.logged().contains("tool new"));
     shop.at(T0).review("publish", "RULES-1", "1")?;
     let doc = shop.at(T0).json(&["config", "--json"])?;
     ensure!(doc["settings"]["lease_minutes"]["value"] == 999);
@@ -916,6 +927,109 @@ fn a_refusal_for_lack_of_trust_keeps_an_earlier_receipt() -> Result<()> {
     ensure!(shop.logged() == ran, "a command ran without trust");
     ensure!(shop.phase("CART-1")? == ("verified".to_owned(), 1));
     shop.at(T0).review("publish", "CART-1", "1")?;
+    Ok(())
+}
+
+/// Somebody can stop the command at any time. The review is claimed by then, so nothing else may
+/// run before its identity is out. Git writes each call into the file that gets the output.
+// @spec WCTL-INT-008, WCTL-TRUST-001
+#[test]
+fn a_review_identity_is_printed_before_the_look_at_the_approval() -> Result<()> {
+    let shop = Shop::with(&format!("{GENERIC}checks = [[\"lint\", \"unit\"]]\n"))?;
+    shop.add("CART-1", "src/**", false)?;
+    let tree = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    let log = shop.root.join("output.log");
+    let output = fs::File::options().create(true).append(true).open(&log)?;
+    let status = command::at(Some(&tree), WORKCTL)
+        .args(["integrate", "claim", "CART-1", "--agent", "rita"])
+        .env("PATH", &shop.path)
+        .env("WORKCTL_FIXTURE_NOW", T0.to_string())
+        .env("GIT_TRACE", &log)
+        .stdout(output)
+        .status()?;
+    let shown = fs::read_to_string(&log)?;
+    ensure!(status.success(), "{shown}");
+    let (before, after) = shown.split_once("WORKCTL_REVIEW=").context("identity")?;
+    ensure!(before.contains("trace: "), "{shown}");
+    let (look, note) = after.split_once("\nnote: ").context("note")?;
+    ensure!(look.contains("trace: "), "{shown}");
+    ensure!(note.contains("`workctl trust`"), "{shown}");
+    ensure!(!note.contains("trace: "), "{shown}");
+    Ok(())
+}
+
+/// A merge that changes the checks ends their approval. Everybody who comes across that is told,
+/// and nobody has to prepare another candidate to find out.
+// @spec WCTL-TRUST-001, WCTL-TRUST-003, WCTL-CFG-003
+#[test]
+fn changed_checks_are_announced_before_the_next_verification() -> Result<()> {
+    const APPROVE: &str = "`workctl trust`";
+    const CHANGED: &str = "note: the candidate changes the list of checks";
+    let lines = |text: &str, part: &str| text.lines().filter(|line| line.contains(part)).count();
+    let shop = Shop::with(GENERIC)?;
+    shop.land(&format!("{GENERIC}{}", shop.checks(&["old"])))?;
+    shop.trust()?;
+    let desk = shop.at(T0);
+    shop.add("RULES-1", "**", true)?;
+    shop.add("CART-1", "src/**", false)?;
+    let cart = shop.submit("CART-1", &[("src/a.js", "a\n")])?;
+    let new = format!("{GENERIC}{}", shop.checks(&["new"]));
+    let rules = shop.submit("RULES-1", &[("workctl.toml", &new)])?;
+
+    // While the approval fits, nobody mentions it. The reviewer learns which list runs.
+    let claimed = desk.ok(&["integrate", "claim", "RULES-1", "--agent", "rita"])?;
+    ensure!(lines(&claimed, APPROVE) == 0, "{claimed}");
+    ensure!(lines(&desk.ok(&["summary"])?, APPROVE) == 0);
+    let verified = desk.dir(&rules).review("verify", "RULES-1", "1")?;
+    ensure!(lines(&verified, CHANGED) == 1, "{verified}");
+    let ran = shop.logged();
+    ensure!(ran.contains("tool old") && !ran.contains("tool new"));
+
+    let published = desk.review("publish", "RULES-1", "1")?;
+    let told: Vec<&str> = published.lines().collect();
+    ensure!(told.len() == 2, "{published}");
+    ensure!(told[0].starts_with("Published candidate for RULES-1"));
+    ensure!(
+        told[1].starts_with("note: ") && told[1].contains(APPROVE),
+        "{published}"
+    );
+    let summary = desk.ok(&["summary"])?;
+    ensure!(lines(&summary, APPROVE) == 1, "{summary}");
+    ensure!(lines(&summary, "checks | ") == 1, "{summary}");
+
+    // The next reviewer gets the review, its identity and the same line.
+    git(&cart, &["switch", "-q", "--detach"])?;
+    git(&cart, &["merge", "-q", "--no-edit", "develop"])?;
+    let reviewer = desk.dir(&cart);
+    let claim = [
+        &review("claim", "CART-1", "")[..5],
+        &["--candidate", "HEAD"],
+    ]
+    .concat();
+    let claimed = reviewer.ok(&claim)?;
+    ensure!(lines(&claimed, APPROVE) == 1, "{claimed}");
+    ensure!(lines(&claimed, "WORKCTL_REVIEW=") == 1, "{claimed}");
+    let last = claimed.lines().last().unwrap_or_default();
+    ensure!(
+        last.starts_with("note: ") && last.contains(APPROVE),
+        "{claimed}"
+    );
+    ensure!(shop.checks_status()? == "untrusted", "a line approved them");
+    ensure!(shop.logged() == ran, "a line ran a command");
+
+    shop.trust()?;
+    reviewer.review("release", "CART-1", "1")?;
+    let quiet = [
+        reviewer.ok(&claim)?,
+        reviewer.review("verify", "CART-1", "2")?,
+        reviewer.review("publish", "CART-1", "2")?,
+        reviewer.ok(&["summary"])?,
+    ]
+    .concat();
+    ensure!(
+        lines(&quiet, APPROVE) == 0 && lines(&quiet, CHANGED) == 0,
+        "{quiet}"
+    );
     Ok(())
 }
 

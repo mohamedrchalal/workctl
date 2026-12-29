@@ -7,13 +7,25 @@ use std::fmt::Write;
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::Connection;
 
 use crate::config::{CONFIG_FILE, Checks, show_command};
-use crate::git::hash_bytes;
+use crate::db::{begin, open_db_readonly, open_ledger};
+use crate::git::{git_common_dir, hash_bytes, repo_root};
+use crate::output::{self, say};
 use crate::rules::{self, Rules, setting, store_setting};
 
 const TRUST_KEY: &str = "trusted_checks";
+
+#[derive(Debug, clap::Args)]
+pub struct TrustArgs {
+    /// Approve the commands shown with this digest.
+    #[arg(long, value_name = "DIGEST")]
+    accept: Option<String>,
+    /// Withdraw approval.
+    #[arg(long, default_value_t = false, conflicts_with = "accept")]
+    revoke: bool,
+}
 
 /// Whether verification may run the configured checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +98,25 @@ pub fn require(conn: &Connection, rules: &Rules) -> Result<()> {
     }
 }
 
+/// Says that verification will run nothing until somebody approves the list in force, or `None` if
+/// approval is not what is missing.
+///
+/// A merge can change the list, and then the next reviewer would find out only after preparing a
+/// candidate. The callers have done their own work already, so an error here is not theirs to report:
+/// the commands that need the rules do that. This only reads.
+// @spec WCTL-TRUST-001
+#[must_use]
+pub fn unapproved(conn: &Connection, root: &Path) -> Option<String> {
+    let rules = rules::load(Some(conn), root).ok()?;
+    let status = status(Some(conn), &rules.config.checks).ok()?;
+    (status == TrustStatus::Untrusted).then(|| {
+        format!(
+            "verification will run nothing until the operator approves the checks in `{CONFIG_FILE}` on `{}` with `workctl trust`",
+            rules.target.branch
+        )
+    })
+}
+
 /// Fingerprint that ties an approval to what the operator was shown.
 fn digest(root: &Path, commands: &[Vec<String>]) -> Result<String> {
     hash_bytes(
@@ -129,7 +160,7 @@ pub fn show(conn: Option<&Connection>, root: &Path, rules: &Rules) -> Result<Str
 /// Approves the commands in force if they are still the ones behind `expected`.
 // @spec WCTL-TRUST-002, WCTL-TRUST-003
 pub fn accept(conn: &mut Connection, root: &Path, expected: &str) -> Result<usize> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx = begin(conn)?;
     let rules = rules::load(Some(&tx), root)?;
     let Checks::Repository(commands) = &rules.config.checks else {
         bail!("this repository supplies no commands, so there is nothing to approve");
@@ -148,4 +179,55 @@ pub fn accept(conn: &mut Connection, root: &Path, expected: &str) -> Result<usiz
 // @spec WCTL-TRUST-002
 pub fn revoke(conn: &Connection) -> Result<()> {
     store_setting(conn, TRUST_KEY, None)
+}
+
+/// Runs `workctl trust`.
+// @spec WCTL-TRUST-002
+pub fn run(args: &TrustArgs) -> Result<()> {
+    let root = repo_root()?;
+    if args.revoke {
+        revoke(&open_ledger()?)?;
+        say!("Approval withdrawn. Verification will not run repository commands")?;
+    } else if let Some(digest) = args.accept.as_deref() {
+        let count = accept(&mut open_ledger()?, &root, digest)?;
+        say!("Approved {count} command(s) for this clone. Any change needs approval again")?;
+    } else {
+        let conn = open_db_readonly(&git_common_dir()?)?;
+        let rules = rules::load_with_note(conn.as_ref(), &root)?;
+        output::report(&show(conn.as_ref(), &root, &rules)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use anyhow::Context;
+
+    use super::*;
+    use crate::db::open_db;
+
+    // @spec WCTL-TRUST-002, WCTL-INT-012
+    #[test]
+    fn an_approval_explains_that_another_command_is_writing() -> Result<()> {
+        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
+        let name = format!("workctl-trust-{}-{stamp}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir)?;
+        let refusal = accept_while_locked(&dir);
+        std::fs::remove_dir_all(&dir)?;
+        let refusal = refusal?.context("the approval did not wait for the other transaction")?;
+        assert!(refusal.contains("still writing"), "{refusal}");
+        Ok(())
+    }
+
+    fn accept_while_locked(dir: &Path) -> Result<Option<String>> {
+        let mut writer = open_db(dir)?;
+        let mut waiting = open_db(dir)?;
+        waiting.busy_timeout(Duration::ZERO)?;
+        let _held = begin(&mut writer)?;
+        let refused = accept(&mut waiting, dir, "digest").err();
+        Ok(refused.map(|error| error.to_string()))
+    }
 }

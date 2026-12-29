@@ -3,23 +3,41 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::checkout::{ChangeCounts, LeaseFile, Observations, observe, peek_lease_file};
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs};
+use crate::checkout::{
+    ChangeCounts, LeaseFile, Observations, has_moved_on, observe, peek_lease_file,
+};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger};
 use crate::gc::{
     WorktreeEntry, WorktreeHead, WorktreeRole, is_worktree_clean_except_lease, list_worktrees,
-    same_path,
+    ownership, same_path,
 };
+use crate::git::{git_common_dir, repo_root};
+use crate::integration_git::pending_publication;
+use crate::lease::LeaseLock;
+use crate::output;
 use crate::readiness::{
-    OpenIntegrationLease, ReadinessBlocker, TaskReadiness, evaluate_all, in_read_snapshot,
-    is_active_task_claim, live_integration_for_task, load_open_integration_leases,
+    OpenIntegrationLease, ReadinessBlocker, ReadinessWarning, ScopeOverlap, TaskReadiness,
+    evaluate_all, in_read_snapshot, is_active_task_claim, live_integration_for_task,
+    load_open_integration_leases,
 };
 use crate::rules::{self, Target};
 use crate::trust::{self, TrustStatus};
+
+#[derive(Debug, clap::Args)]
+pub struct DoctorArgs {
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+    /// Exit non-zero when one or more error-severity findings are detected.
+    #[arg(long, default_value_t = false)]
+    strict: bool,
+}
 
 /// Diagnostic finding severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -96,6 +114,9 @@ pub struct DirtyWorktree {
     pub task_id: Option<String>,
     pub branch: Option<String>,
     pub path: String,
+    /// Whether a publication is bringing it up to date. Only the finding says so.
+    #[serde(skip)]
+    pub being_published: bool,
 }
 
 /// Existing worktree that Git could not inspect completely, so it may hold unfinished work.
@@ -182,14 +203,26 @@ pub struct LeaseFileMismatch {
     pub lease_file: String,
 }
 
+/// Task whose scope overlaps one that waits for a review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InReviewOverlap {
+    pub task_id: String,
+    pub in_review_task_id: String,
+    pub in_review_agent: Option<String>,
+    pub overlaps: Vec<ScopeOverlap>,
+    pub detail: String,
+}
+
 /// Task and integration lease health findings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LeaseDiagnostics {
     pub expired_claimed_leases: Vec<ExpiredClaimedLease>,
+    /// Submitted tasks that nobody reviews at the moment. For information only.
     pub unintegrated_in_review_tasks: Vec<UnintegratedInReviewTask>,
     pub expired_integration_leases: Vec<ExpiredIntegrationLease>,
     pub recovery_required: Vec<RecoveryRequired>,
     pub lease_file_mismatches: Vec<LeaseFileMismatch>,
+    pub in_review_overlap: Vec<InReviewOverlap>,
 }
 
 /// Usability of the repository configuration.
@@ -204,6 +237,9 @@ pub struct ConfigDiagnostics {
 /// Deterministic read-only diagnostic report emitted by `workctl doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
+    /// Reports without this field are version 1. They had a warning, `lease_unintegrated_in_review`,
+    /// for every task in `leases.unintegrated_in_review_tasks`.
+    pub schema_version: u32,
     pub now_epoch: i64,
     pub healthy: bool,
     pub error_count: usize,
@@ -222,6 +258,7 @@ struct ObservedWorktree {
     is_clean: Option<bool>,
     /// Why Git could not tell whether it is clean.
     unreadable: Option<String>,
+    being_published: bool,
     /// Whether it has the target branch, `main` or `master` checked out.
     is_protected: bool,
 }
@@ -251,12 +288,14 @@ pub fn run_doctor_at(conn: &Connection, current_root: &Path, now: i64) -> Result
         let integrations = load_open_integration_leases(conn)?;
         Ok((tasks, integrations))
     })?;
+    let common_dir = git_common_dir()?;
     let checkouts = observe(current_root, conn, &tasks, now);
     let raw_worktrees = list_worktrees(current_root)?;
     let primary_root = select_primary_root(&raw_worktrees, current_root);
-    let observed = observe_worktrees(raw_worktrees, &rules::target(Some(conn))?);
+    let target = rules::target(Some(conn))?;
+    let observed = observe_worktrees(raw_worktrees, &target, &common_dir);
     let mut report_leases = diagnose_leases(&tasks, &integrations, &checkouts, now);
-    report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root);
+    report_leases.lease_file_mismatches = compare_lease_files(&tasks, &primary_root, &common_dir);
     let mut report = evaluate_report(
         &tasks,
         report_leases,
@@ -326,20 +365,32 @@ fn select_primary_root(worktrees: &[WorktreeEntry], fallback: &Path) -> PathBuf 
         .map_or_else(|| fallback.to_path_buf(), |wt| wt.path.clone())
 }
 
-fn observe_worktrees(entries: Vec<WorktreeEntry>, target: &Target) -> Vec<ObservedWorktree> {
+fn observe_worktrees(
+    entries: Vec<WorktreeEntry>,
+    target: &Target,
+    common_dir: &Path,
+) -> Vec<ObservedWorktree> {
     let mut observed = Vec::with_capacity(entries.len());
     for entry in entries {
         let exists_on_disk = entry.path.is_dir();
-        let (is_clean, unreadable) =
+        let (mut is_clean, unreadable) =
             if entry.is_prunable || !exists_on_disk || entry.head == WorktreeHead::Bare {
                 (None, None)
             } else {
-                match is_worktree_clean_except_lease(&entry.path) {
-                    Ok(clean) => (Some(clean), None),
-                    Err(error) => (None, Some(format!("{error:#}"))),
+                match inspect_when_complete(&entry, common_dir) {
+                    None => (None, None),
+                    Some(Ok(clean)) => (Some(clean), None),
+                    Some(Err(error)) => (None, Some(format!("{error:#}"))),
                 }
             };
+        let mut being_published = false;
+        if is_clean == Some(false) && entry.branch_name() == Some(target.branch.as_str()) {
+            let (clean, publishing) = look_past_publication(&entry.path);
+            is_clean = Some(clean);
+            being_published = publishing;
+        }
         observed.push(ObservedWorktree {
+            being_published,
             is_protected: entry
                 .branch_name()
                 .is_some_and(|branch| target.protects(branch)),
@@ -349,7 +400,65 @@ fn observe_worktrees(entries: Vec<WorktreeEntry>, target: &Target) -> Vec<Observ
             unreadable,
         });
     }
+    forget_removed(&mut observed);
     observed
+}
+
+/// Drops what was found in checkouts that are gone now. Somebody was removing them, and a folder that
+/// is half empty looks changed.
+// @spec WCTL-DOC-005
+fn forget_removed(observed: &mut [ObservedWorktree]) {
+    for worktree in observed {
+        let suspicious = worktree.unreadable.is_some() || worktree.is_clean == Some(false);
+        if suspicious && !worktree.entry.path.is_dir() {
+            worktree.exists_on_disk = false;
+            worktree.is_clean = None;
+            worktree.unreadable = None;
+        }
+    }
+}
+
+/// Asks Git whether a checkout is clean. Returns `None` if a claim is still creating it, or if it was
+/// completed after `entry` was read: work that began since then is not what the caller looks at.
+///
+/// Until Git has written every file it keeps a new checkout locked, and the index comes last. Before
+/// that, the checkout cannot be read or looks as if everything had changed. A claim holds the lease
+/// lock during that time. If nobody does and the index is still missing, then somebody works without
+/// workctl, or the creation was interrupted. Nobody can tell these apart by looking once. A checkout
+/// made with `git worktree add --no-checkout --lock` stays like that on purpose.
+// @spec WCTL-DOC-005
+fn inspect_when_complete(entry: &WorktreeEntry, common_dir: &Path) -> Option<Result<bool>> {
+    let found = is_worktree_clean_except_lease(&entry.path);
+    if !entry.is_locked || matches!(found, Ok(true)) {
+        return Some(found);
+    }
+    // A claim can end between the two questions. Then the index is there the second time.
+    for _ in 0..2 {
+        let git_dir = ownership::own_git_dir(&entry.path, common_dir).ok();
+        if let Some(git_dir) = git_dir.filter(|dir| dir.join("index").is_file()) {
+            let locked = git_dir.join("locked").is_file();
+            return locked.then(|| is_worktree_clean_except_lease(&entry.path));
+        }
+        if LeaseLock::is_held(common_dir) {
+            return None;
+        }
+    }
+    Some(Err(anyhow!(
+        "Git has not written the files of this checkout yet; look again in a moment, and if this stays, its creation was interrupted, or it was made with `--no-checkout --lock`"
+    )))
+}
+
+/// Looks again at a checkout of the target branch with changes. Returns whether it is clean now, and
+/// whether a publication has yet to update it. That one moves the branch first, so the files are
+/// behind for a moment, and stay behind if it is interrupted.
+// @spec WCTL-DOC-005
+fn look_past_publication(root: &Path) -> (bool, bool) {
+    if pending_publication(root).unwrap_or(false) {
+        return (false, true);
+    }
+    // One that ended in the meantime has left the checkout clean.
+    let clean = is_worktree_clean_except_lease(root).unwrap_or(false);
+    (clean, false)
 }
 
 // @spec WCTL-DOC-002
@@ -496,6 +605,7 @@ fn diagnose_worktrees(
                 task_id: matched_task.map(|task| task.id.clone()),
                 branch,
                 path: path_str,
+                being_published: observed.being_published,
             });
             continue;
         }
@@ -605,7 +715,7 @@ fn resolve_worktree_path(primary_root: &Path, recorded: &str) -> PathBuf {
     }
 }
 
-// @spec WCTL-DOC-002
+// @spec WCTL-DOC-002, WCTL-READY-004
 fn diagnose_leases(
     tasks: &[TaskRecord],
     integrations: &[OpenIntegrationLease],
@@ -619,7 +729,8 @@ fn diagnose_leases(
         .map(|il| (il.task_id.as_str(), il))
         .collect();
     let evaluated = evaluate_all(tasks, integrations, checkouts, now);
-    let recovery_required = evaluated.iter().filter_map(recovery_finding).collect();
+    let recovery_required = evaluated.iter().flat_map(recovery_findings).collect();
+    let in_review_overlap = evaluated.iter().flat_map(review_overlaps).collect();
     let readiness_by_id: BTreeMap<String, bool> = evaluated
         .into_iter()
         .map(|eval| (eval.id, eval.claimable))
@@ -660,11 +771,30 @@ fn diagnose_leases(
         expired_integration_leases: expired_integration,
         recovery_required,
         lease_file_mismatches: Vec::new(),
+        in_review_overlap,
     }
 }
 
-fn recovery_finding(eval: &TaskReadiness) -> Option<RecoveryRequired> {
-    eval.blockers.iter().find_map(|blocker| {
+fn review_overlaps(eval: &TaskReadiness) -> impl Iterator<Item = InReviewOverlap> {
+    eval.warnings.iter().map(|warning| {
+        let ReadinessWarning::InReviewOverlap {
+            task_id,
+            agent,
+            overlaps,
+            detail,
+        } = warning;
+        InReviewOverlap {
+            task_id: eval.id.clone(),
+            in_review_task_id: task_id.clone(),
+            in_review_agent: agent.clone(),
+            overlaps: overlaps.clone(),
+            detail: detail.clone(),
+        }
+    })
+}
+
+fn recovery_findings(eval: &TaskReadiness) -> impl Iterator<Item = RecoveryRequired> {
+    eval.blockers.iter().filter_map(|blocker| {
         let ReadinessBlocker::Recovery {
             code,
             resumable,
@@ -687,8 +817,17 @@ fn recovery_finding(eval: &TaskReadiness) -> Option<RecoveryRequired> {
 }
 
 /// Compares each claimed task's lease file with the ledger. A missing checkout is reported elsewhere.
-// @spec WCTL-DOC-004, WCTL-REC-005
-fn compare_lease_files(tasks: &[TaskRecord], primary_root: &Path) -> Vec<LeaseFileMismatch> {
+// @spec WCTL-DOC-004, WCTL-DOC-005, WCTL-REC-005
+fn compare_lease_files(
+    tasks: &[TaskRecord],
+    primary_root: &Path,
+    common_dir: &Path,
+) -> Vec<LeaseFileMismatch> {
+    // A new owner gets the lease file first and the ledger entry after it.
+    let in_transfer = |standing: &str, task: &TaskRecord| {
+        let replaced = matches!(standing, "ahead" | "unreadable");
+        (replaced && LeaseLock::is_held(common_dir)) || has_moved_on(common_dir, task)
+    };
     tasks
         .iter()
         .filter(|task| task.state == "claimed")
@@ -699,7 +838,7 @@ fn compare_lease_files(tasks: &[TaskRecord], primary_root: &Path) -> Vec<LeaseFi
                 return None;
             }
             let standing = lease_file_standing(&peek_lease_file(&root), task);
-            (standing != "current").then(|| LeaseFileMismatch {
+            (standing != "current" && !in_transfer(standing, task)).then(|| LeaseFileMismatch {
                 task_id: task.id.clone(),
                 agent: task.agent.clone(),
                 fence_token: task.fence_token,
@@ -765,6 +904,7 @@ fn assemble_report(
     append_lease_findings(&leases, &mut findings);
 
     let mut report = DoctorReport {
+        schema_version: 2,
         now_epoch,
         healthy: true,
         error_count: 0,
@@ -874,7 +1014,7 @@ fn append_worktree_findings(
             task_id: Some(item.task_id.clone()),
             path: Some(item.path.clone()),
             detail: format!(
-                "clean worktree for done task `{}` at `{}` (run `workctl gc-worktrees`)",
+                "clean worktree for done task `{}` at `{}` (`workctl gc-worktrees` shows whether it can be removed, and removes it only with `--apply`)",
                 item.task_id, item.path
             ),
         });
@@ -884,6 +1024,11 @@ fn append_worktree_findings(
             .task_id
             .as_deref()
             .map_or_else(|| "unmanaged".to_owned(), |id| format!("task `{id}`"));
+        let hint = if item.being_published {
+            "; a publication is updating it, so look again in a moment. If this stays, the publication was interrupted, and the next `integrate publish` or `mark-done` finishes it"
+        } else {
+            ""
+        };
         findings.insert(DiagnosticFinding {
             severity: DiagnosticSeverity::Warning,
             category: DiagnosticCategory::Worktree,
@@ -891,7 +1036,7 @@ fn append_worktree_findings(
             task_id: item.task_id.clone(),
             path: Some(item.path.clone()),
             detail: format!(
-                "worktree `{}` ({owner}, branch={}) has uncommitted changes",
+                "worktree `{}` ({owner}, branch={}) has uncommitted changes{hint}",
                 item.path,
                 item.branch.as_deref().unwrap_or("-")
             ),
@@ -935,6 +1080,16 @@ fn append_recovery_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<D
 
 fn append_lease_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<DiagnosticFinding>) {
     append_recovery_findings(leases, findings);
+    for item in &leases.in_review_overlap {
+        findings.insert(DiagnosticFinding {
+            severity: DiagnosticSeverity::Warning,
+            category: DiagnosticCategory::Lease,
+            code: "in_review_overlap".to_owned(),
+            task_id: Some(item.task_id.clone()),
+            path: None,
+            detail: format!("task `{}` has a {}", item.task_id, item.detail),
+        });
+    }
     for item in &leases.expired_claimed_leases {
         let elapsed = item
             .expired_seconds
@@ -954,21 +1109,7 @@ fn append_lease_findings(leases: &LeaseDiagnostics, findings: &mut BTreeSet<Diag
             ),
         });
     }
-    for item in &leases.unintegrated_in_review_tasks {
-        findings.insert(DiagnosticFinding {
-            severity: DiagnosticSeverity::Warning,
-            category: DiagnosticCategory::Lease,
-            code: "lease_unintegrated_in_review".to_owned(),
-            task_id: Some(item.task_id.clone()),
-            path: None,
-            detail: format!(
-                "in_review task `{}` has no active integration lease (author={}, fence={})",
-                item.task_id,
-                item.agent.as_deref().unwrap_or("-"),
-                item.fence_token
-            ),
-        });
-    }
+    // A task that waits for a reviewer is no finding: nothing is wrong, and every task does.
     for item in &leases.expired_integration_leases {
         findings.insert(DiagnosticFinding {
             severity: DiagnosticSeverity::Warning,
@@ -1067,10 +1208,31 @@ pub fn format_doctor_json(report: &DoctorReport) -> Result<String> {
     Ok(rendered)
 }
 
+/// Runs `workctl doctor`.
+// @spec WCTL-DOC-001
+// @spec WCTL-DOC-002
+// @spec WCTL-DOC-003
+pub fn run(args: &DoctorArgs) -> Result<ExitCode> {
+    let conn = read_ledger()?;
+    let root = repo_root()?;
+    let report = run_doctor(&conn, &root)?;
+    let rendered = if args.json {
+        format_doctor_json(&report)?
+    } else {
+        format_doctor_text(&report)?
+    };
+    output::report(&rendered)?;
+    if args.strict && report.error_count > 0 {
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{NewTaskSpec, add_task, init_schema};
+    use crate::db::{NewTaskSpec, add_task, init_schema, open_db};
+    use crate::git::{run_git, write_text_file};
     use crate::integration;
     use rusqlite::params;
 
@@ -1138,6 +1300,7 @@ mod tests {
             exists_on_disk: true,
             is_clean: Some(true),
             unreadable: None,
+            being_published: false,
             is_protected: false,
         };
         let report = evaluate_db(&conn, &[primary], NOW, &BTreeSet::new())?;
@@ -1208,6 +1371,98 @@ mod tests {
         Ok(())
     }
 
+    // @spec WCTL-DOC-005
+    #[test]
+    fn a_checkout_that_was_being_removed_is_forgotten() {
+        let here = std::env::temp_dir();
+        let seen = |path: PathBuf| ObservedWorktree {
+            entry: WorktreeEntry {
+                path,
+                role: WorktreeRole::Linked,
+                head: WorktreeHead::Detached,
+                is_locked: false,
+                is_prunable: false,
+            },
+            exists_on_disk: true,
+            is_clean: Some(false),
+            unreadable: None,
+            being_published: false,
+            is_protected: false,
+        };
+        let gone = here.join("workctl-no-such-checkout");
+        let mut observed = [seen(here), seen(gone)];
+        forget_removed(&mut observed);
+        assert_eq!(observed[0].is_clean, Some(false));
+        assert_eq!(
+            (observed[1].is_clean, observed[1].exists_on_disk),
+            (None, false)
+        );
+    }
+
+    /// What ended after `doctor` had read the worktrees and the ledger is no fault.
+    // @spec WCTL-DOC-005
+    #[test]
+    fn work_that_ended_while_doctor_looked_is_no_fault() -> Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("workctl-ended-{}-{stamp}", std::process::id()));
+        let result = look_after_the_end(&base);
+        std::fs::remove_dir_all(&base)?;
+        result
+    }
+
+    fn look_after_the_end(base: &Path) -> Result<()> {
+        let repo = base.join("repo");
+        let common_dir = repo.join(".git");
+        write_text_file(&repo.join("a.txt"), "base")?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["add", "."],
+            &["commit", "-qm", "base"],
+            &["worktree", "add", "-q", "--detach", "../wt-t-1"],
+        ] {
+            run_git(Some(&repo), args)?;
+        }
+        let tree = base.join("wt-t-1");
+        write_text_file(&tree.join("a.txt"), "work of the new owner")?;
+
+        // A publication that is over has left the checkout of the target branch clean.
+        assert_eq!(look_past_publication(&repo), (true, false));
+        assert_eq!(look_past_publication(&tree), (false, false));
+
+        // Changes in a checkout that was still locked when Git listed it began after that.
+        let mut entry = list_worktrees(&repo)?.pop().context("no worktree")?;
+        let is_clean = |entry: &WorktreeEntry| {
+            let found = inspect_when_complete(entry, &common_dir);
+            found.transpose()
+        };
+        assert_eq!(is_clean(&entry)?, Some(false));
+        entry.is_locked = true;
+        assert_eq!(is_clean(&entry)?, None);
+
+        // The lease file is missing. That is a fault only for the owner whom the ledger still names.
+        let mut conn = open_db(&common_dir)?;
+        init_schema(&conn)?;
+        seed(&mut conn, "T-1", &[])?;
+        conn.execute(
+            "UPDATE tasks SET state = 'claimed', fence_token = 1, worktree_path = '../wt-t-1'",
+            [],
+        )?;
+        let tasks = list_tasks(&conn)?;
+        let found = compare_lease_files(&tasks, &repo, &common_dir);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lease_file, "missing");
+        conn.execute("UPDATE tasks SET fence_token = 2", [])?;
+        let found = compare_lease_files(&tasks, &repo, &common_dir);
+        assert_eq!(found, []);
+        Ok(())
+    }
+
     // @spec WCTL-DOC-002
     // @spec WCTL-DOC-003
     #[test]
@@ -1247,6 +1502,7 @@ mod tests {
                 exists_on_disk: true,
                 is_clean: Some(true),
                 unreadable: None,
+                being_published: false,
                 is_protected: false,
             },
             ObservedWorktree {
@@ -1260,6 +1516,7 @@ mod tests {
                 exists_on_disk: true,
                 is_clean: Some(false),
                 unreadable: None,
+                being_published: false,
                 is_protected: false,
             },
         ];
@@ -1355,6 +1612,13 @@ mod tests {
             report.leases.expired_integration_leases[0].expired_seconds,
             45
         );
+        // The expired claim and the expired review. Waiting for a reviewer is no reason to worry.
+        let codes: Vec<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert_eq!(
+            codes,
+            ["lease_expired_claimed", "lease_expired_integration"]
+        );
+        assert_eq!(report.warning_count, 2);
         Ok(())
     }
 
@@ -1370,7 +1634,8 @@ mod tests {
         )?;
 
         let report = evaluate_db(&conn, &[], NOW, &BTreeSet::new())?;
-        assert_eq!(report.error_count, 0);
+        // The task only waits for a reviewer.
+        assert!(report.healthy && report.findings.is_empty());
         assert_eq!(report.leases.unintegrated_in_review_tasks.len(), 1);
         assert_eq!(
             report.leases.unintegrated_in_review_tasks[0].task_id,

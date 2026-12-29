@@ -1,13 +1,16 @@
 //! What callers see: a reader that stops early, such as `head`, and messages that scripts rely on.
 
-#[path = "../src/command.rs"]
+#[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
+#[path = "support/review.rs"]
+mod review;
 
 use std::fs;
 use std::io::pipe;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -38,10 +41,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
 
 impl Desk {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("workctl output {}-{stamp}", std::process::id()));
-        fs::create_dir(&root)?;
+        let root = folder::create("workctl output")?;
         let desk = Self {
             repo: root.join("repo"),
             root,
@@ -74,7 +74,9 @@ impl Desk {
     }
 
     fn run(&self, args: &[&str]) -> Result<Output> {
-        Ok(command::at(Some(&self.repo), WORKCTL).args(args).output()?)
+        let mut command = command::at(Some(&self.repo), WORKCTL);
+        review::lend(&mut command, &self.repo, args)?;
+        Ok(command.args(args).output()?)
     }
 
     fn ok(&self, args: &[&str]) -> Result<String> {

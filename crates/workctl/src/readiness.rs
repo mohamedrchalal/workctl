@@ -9,9 +9,38 @@ use anyhow::{Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::checkout::{ChangeCounts, Checkout, CheckoutStatus, Observations, observe};
-use crate::db::{TaskRecord, list_tasks, now_epoch_secs, table_exists};
+use crate::checkout::{
+    BEING_CLAIMED, ChangeCounts, Checkout, CheckoutStatus, Observations, observe,
+};
+use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
+use crate::git::{repo_root, show_path};
+use crate::output;
 use crate::scope::find_all_scope_overlaps;
+
+#[derive(Debug, clap::Args)]
+pub struct ReadyArgs {
+    /// Include all tasks (claimable and blocked/non-claimable) with blocker explanations.
+    #[arg(long, default_value_t = false, conflicts_with = "task")]
+    all: bool,
+    /// Explain readiness and blockers for a single task ID.
+    #[arg(long)]
+    task: Option<String>,
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct ExplainArgs {
+    /// Task ID to explain.
+    id: String,
+    /// Emit deterministic machine-readable JSON output.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+/// Code of the `recovery` blocker for commits on a branch that the ledger never recorded.
+pub const UNRECORDED_BRANCH: &str = "unrecorded_branch";
 
 /// Open integration lease row observed from `integration_leases`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +167,21 @@ pub enum ReadinessBlocker {
     Config { code: String, detail: String },
 }
 
+/// Something to know before working on a task. It never decides whether the task can be claimed.
+// @spec WCTL-READY-004
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReadinessWarning {
+    /// Another task that waits for a review changes the same files. It holds no lease, so whichever
+    /// lands second may have to be merged by hand.
+    InReviewOverlap {
+        task_id: String,
+        agent: Option<String>,
+        overlaps: Vec<ScopeOverlap>,
+        detail: String,
+    },
+}
+
 /// Complete read-only readiness evaluation for one task at a single observation epoch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskReadiness {
@@ -159,6 +203,7 @@ pub struct TaskReadiness {
     pub branch: Option<String>,
     pub worktree_path: Option<String>,
     pub blockers: Vec<ReadinessBlocker>,
+    pub warnings: Vec<ReadinessWarning>,
 }
 
 /// Deterministic JSON envelope emitted by `workctl ready [--all] --json`.
@@ -361,6 +406,18 @@ fn active_holder_for_task<'a>(
     })
 }
 
+/// Returns the review of `task` that somebody is working on at `now`.
+// @spec WCTL-INT-008
+pub fn find_live_review(
+    conn: &Connection,
+    task: &TaskRecord,
+    now: i64,
+) -> Result<Option<OpenIntegrationLease>> {
+    let open = load_open_integration_leases(conn)?;
+    let by_task = open.iter().map(|il| (il.task_id.as_str(), il)).collect();
+    Ok(live_integration_for_task(task, &by_task, now).cloned())
+}
+
 pub(crate) fn live_integration_for_task<'a>(
     task: &TaskRecord,
     open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
@@ -395,7 +452,9 @@ fn evaluate_one(
     }
     if eligible_state {
         blockers.extend(checkout.and_then(build_config_blocker));
+        blockers.extend(checkout.and_then(|found| build_claim_blocker(task, found)));
         blockers.extend(checkout.and_then(build_recovery_blocker));
+        blockers.extend(checkout.and_then(build_branch_blocker));
     }
     if eligible_state || task.state == "blocked" {
         append_dependency_blockers(task, by_id, &mut blockers);
@@ -427,6 +486,62 @@ fn evaluate_one(
         branch: task.branch.clone(),
         worktree_path: task.worktree_path.clone(),
         blockers,
+        warnings: find_review_overlaps(task, by_id, open_by_task, now),
+    }
+}
+
+/// Finds tasks that wait for a review and change the same files as `task`. A live review is a
+/// blocker instead, and a task that depends on the one in review starts after it anyway.
+// @spec WCTL-READY-004
+fn find_review_overlaps(
+    task: &TaskRecord,
+    by_id: &BTreeMap<&str, &TaskRecord>,
+    open_by_task: &BTreeMap<&str, &OpenIntegrationLease>,
+    now: i64,
+) -> Vec<ReadinessWarning> {
+    if !matches!(task.state.as_str(), "ready" | "claimed") {
+        return Vec::new();
+    }
+    by_id
+        .values()
+        .filter(|other| other.state == "in_review" && other.id != task.id)
+        .filter(|other| live_integration_for_task(other, open_by_task, now).is_none())
+        .filter_map(|other| {
+            let pairs = find_all_scope_overlaps(&task.scope_paths, &other.scope_paths);
+            (!pairs.is_empty() && !depends_on(task, &other.id, by_id))
+                .then(|| build_review_warning(other, to_overlaps(pairs)))
+        })
+        .collect()
+}
+
+/// Returns `true` if `task` waits for `wanted`, directly or through other tasks.
+fn depends_on(task: &TaskRecord, wanted: &str, by_id: &BTreeMap<&str, &TaskRecord>) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut open: Vec<&str> = task.depends_on.iter().map(String::as_str).collect();
+    while let Some(id) = open.pop() {
+        if id == wanted {
+            return true;
+        }
+        if seen.insert(id)
+            && let Some(next) = by_id.get(id)
+        {
+            open.extend(next.depends_on.iter().map(String::as_str));
+        }
+    }
+    false
+}
+
+fn build_review_warning(other: &TaskRecord, overlaps: Vec<ScopeOverlap>) -> ReadinessWarning {
+    ReadinessWarning::InReviewOverlap {
+        task_id: other.id.clone(),
+        agent: other.agent.clone(),
+        detail: format!(
+            "scope overlap with {}, which waits for a review (agent={}): {}",
+            other.id,
+            other.agent.as_deref().unwrap_or("-"),
+            format_overlap_pairs(&overlaps)
+        ),
+        overlaps,
     }
 }
 
@@ -436,6 +551,21 @@ fn build_config_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
     let problem = checkout.config_problem.as_ref()?;
     Some(ReadinessBlocker::Config {
         code: problem.code.to_owned(),
+        detail: problem.detail.clone(),
+    })
+}
+
+/// Reports a task that somebody was claiming while this command looked. Nothing is wrong with it.
+// @spec WCTL-READY-005
+fn build_claim_blocker(task: &TaskRecord, checkout: &Checkout) -> Option<ReadinessBlocker> {
+    let problem = checkout.problem.as_ref()?;
+    (problem.code == BEING_CLAIMED).then(|| ReadinessBlocker::State {
+        state: task.state.clone(),
+        // Whoever claims it is not in the ledger that was read.
+        agent: None,
+        fence_token: Some(task.fence_token),
+        lease_expires_at: None,
+        lease_remaining_seconds: None,
         detail: problem.detail.clone(),
     })
 }
@@ -450,11 +580,44 @@ fn build_recovery_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
         return None;
     }
     let problem = checkout.problem.as_ref()?;
+    if problem.code == BEING_CLAIMED {
+        return None;
+    }
     Some(ReadinessBlocker::Recovery {
         code: problem.code.to_owned(),
         resumable: checkout.resumable(),
         changes: checkout.changes,
         detail: problem.detail.clone(),
+    })
+}
+
+/// Reports commits that a claim would silently make part of the submission.
+// @spec WCTL-LEASE-007
+fn build_branch_blocker(checkout: &Checkout) -> Option<ReadinessBlocker> {
+    let found = checkout.unrecorded.as_ref()?;
+    let place = checkout
+        .observed_path
+        .as_ref()
+        .map_or_else(String::new, |path| {
+            format!(" and is checked out at `{}`", show_path(path))
+        });
+    let alias = if found.branch == checkout.expected_branch {
+        String::new()
+    } else {
+        format!(
+            "is the same as `{}` on this disk and ",
+            checkout.expected_branch
+        )
+    };
+    Some(ReadinessBlocker::Recovery {
+        code: UNRECORDED_BRANCH.to_owned(),
+        resumable: false,
+        changes: checkout.changes,
+        detail: format!(
+            "the ledger has no record of branch `{}`, which {alias}has {}{place}",
+            found.branch,
+            found.describe()
+        ),
     })
 }
 
@@ -611,18 +774,22 @@ fn append_lease_conflict_blockers(
     }
 }
 
-fn build_scope_blocker(
-    holder: &ActiveHolder<'_>,
-    ttl: i64,
-    pairs: Vec<(String, String)>,
-) -> ReadinessBlocker {
-    let overlaps: Vec<ScopeOverlap> = pairs
+fn to_overlaps(pairs: Vec<(String, String)>) -> Vec<ScopeOverlap> {
+    pairs
         .into_iter()
         .map(|(task_scope, conflicting_scope)| ScopeOverlap {
             task_scope,
             conflicting_scope,
         })
-        .collect();
+        .collect()
+}
+
+fn build_scope_blocker(
+    holder: &ActiveHolder<'_>,
+    ttl: i64,
+    pairs: Vec<(String, String)>,
+) -> ReadinessBlocker {
+    let overlaps = to_overlaps(pairs);
     let pairs_desc = format_overlap_pairs(&overlaps);
     let agent = holder.agent.unwrap_or("-");
     let lease_label = holder.lease_kind.as_str();
@@ -725,15 +892,54 @@ pub fn format_claim_rejection(eval: &TaskReadiness) -> String {
             lease_kind.as_str(),
             agent.as_deref().unwrap_or("-")
         ),
-        ReadinessBlocker::Recovery { detail, .. } => format!(
-            "task `{}` needs recovery: {detail}. Nothing was changed. Inspect it with `workctl recover {}`",
-            eval.id, eval.id
+        ReadinessBlocker::Recovery { code, detail, .. } if code == UNRECORDED_BRANCH => format!(
+            "task `{}` cannot be claimed yet: {detail}. The ledger was not changed",
+            eval.id
         ),
+        ReadinessBlocker::Recovery { detail, .. } => {
+            // Steps, if there are any, are on the lines below the reason.
+            let (reason, steps) = match detail.split_once('\n') {
+                Some((reason, steps)) => (reason, format!("\n{steps}")),
+                None => (detail.as_str(), String::new()),
+            };
+            format!(
+                "task `{}` needs recovery: {reason}. Nothing was changed. Inspect it with `workctl recover {}`{steps}",
+                eval.id, eval.id
+            )
+        }
         ReadinessBlocker::Config { detail, .. } => format!(
             "task `{}` cannot be claimed until the configuration is repaired: {detail}",
             eval.id
         ),
     }
+}
+
+/// Tells which tasks nobody reviews at the moment, although they were submitted.
+// @spec WCTL-SUM-001, WCTL-READY-002
+#[must_use]
+pub fn awaiting_review(tasks: &[TaskReadiness]) -> Vec<&TaskReadiness> {
+    let waits = |task: &&TaskReadiness| {
+        task.state == "in_review"
+            && !task.blockers.iter().any(|blocker| {
+                matches!(
+                    blocker,
+                    ReadinessBlocker::State {
+                        lease_expires_at: Some(_),
+                        ..
+                    }
+                )
+            })
+    };
+    tasks.iter().filter(waits).collect()
+}
+
+/// Counts the tasks in state `ready` that cannot be claimed now, because something else is in the
+/// way.
+// @spec WCTL-SUM-001, WCTL-READY-002
+#[must_use]
+pub fn count_blocked_ready(tasks: &[TaskReadiness]) -> usize {
+    let blocked = |task: &&TaskReadiness| task.state == "ready" && !task.claimable;
+    tasks.iter().filter(blocked).count()
 }
 
 /// Formats `workctl ready [--all]` text output.
@@ -764,6 +970,7 @@ pub fn format_ready_text(tasks: &[TaskReadiness], include_all: bool) -> Result<S
             writeln!(out, "  blocker {}", format_blocker_line(blocker))
                 .context("failed to format blocker row")?;
         }
+        write_warning_rows(&mut out, eval)?;
     }
     Ok(out)
 }
@@ -771,7 +978,7 @@ pub fn format_ready_text(tasks: &[TaskReadiness], include_all: bool) -> Result<S
 fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
     let claimable: Vec<&TaskReadiness> = tasks.iter().filter(|eval| eval.claimable).collect();
     if claimable.is_empty() {
-        return Ok("No ready tasks.\n".to_owned());
+        return format_nothing_claimable(tasks);
     }
     let mut out = String::new();
     for eval in claimable {
@@ -792,8 +999,42 @@ fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
             eval.scope_paths.join(",")
         )
         .context("failed to format ready row")?;
+        write_warning_rows(&mut out, eval)?;
     }
     Ok(out)
+}
+
+/// Says what an agent without a claimable task can do instead: remove what blocks one, or review.
+// @spec WCTL-READY-002
+fn format_nothing_claimable(tasks: &[TaskReadiness]) -> Result<String> {
+    let mut out = "No ready tasks.\n".to_owned();
+    match count_blocked_ready(tasks) {
+        0 => {}
+        1 => writeln!(
+            out,
+            "1 task in state ready is blocked. `workctl ready --all` says why."
+        )?,
+        count => writeln!(
+            out,
+            "{count} tasks in state ready are blocked. `workctl ready --all` says why."
+        )?,
+    }
+    let waiting: Vec<&str> = awaiting_review(tasks)
+        .iter()
+        .map(|task| task.id.as_str())
+        .collect();
+    if !waiting.is_empty() {
+        writeln!(out, "Waiting for a review: {}", waiting.join(", "))?;
+    }
+    Ok(out)
+}
+
+fn write_warning_rows(out: &mut String, eval: &TaskReadiness) -> Result<()> {
+    for warning in &eval.warnings {
+        writeln!(out, "  warning {}", format_warning_line(warning))
+            .context("failed to format warning row")?;
+    }
+    Ok(())
 }
 
 /// Formats a single-task readiness explanation for `workctl explain <ID>` / `workctl ready --task <ID>`.
@@ -844,7 +1085,30 @@ pub fn format_explain_text(eval: &TaskReadiness) -> Result<String> {
             writeln!(out, "  - {}", format_blocker_line(blocker))?;
         }
     }
+    if !eval.warnings.is_empty() {
+        writeln!(out, "Warnings ({}):", eval.warnings.len())?;
+        for warning in &eval.warnings {
+            writeln!(out, "  - {}", format_warning_line(warning))?;
+        }
+    }
     Ok(out)
+}
+
+/// Formats one warning for text output.
+// @spec WCTL-READY-004
+#[must_use]
+pub fn format_warning_line(warning: &ReadinessWarning) -> String {
+    let ReadinessWarning::InReviewOverlap {
+        task_id,
+        agent,
+        overlaps,
+        ..
+    } = warning;
+    format!(
+        "[in_review_overlap] {task_id} (agent={}) waits for a review: {}",
+        agent.as_deref().unwrap_or("-"),
+        format_overlap_pairs(overlaps)
+    )
 }
 
 /// Formats one blocker for text output.
@@ -936,6 +1200,41 @@ pub fn format_explain_json(eval: &TaskReadiness) -> Result<String> {
     let mut rendered = serde_json::to_string_pretty(eval)?;
     rendered.push('\n');
     Ok(rendered)
+}
+
+/// Runs `workctl ready`.
+// @spec WCTL-READY-001, WCTL-READY-002
+pub fn run_ready(args: &ReadyArgs) -> Result<()> {
+    if let Some(id) = &args.task {
+        return print_explain(id, args.json);
+    }
+    let conn = read_ledger()?;
+    let (now, evaluations) = evaluate_queue(&conn, &repo_root()?)?;
+    let rendered = if args.json {
+        format_ready_json(evaluations, now, args.all)?
+    } else {
+        format_ready_text(&evaluations, args.all)?
+    };
+    output::report(&rendered)?;
+    Ok(())
+}
+
+/// Runs `workctl explain`.
+pub fn run_explain(args: &ExplainArgs) -> Result<()> {
+    print_explain(&args.id, args.json)
+}
+
+// @spec WCTL-READY-001, WCTL-READY-002
+fn print_explain(id: &str, json_output: bool) -> Result<()> {
+    let conn = read_ledger()?;
+    let eval = explain_task(&conn, &repo_root()?, id)?;
+    let rendered = if json_output {
+        format_explain_json(&eval)?
+    } else {
+        format_explain_text(&eval)?
+    };
+    output::report(&rendered)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,0 +1,150 @@
+# Builds, tests and drafts a release for a tag such as v0.2.0. A person signs the draft on their own
+# computer, if there is a signing key, and publishes it; until then nobody can install it. The key
+# never comes here: whoever controls this workflow must not be able to sign. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.100.0"
+  JUST_VERSION: "1.59.0"
+
+jobs:
+  tag:
+    name: Check the tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: check
+        name: The tag names the version in Cargo.toml and is on main
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, but Cargo.toml says $version"
+            exit 1
+          fi
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::the tagged commit is not on main"
+            exit 1
+          }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build for ${{ matrix.system }}
+    needs: [tag, test]
+    strategy:
+      matrix:
+        include:
+          - { system: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { system: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { system: macos-x86_64, os: macos-15-intel, target: x86_64-apple-darwin }
+          - { system: macos-aarch64, os: macos-15, target: aarch64-apple-darwin }
+          - { system: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      ASSET: workctl-${{ needs.tag.outputs.version }}-${{ matrix.system }}${{ matrix.exe }}
+      EXE: ${{ matrix.exe }}
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      # Windows machines without the Visual C++ runtime can run the binary too.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the musl C compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      - name: Install Rust and just
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          rustup default "$RUST_VERSION"
+          cargo install just --locked --version "$JUST_VERSION"
+      - name: Test the exact build that is released
+        run: cargo test --locked --release --target "$TARGET"
+      - name: Collect the binary
+        run: |
+          mkdir dist
+          cargo build --locked --release --target "$TARGET"
+          cp "target/$TARGET/release/workctl$EXE" "dist/$ASSET"
+          chmod 755 "dist/$ASSET"
+      - name: Install it the way users do
+        run: bash scripts/try-installer.sh "dist/$ASSET" "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.system }}
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    name: Draft the release
+    needs: [tag, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Add the installers, font licenses and checksums
+        run: |
+          cp scripts/install.sh scripts/install.ps1 dist/
+          cat crates/workctl/src/dashboard/assets/fonts/*-LICENSE.txt > dist/FONT-LICENSES.txt
+          cd dist
+          test "$(ls workctl-* | wc -l)" -eq 5
+          sha256sum -- * > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      # Attestations of a private repository need GitHub Enterprise Cloud.
+      - name: Attest where the files were built
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Create the draft
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --title "workctl $VERSION" --generate-notes
+      - name: Say what is left to do
+        run: |
+          {
+            echo "The draft of workctl $VERSION is ready. Nobody can install it before it is published."
+            echo
+            if grep -q '[^[:space:]]' crates/workctl/release-key.pub; then
+              echo "**Sign it first.** Add \`SHA256SUMS.minisig\` to the draft, as docs/releasing.md describes. Installed copies refuse the release without it."
+            else
+              echo "There is no signing key, so updates check the files for damage only. docs/releasing.md describes how to create one."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

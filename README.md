@@ -1,42 +1,94 @@
 # workctl
 
-Run Claude, Codex and other coding agents against one Git repository without them overwriting each other. workctl gives each task its own worktree and a lease, keeps overlapping work apart, hands over unfinished work when an agent stops, and merges only what was verified against the current target branch. It works for any language.
+Let separate coding agents work on one project together. A Claude Code session in one terminal, Codex in another and an agent that some other tool started need no common orchestrator, and need not know about each other. Any agent that can run a command on your machine can join.
 
-Everything is local: one binary, one SQLite file inside your repository's Git directory, no accounts and no network access.
+They coordinate through one shared list of tasks in your Git repository. Each agent sees what is ready, takes a task, works in a checkout of its own and hands the result over for review. If one stops halfway, another can pick up its work. workctl publishes only a commit that passed your checks on top of the current target branch. It works for any language.
+
+workctl does not start agents, assign work or talk to a model. You, your agents or an orchestrator do that, and all of them use the same few commands.
+
+Everything stays on your machine: one binary, one SQLite file inside your repository's Git directory, no accounts. Only `workctl update`, and automatic updates if you turn them on, use the network. What your own checks do is up to them.
+
+**workctl coordinates agents that play along. It is not a sandbox.** [What you can rely on](#what-you-can-rely-on) says what it enforces, what depends on the agents and what it does not cover.
 
 > **Status:** private development snapshot. The name, license and release are undecided. Nothing has been published.
 
 ## What it does
 
-| Situation | What happens |
+| When | What happens |
 | --- | --- |
-| Two agents want the same files | The second claim is refused, naming the task, agent, paths and time left. |
+| Agents from different tools join a project | They see the same tasks, owners and history. `ready`, `claim` and `recover` also print JSON for scripts and orchestrators. |
+| A task builds on another one | It cannot be claimed until the task it depends on is done. |
+| An agent takes a task | It gets its own Git worktree and branch, and a lease that others can see. |
 | An agent stops halfway | Its staged, unstaged and untracked work stays put. The task shows as *needs recovery* until someone reviews and resumes it. |
-| The stopped agent wakes up later | Its old claim can no longer renew, finish or pass a write check, even under the same agent name. |
-| The target branch moves after a review | The verified candidate is refused until it is verified again. |
+| An agent finishes | The task waits for review. A reviewer pins the exact commit, runs your checks on it and publishes it. |
 
-## Build
+Some words that come up everywhere:
 
-You need Git, a recent stable Rust toolchain and a C compiler for the bundled SQLite. The integration tests also use [`just`](https://github.com/casey/just). Once built, the binary needs only Git and whatever your own checks use.
+| Word | Meaning |
+| --- | --- |
+| Target branch | The branch that work is published to, `main` unless you choose another. |
+| Scope | The files that a task may change, as patterns such as `src/cart/**`. |
+| Lease | The time for which a task, or a review, belongs to one agent. It can be renewed, and it ends by itself if the agent disappears. |
+| Submission | The commit on the task's branch when the agent ran `finish`. |
+| Candidate | The commit that a review checks and publishes: the submission, or the submission merged with the target branch. |
+
+## What you can rely on
+
+**Enforced by the commands.** This holds as long as the agents use workctl for these steps, in one clone:
+
+- **One holder.** If two agents claim a task at the same moment, one gets it. While a task is claimed, or somebody reviews it, a claim on a task with an overlapping scope is refused, naming the task, agent, paths and time left. Between `finish` and the review, an overlap is only a warning.
+- **Late returns.** When an agent that lost its task wakes up, its old claim can no longer renew, finish or pass a write check, even under the same agent name.
+- **Nothing left behind.** `finish` refuses work that is not committed and lists it. The commit that it submits is recorded, and a review stops if the branch moves afterwards.
+- **What gets published.** `integrate publish` moves the target branch only to the exact commit that passed the checks, and only if the target is still where it was. If it moved, somebody has to prepare and verify a new candidate.
+- **The scope, again.** The review compares every file that a candidate changes with the scope of the task, whether or not anybody checked the commits before. A file outside it needs a reason from the reviewer, which is recorded. A protected file needs a task that was added with `--hotspot`, and there is no way around that in a review.
+- **Unfinished work.** Inspecting or resuming the work of a stopped agent never resets, cleans, stashes or commits anything.
+
+**Only if everybody cooperates:**
+
+- **Edits.** workctl cannot see or stop a program that writes to a file. The scope is compared when somebody commits, if the [hook](#check-every-commit) is installed, and again in the review.
+- **The hook.** `git commit --no-verify` skips it. Without it, an agent that lost its task can still commit with plain Git in the old checkout, and its commit becomes part of what the new owner submits. The review sees which files changed, not who changed them.
+- **The target branch.** Nothing keeps a person or an agent from committing to it, merging into it or pushing it with plain Git. `workctl mark-done` records such a merge afterwards. It cannot refuse what has landed, and it can list what was outside the scope only after [some kinds of merge](#merging-by-hand).
+- **Names.** `--agent` is whatever the caller says. An agent that reviews its own work is recorded as such only if it uses the same name.
+- **Approvals.** Any program that runs as you can approve [checks](#trusting-the-checks), use an [override](#when-a-command-refuses) or run `mark-done`. Overrides are recorded, but workctl cannot tell who gave them.
+
+**Not covered:**
+
+- **An agent that ignores the rules**, or any other program that works in the same folders.
+- **Several clones or machines.** Each clone has a list of its own and knows nothing about the others. The SQLite file must not be shared over a network drive. One clone used from both Windows and WSL has not been tested.
+- **Anyone who can write to the Git directory.** They can read identities, edit the list and move branches.
+- **The moment between looking and acting.** A file that a program writes after `finish` or `gc-worktrees` has inspected a checkout, and before the command is done, is not noticed. `gc-worktrees --apply` deletes it with the checkout.
+- **What your checks do.** They run with your permissions and see everything in the checkout, also files that Git ignores.
+
+## Install
+
+You need Git 2.36 or later. **There is no release to download yet**, so for now build workctl once from this repository. That takes a recent stable Rust toolchain (1.100 is what it is tested with) and a C compiler for the bundled SQLite:
 
 ```sh
-cargo build --locked
-cargo test --locked
-cargo run --locked --example recovery_demo   # the recovery story, in a temporary repository
+cargo install --locked --path crates/workctl   # puts workctl in ~/.cargo/bin, which Rust adds to your PATH
 ```
 
-The binary is `target/debug/workctl`, or `target\debug\workctl.exe` on Windows. The examples below assume it is on your `PATH`.
+workctl is developed and tested on Windows. For every pull request and every change to `main`, GitHub also runs the tests on Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+
+An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is ready for the first release. [Installing and updating](docs/installing.md) describes it.
 
 ## Quickstart
 
-Run this in a repository with at least one commit on `main`. Task worktrees are created beside it, as `../wt-<task>`. For another branch, or a project that does not use Cargo and `just`, see [Configuration](#configuration).
+Without a configuration, workctl runs `just check` and `just test` as checks and protects files of a Rust project. For anything else, do the short [Configuration](#configuration) first. Then run this in your project:
 
 ```sh
-echo .worktree-lease.json >> .gitignore      # then commit it
-workctl init
+workctl init --hook
 workctl add CART-1 --segment cart --title "Round totals" --scope "src/cart/**"
 workctl claim CART-1 --agent claude-1
 ```
+
+`init` does the setup that is still missing, and is safe to repeat:
+
+- **No Git repository?** It asks whether to create one. An agent without a terminal is told to ask you, and then runs `workctl init --create-repo`.
+- **No commits?** It makes an empty first commit. Your files stay uncommitted, and agents see only committed work, so commit what they need.
+- **Lease files** are ignored through `.git/info/exclude`. Your `.gitignore` is not changed.
+- **The commit hook** is installed only with `--hook`. See [Check every commit](#check-every-commit).
+
+`claim` creates the task's worktree and branch, `../wt-cart-1` on `task/cart-1`, from the tip of `main`.
 
 `claim` prints a **claim identity** once. It proves that you are the one holding this claim, so keep it in the environment of the process doing the work:
 
@@ -44,19 +96,109 @@ workctl claim CART-1 --agent claude-1
 export WORKCTL_CLAIM=f1-...                  # PowerShell: $env:WORKCTL_CLAIM = "f1-..."
 cd ../wt-cart-1
 # edit and git add
-workctl verify-write                         # also works as a pre-commit hook
+workctl verify-write                         # the hook runs this too
 git commit -m "Round totals"
 workctl heartbeat CART-1 --agent claude-1    # leases last 30 minutes by default
 workctl finish CART-1 --agent claude-1 --summary "Rounds half up"
 ```
 
-A reviewer then runs `workctl integrate claim`, `verify` and `publish`. See `workctl integrate --help`.
-
 Watch everything with `workctl summary`, or open the read-only dashboard with `workctl dashboard`.
+
+### Scopes
+
+A scope is a list of paths from the top of the repository, separated by commas. `*` and `?` stay within one folder, and `**` goes through any number of them:
+
+| Scope | Files |
+| --- | --- |
+| `src/cart/**` or `src/cart/` | everything in that folder |
+| `src/cart/*.js` | the `.js` files directly in it |
+| `package.json` | that file |
+| `src/cart` | only a *file* of that name. For a folder, add `/` or `/**`. |
+
+`add` refuses a path that starts with a slash or a drive, contains `..`, points into `.git`, or uses braces such as `src/{a,b}/**`. Write `src/a/**,src/b/**` instead. A commit must match the spelling of the scope exactly. Two tasks overlap even if their scopes differ in letter case.
+
+## Review and publish
+
+The reviewer pins the submission, checks it and publishes it, in a clean checkout of the commit. If the submission already contains the current target branch, that is the checkout of the task:
+
+```sh
+cd ../wt-cart-1
+workctl integrate claim CART-1 --agent codex-1
+export WORKCTL_REVIEW=r1-...                 # printed by claim, once
+workctl integrate verify CART-1 --agent codex-1
+workctl integrate publish CART-1 --agent codex-1
+```
+
+`integrate claim` prints a **review identity**. Like the one of a claim, it proves that you hold this review. `integrate status` shows everybody else who reviews what.
+
+`verify` first compares the changed files with the scope. Then it runs your checks. `publish` moves the local target branch and updates its checkout, if there is one. It never pushes. If that checkout has uncommitted work, or an ignored file would be overwritten, it refuses.
+
+Sending work back is `workctl integrate release CART-1 --agent codex-1`, then `workctl reopen CART-1 --reason "..."`. The next claim continues on the same branch.
+
+### If the target branch moved
+
+`integrate claim` then says that the candidate does not contain the current target. The reviewer merges the two. The task's branch must stay as it was submitted, so do this without a branch, in the checkout of the task:
+
+```sh
+cd ../wt-cart-1
+git switch --detach task/cart-1
+git merge main                               # resolve conflicts, then git add and git commit
+workctl integrate claim CART-1 --agent codex-1 --candidate HEAD
+export WORKCTL_REVIEW=r1-...
+workctl integrate verify CART-1 --agent codex-1
+workctl integrate publish CART-1 --agent codex-1
+git switch task/cart-1                       # so that cleanup recognizes the checkout
+```
+
+The hook accepts these commits because the task is in review and they contain the submission. Only the difference from the target counts against the scope, not what others published in the meantime.
+
+### Merging by hand
+
+You can also merge without publishing, and tell workctl afterwards. Your checks do not run, and no file is refused:
+
+```sh
+git switch main
+git merge --no-ff task/cart-1
+workctl mark-done CART-1
+```
+
+`mark-done` works only if the target contains the submission. It lists and records every file that the submission changed although the task may not: files outside the scope, and protected files. For that, it has to know the target as it was before. The merge commit shows it, and so does a review of this submission that was claimed before the merge.
+
+**After a fast-forward without such a review, nothing is compared, not even with the protected files.** Plain `git merge` makes a fast-forward whenever the target has not moved, so use `--no-ff`. The same happens if somebody merges the target into the work first and then fast-forwards the target to the result. `mark-done` still completes the task. It says that the changes could not be compared, and records that.
+
+## Check every commit
+
+```sh
+workctl init --hook
+```
+
+This installs a Git `pre-commit` hook. In the checkout of a task, it refuses a commit without a valid `WORKCTL_CLAIM`, with files outside the scope, or to the task's branch after `finish`. In every other checkout it stays silent, so your own commits go on as before. Without the hook, commits are checked only when an agent runs `workctl verify-write` itself.
+
+A hook that somebody else wrote is never changed, and neither is a hooks folder outside this clone, such as a global one or that of husky. `init` then prints the line to add. If your clone sets `core.hooksPath` to a relative folder, `init` says how to make the hook run in task checkouts too.
+
+**Its limits.** `git commit --no-verify` skips it. Git does not run it for a merge, rebase, cherry-pick or revert that completes without a conflict. It checks commits, not edits and not pushes. It needs the copy of workctl that installed it, or one on your `PATH`: without any, it stops commits only where a lease file or a `task/` branch shows that the checkout belongs to a task. The review compares all files with the scope again, but it cannot tell who made a commit.
+
+## When a command refuses
+
+A command that cannot vouch for something stops and says what it found. Some refusals can be overridden. The override and what it let through are recorded in the history, which `workctl timeline CART-1` shows.
+
+| Refused | If you want it anyway |
+| --- | --- |
+| `finish`, because of uncommitted changes or an unfinished merge | `--allow-dirty` submits without them |
+| `finish`, because the target already contains the commit | `--allow-empty`, for a task that needed no commit |
+| `finish` or `heartbeat`, because the lease expired and somebody claimed overlapping work | none; try again when nobody holds that work any more |
+| `finish`, because the checkout cannot be read or is not the recorded one | none; repair it first |
+| `claim`, because the task's branch has commits that workctl does not know | `--adopt-branch`, if they belong to the task |
+| `integrate verify`, because of files outside the scope | `--allow-out-of-scope "<REASON>"` |
+| `integrate verify`, because of a protected file | none; the task has to be added with `--hotspot` |
+| `reopen`, because somebody reviews the task | `--force --reason "<TEXT>"`, or the identity of that review |
+| `gc-worktrees`, because of ignored files such as `.env` | `--include-ignored`, after you read the list |
 
 ## Agent flow
 
 Open the local URL printed by `workctl dashboard`. Select **Demo** for an in-memory simulation, or open `crates/workctl/src/dashboard/assets/index.html` directly for the same demo offline. Refresh restarts the simulation. Replies in the demo affect only that browser tab.
+
+The dashboard listens only on your own machine and changes nothing.
 
 The live map refreshes every five seconds while visible. Select the queue to see claimable tasks or an agent to inspect its assignment. Mint routes show work, violet routes show submissions, and amber routes mark questions and other interventions. Motion represents assignment state. It does not measure progress. **Pause motion** leaves live updates on. The map also respects reduced motion.
 
@@ -87,6 +229,22 @@ If the checkout is not what workctl expects, such as another repository, a link,
 
 An expired task with a clean checkout needs none of this. Claim it as usual.
 
+Make sure that the old agent has really stopped before you resume its work. Its claim is worthless, but a program that still runs in that folder can go on writing files there.
+
+## Cleaning up
+
+```sh
+workctl gc-worktrees                     # shows what could go, changes nothing
+workctl gc-worktrees --apply             # deletes those checkouts and their merged branches
+```
+
+Cleanup removes a checkout only if its task is done, its branch is merged into the target, it has no uncommitted changes, and it is at the place that workctl recorded for the task. It keeps a checkout that holds anything Git would delete without a word:
+
+- **Ignored files**, such as `.env` or a local database. They are listed. `--include-ignored` accepts them. Build output that can be made again belongs in `disposable_files`; the `rust` profile has `target/**` there.
+- **Other repositories, worktrees and submodules**, junctions and folder links on Windows, other mounted file systems, and folders that cannot be read. No option overrides these. Remove the obstacle or delete the checkout yourself.
+
+Everything is looked at again right before each removal. Close programs that work in a finished checkout first, because a file that they write after that moment is deleted too. If a checkout cannot be removed completely, the report says `FAILED` and what is left.
+
 ## Configuration
 
 Without a configuration file, workctl publishes to `main`, runs `just check` and `just test`, and protects a built-in list of Rust project files. To change that, commit a `workctl.toml` at the root of the repository:
@@ -100,9 +258,13 @@ worktree_path = "../wt-{id}"         # relative to the primary checkout
 lease_minutes = 45
 protected_files = ["package.json", "package-lock.json", "infra/**"]
 checks = [["npm", "run", "lint"], ["npm", "test"]]
+self_review = false                  # an agent may not review a task that it held
+disposable_files = ["node_modules/**", "dist/**"]   # ignored files that cleanup may delete
 ```
 
-Only `schema_version` and `profile` are required. The `generic` profile assumes no toolchain: it has no protected files and no checks until you list them. The `rust` profile fills in today's defaults and also accepts `spec_check = false`.
+Only `schema_version` and `profile` are required. The `generic` profile assumes no toolchain: it has no protected files, no disposable files and no checks until you list them. Without checks, nothing can be verified or published. The `rust` profile fills in today's defaults and also accepts `spec_check = false`. `self_review` is `true` unless you change it. workctl then allows a self-review and marks it.
+
+A protected file can be changed only by a task that was added with `--hotspot`. Only one such task can be claimed or under review at a time.
 
 ```sh
 workctl config --check               # validate the file before you commit it
@@ -126,7 +288,7 @@ workctl trust --accept <DIGEST>
 workctl trust --revoke
 ```
 
-Approval is stored in the ledger inside your Git directory. It is never committed, pushed or cloned. If a command, an argument or the order changes, the new list needs approval. The built-in `just` checks come from workctl and need none.
+Approval is stored in the ledger, the SQLite file inside your Git directory. It is never committed, pushed or cloned. If a command, an argument or the order changes, the new list needs approval. The built-in `just` checks come from workctl and need none.
 
 ### Changing the file later
 
@@ -137,18 +299,37 @@ Approval is stored in the ledger inside your Git directory. It is never committe
 
 ## Limits
 
-- **Cooperative.** Leases coordinate tools that use workctl. They cannot stop another process from writing to a file, and `verify-write` protects commits only if your agent or a Git hook runs it.
-- **Identity, not security.** Anyone who can read the SQLite file can read the current claim identity.
-- **A lost identity cannot be reprinted.** Wait for the lease to expire, then recover the task.
-- **Ignored files are not counted** as unfinished work. They stay in place.
-- **One machine.** The SQLite file must not be shared over a network drive.
+[What you can rely on](#what-you-can-rely-on) has the limits that matter most. Some more:
+
+- **Identity, not security.** An identity keeps cooperating agents apart. Anyone who can read the SQLite file can read the current ones.
+- **A lost identity cannot be reprinted.** Wait for the lease to expire, then recover the task, or claim the review again.
+- **Ignored files are not counted** as unfinished work. They stay in place, and a new owner does not hear about them.
+- **Ignored files can influence the checks.** `verify` says how many there are, because a test can pass thanks to a file that nobody else has. It does not refuse them.
+- **A slow publication makes others wait.** While `publish` updates the target branch and its checkout, other commands that write wait for up to 60 seconds and then fail with a message. Repeat them.
+- **Old copies.** Copies of workctl that call themselves 0.1.0 can still open the ledger of this version and write to it, without its rules. Replace them. Later copies refuse a ledger that is newer than they are.
 - **Trust covers the command, not what it runs.** Approving `npm test` approves whatever `package.json` says at the time, including in a candidate you have not read. Checks run with your permissions and no sandbox.
 - **Trust is cooperative too.** Any process that can run workctl as you can also run `workctl trust --accept`.
 - **No shell for checks.** Each check is a program with exact arguments. For pipes or variables, call a script. On Windows, `.cmd` and `.bat` programs such as `npm` still pass through `cmd.exe`.
-- **Simple patterns.** `protected_files` understands `*`, `?` and `**`, relative to the repository root.
+- **Simple patterns.** Scopes, `protected_files` and `disposable_files` understand `*`, `?` and `**`, relative to the repository root.
+
+## Development
+
+```sh
+cargo build --locked                         # target/debug/workctl
+cargo test --locked                          # also needs just (https://github.com/casey/just) and curl
+cargo run --locked --example recovery_demo   # the recovery story, in a temporary repository
+```
+
+Once built, the binary needs only Git and whatever your own checks use. Updates also need `curl`, or the GitHub CLI.
+
+workctl is developed with workctl. [AGENTS.md](AGENTS.md) describes how, and applies to everyone who changes this repository.
 
 ## Documentation
 
+- [Installing and updating](docs/installing.md)
+- [Releasing](docs/releasing.md), for maintainers
 - [Design](docs/intent/workctl/workctl-design.md), including the transfer sequence and what each interruption leaves behind
-- [Specification](docs/intent/workctl/workctl-specs.md), whose IDs are referenced by the code and checked by `workctl spec-check`
+- [Specification](docs/intent/workctl/workctl-specs.md), whose IDs mark the code and tests that belong to them. `workctl spec-check` finds references to an ID that does not exist
+- [Hardening record](docs/hardening-plan.md): what a review of the first version found, how it was fixed, and what is still open
+- [Portability plan](docs/portability-test-plan.md): what has been tested on which system
 - [Changelog](CHANGELOG.md)

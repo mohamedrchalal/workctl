@@ -12,14 +12,23 @@ pub(super) mod server;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, clap::Args)]
+pub(super) struct DashboardArgs {
+    /// Local address for the embedded dashboard.
+    #[arg(long, default_value = "127.0.0.1:4317")]
+    bind: SocketAddr,
+}
+
 #[derive(Debug)]
 pub(super) struct DashboardContext {
     pub common_dir: PathBuf,
     pub repository: PathBuf,
 }
 
+/// Runs `workctl dashboard`.
 // @spec WCTL-DASH-002
-pub(super) fn serve(bind: SocketAddr) -> Result<()> {
+pub(super) fn run(args: &DashboardArgs) -> Result<()> {
+    let bind = args.bind;
     ensure!(bind.ip().is_loopback(), "dashboard must bind to loopback");
     let context = DashboardContext {
         common_dir: crate::git::git_common_dir()?,

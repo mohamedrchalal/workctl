@@ -3,13 +3,17 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
-use crate::git::{collect_files_with_suffix, read_text_file};
+use crate::config::{CONFIG_FILE, Profile};
+use crate::db::open_db_readonly;
+use crate::git::{collect_files_with_suffix, git_common_dir, read_text_file, repo_root};
+use crate::output::say;
+use crate::rules::load_with_note;
 
 /// Runs the repository-wide `@spec` linkage check and returns the number of verified annotations.
 // @spec WCTL-SPEC-001
-pub fn run_spec_check(repo_root: &Path) -> Result<usize> {
+fn run_spec_check(repo_root: &Path) -> Result<usize> {
     let defined = load_defined_specs(repo_root)?;
     let crates_dir = repo_root.join("crates");
     let rust_files = collect_files_with_suffix(&crates_dir, ".rs")?;
@@ -108,6 +112,26 @@ fn is_valid_spec_id(token: &str) -> bool {
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             && seg.bytes().any(|b| b.is_ascii_uppercase())
     })
+}
+
+/// Runs `workctl spec-check`.
+// @spec WCTL-SPEC-001, WCTL-CFG-010
+pub fn run() -> Result<()> {
+    let root = repo_root()?;
+    let conn = open_db_readonly(&git_common_dir()?)?;
+    let config = load_with_note(conn.as_ref(), &root)?.config;
+    if config.profile == Profile::Generic {
+        bail!(
+            "spec-check reads Rust sources; the `generic` profile in `{CONFIG_FILE}` does not include it"
+        );
+    }
+    ensure!(
+        config.spec_check,
+        "spec-check is turned off by `spec_check = false` in `{CONFIG_FILE}`"
+    );
+    let verified = run_spec_check(&root)?;
+    say!("spec-check passed ({verified} @spec annotation(s) verified)")?;
+    Ok(())
 }
 
 #[cfg(test)]
