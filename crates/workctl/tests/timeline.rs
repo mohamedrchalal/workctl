@@ -8,46 +8,27 @@ mod folder;
 mod identity;
 #[path = "support/repository.rs"]
 mod repository;
+#[path = "support/review.rs"]
+mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
-use std::process::Output;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use runner::{ok, run};
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
-
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
-}
 
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-timeline")?;
     let repo = root.join("repo");
     repository::create(&repo, "main", "")?;
-    write_file(&repo, "base.txt", "base\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;
     if init_db {
@@ -76,7 +57,7 @@ fn add_task(repo: &Path, id: &str, scope: &str) -> Result<()> {
 
 fn commit_task_file(tree: &Path, id: &str, body: &str) -> Result<()> {
     let file_name = format!("{}.txt", id.to_lowercase());
-    write_file(tree, &file_name, body)?;
+    fs::write(tree.join(&file_name), body)?;
     ok(tree, "git", &["add", &file_name])?;
     ok(tree, "git", &["commit", "-m", &format!("work for {id}")])?;
     Ok(())

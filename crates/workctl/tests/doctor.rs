@@ -2,53 +2,36 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/fingerprint.rs"]
+mod fingerprint;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
 #[path = "support/repository.rs"]
 mod repository;
+#[path = "support/review.rs"]
+mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
+use runner::{ok, run};
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
-
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
-}
 
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-doctor")?;
     let repo = root.join("repo");
     repository::create(&repo, "main", "")?;
-    write_file(&repo, "base.txt", "base\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;
     if init_db {
@@ -77,33 +60,10 @@ fn add_task(repo: &Path, id: &str, scope: &str, depends: &str) -> Result<()> {
 
 fn commit_task_file(tree: &Path, id: &str, body: &str) -> Result<()> {
     let file_name = format!("{}.txt", id.to_lowercase());
-    write_file(tree, &file_name, body)?;
+    fs::write(tree.join(&file_name), body)?;
     ok(tree, "git", &["add", &file_name])?;
     ok(tree, "git", &["commit", "-m", &format!("work for {id}")])?;
     Ok(())
-}
-
-fn db_fingerprint(repo: &Path) -> Result<String> {
-    let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
-    let mut task_stmt = conn.prepare(
-        "SELECT id, state, COALESCE(agent, ''), fence_token, COALESCE(lease_expires_at, -1), updated_at
-         FROM tasks ORDER BY id",
-    )?;
-    let tasks: Vec<String> = task_stmt
-        .query_map([], |row| {
-            Ok(format!(
-                "{}:{}:{}:{}:{}:{}",
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let event_count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-    Ok(format!("{}\nevents={event_count}", tasks.join("\n")))
 }
 
 fn parse_doctor_json(raw: &str) -> Result<Value> {
@@ -220,7 +180,7 @@ fn detects_prunable_done_dirty_and_missing_active_worktrees() -> Result<()> {
         add_task(repo, "T-DIRTY", "t-dirty.txt", "")?;
         ok(repo, WORKCTL, &["claim", "T-DIRTY", "--agent", "worker"])?;
         let wt_dirty = repo.with_file_name("wt-t-dirty");
-        write_file(&wt_dirty, "scratch.txt", "uncommitted\n")?;
+        fs::write(wt_dirty.join("scratch.txt"), "uncommitted\n")?;
 
         // Warnings only -> strict mode still exits 0.
         let warn_out = run(repo, WORKCTL, &["doctor", "--json", "--strict"])?;
@@ -438,7 +398,7 @@ fn doctor_is_strictly_read_only_preserving_db_mtime_contents_and_missing_db() ->
         let meta_before = fs::metadata(&db_path)?;
         let mtime_before = meta_before.modified()?;
         let len_before = meta_before.len();
-        let fp_before = db_fingerprint(repo)?;
+        let fp_before = fingerprint::of(repo)?;
 
         let json_a = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
         let json_b = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
@@ -457,7 +417,7 @@ fn doctor_is_strictly_read_only_preserving_db_mtime_contents_and_missing_db() ->
             "workctl doctor must not modify workctl.db size"
         );
         ensure!(
-            db_fingerprint(repo)? == fp_before,
+            fingerprint::of(repo)? == fp_before,
             "workctl doctor must not mutate tasks or events"
         );
 
@@ -485,7 +445,7 @@ fn a_checkout_without_an_index_is_not_called_changed() -> Result<()> {
         let place = tree.to_string_lossy();
         let add = ["worktree", "add", "-b", "by-hand", "--no-checkout", &place];
         ok(repo, "git", &add)?;
-        write_file(repo, ".git/worktrees/by-hand/locked", "initializing\n")?;
+        fs::write(repo.join(".git/worktrees/by-hand/locked"), "initializing\n")?;
 
         let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
         ensure!(seen["worktrees"]["dirty_worktrees"] == serde_json::json!([]));
@@ -508,7 +468,7 @@ fn a_checkout_without_an_index_is_not_called_changed() -> Result<()> {
 
         // Somebody can lock a complete checkout too. Then its changes are real.
         ok(&tree, "git", &["reset", "--hard"])?;
-        write_file(&tree, "base.txt", "changed\n")?;
+        fs::write(tree.join("base.txt"), "changed\n")?;
         let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
         ensure!(
             seen["worktrees"]["dirty_worktrees"][0]["branch"] == "by-hand",
@@ -532,7 +492,7 @@ fn a_checkout_that_disappears_while_doctor_looks_is_left_out() -> Result<()> {
         let leaving = root.join("a-leaving");
         let staying = root.join("b-staying");
         commit_task_file(&staying, "T-1", "same\n")?;
-        write_file(&leaving, "new.txt", "new\n")?;
+        fs::write(leaving.join("new.txt"), "new\n")?;
         let dirty = || -> Result<Value> {
             let seen = parse_doctor_json(&ok(repo, WORKCTL, &["doctor", "--json"])?)?;
             ensure!(
@@ -544,15 +504,14 @@ fn a_checkout_that_disappears_while_doctor_looks_is_left_out() -> Result<()> {
         let before = dirty()?;
         ensure!(before[0]["branch"] == "a-leaving", "{before:#}");
 
-        write_file(
-            root,
-            "leave.sh",
+        fs::write(
+            root.join("leave.sh"),
             "cd \"$(dirname \"$0\")\" && [ -d a-leaving ] && mv a-leaving left\ncat\n",
         )?;
         let script = root.join("leave.sh").to_string_lossy().replace('\\', "/");
         let clean = format!("sh '{script}'");
         ok(repo, "git", &["config", "filter.leave.clean", &clean])?;
-        write_file(repo, ".git/info/attributes", "t-1.txt filter=leave\n")?;
+        fs::write(repo.join(".git/info/attributes"), "t-1.txt filter=leave\n")?;
         let file = File::options().write(true).open(staying.join("t-1.txt"))?;
         file.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600))?;
         drop(file);
