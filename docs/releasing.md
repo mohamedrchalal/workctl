@@ -4,7 +4,7 @@
 
 ## Before the first release
 
-1. **Choose a license** and add its text. `Cargo.toml` says `MIT OR Apache-2.0`, but the repository has no license file and the README says it is undecided. The licenses of the bundled Rust crates should be shipped too. Those of the dashboard fonts already are.
+1. **Ship the licenses.** workctl is under `MIT OR Apache-2.0`, and both texts are in the repository. The release workflow does not add them yet, nor the licenses of the bundled Rust crates. Those of the dashboard fonts already are.
 2. **Decide who should be able to download.** While the repository is private, installing takes access and a GitHub login.
 3. **Get CI green on Linux, macOS and Windows.** It runs for every pull request and every change to `main`, and GitHub shows the state of the latest run. The first one failed, because of faults in the tests. The [portability plan](portability-test-plan.md#the-first-run-on-github) says what it showed. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
 4. In the repository settings, turn on **release immutability**, so that a published tag or file cannot be replaced, and protect `main` and `v*` tags. Not every plan offers these for private repositories.

@@ -4,7 +4,7 @@ This page says what has run where, which gaps the first review found, and what h
 
 ## Verdict
 
-**Not ready for a portable release.** For macOS, this page has evidence only for the debug build, from the first run on GitHub. For Linux on arm64 and for Intel Macs there is none, because workctl has never been compiled there. The workflow that builds a release has never run.
+**Not ready for a portable release.** On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is none, because workctl has never been compiled there. The workflow that builds a release has never run.
 
 CI runs the tests on Linux, macOS and Windows for every pull request and every change to `main`. GitHub shows the state of the latest run. This page does not follow it.
 
@@ -15,7 +15,7 @@ CI runs the tests on Linux, macOS and Windows for every pull request and every c
 | Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 399 of 399 tests pass. Release build: 283 of 283 |
 | The same with Git 2.56.1 | Debug build: 399 of 399. Release build: 283 of 283. Formatting, clippy, `spec-check`, `config --check` and the recovery demo pass, in a checkout like the one on GitHub: one commit, no local branch and no Git identity |
 | The same with the temp folder behind a link, as on macOS, once with each Git | Debug build: 399 of 399. Release build: 283 of 283 |
-| Ubuntu 24.04 x86_64, macOS 15 on Apple silicon and Windows Server 2025 x86_64, all on GitHub | Debug build only, at `5d8068f`. See [the first run](#the-first-run-on-github) |
+| Ubuntu 24.04 x86_64, macOS 15 on Apple silicon and Windows Server 2025 x86_64, all on GitHub | At `9e7f787`: debug and release tests pass on all three. The [first run](#the-first-run-on-github), at `5d8068f`, failed |
 | Linux on arm64, macOS on Intel | None |
 
 All used Rust 1.100. `86bc171` is the last commit that changed code, tests or the workflow. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
