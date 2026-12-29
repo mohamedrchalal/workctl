@@ -1,29 +1,23 @@
 //! `finish` and `reopen`, and the commit that a submission is pinned to.
 
 use std::fmt::Write;
-use std::fs;
-use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
 
-use crate::checkout::{
-    ChangedFile, Checkout, CheckoutStatus, LeaseFile, Operation, RepoLayout, paused_branch_at,
-    peek_lease_file,
-};
+use crate::checkout::{ChangedFile, CheckoutStatus, Operation, RepoLayout};
 use crate::db::{
     TaskRecord, append_event, begin, blockers_since_expiry, fetch_task, held_task, list_tasks,
     now_epoch_secs, open_ledger,
 };
-use crate::git::{current_branch, repo_root, run_git};
+use crate::git::repo_root;
 use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
 use crate::lease::{ClaimIdentity, IdentityArg};
 use crate::output::say;
 use crate::readiness::{OpenIntegrationLease, find_live_review, format_blocker_line};
 use crate::rules;
-use crate::worktrees::same_path;
 
 #[derive(Debug, clap::Args)]
 pub struct FinishArgs {
@@ -231,10 +225,10 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
         .expected_path
         .as_deref()
         .map_or_else(String::new, |path| layout.display(path));
-    let missing = is_missing(&checkout);
+    let missing = checkout.is_missing();
     if missing || checkout.status == CheckoutStatus::Absent {
         ensure!(
-            !is_moved_checkout(&here, task, &checkout)?,
+            !checkout.is_moved_to(&here, &task.id)?,
             "cannot finish `{0}` from this folder. It is the checkout of `{0}`, which belongs at `{place}`. Move it back and run `git worktree repair` in it. No option skips this",
             task.id
         );
@@ -247,7 +241,7 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
         }));
     }
     ensure!(
-        checkout.resumable() || is_detached_for_now(&checkout)?,
+        checkout.resumable() || checkout.is_detached_for_now()?,
         "cannot finish `{}`, because its checkout cannot be checked for uncommitted work: {}. No option skips this",
         task.id,
         checkout
@@ -265,68 +259,6 @@ fn inspect_checkout(conn: &Connection, task: &TaskRecord) -> Result<Inspection> 
     } else {
         Inspection::Unfinished(left)
     })
-}
-
-/// Tells a deleted checkout that Git still has registered from one that is out of reach. A missing
-/// parent folder can be a drive that is not connected.
-// @spec WCTL-HAND-001
-fn is_missing(checkout: &Checkout) -> bool {
-    let missing = checkout
-        .problem
-        .as_ref()
-        .is_some_and(|problem| problem.code == "missing_checkout");
-    let parent_exists = checkout
-        .expected_path
-        .as_deref()
-        .and_then(Path::parent)
-        .is_some_and(Path::is_dir);
-    missing && parent_exists
-}
-
-/// Returns `true` if the caller stands in the task's checkout, although it is not where it belongs.
-///
-/// The branch alone does not show that, because a rebase detaches HEAD. Git's registration names
-/// the old place until `git worktree repair` runs, and the lease file moves with the folder.
-// @spec WCTL-HAND-001
-fn is_moved_checkout(here: &Path, task: &TaskRecord, checkout: &Checkout) -> Result<bool> {
-    if current_branch()? == checkout.expected_branch {
-        return Ok(true);
-    }
-    if matches!(peek_lease_file(here), LeaseFile::Present(lease) if lease.task_id == task.id) {
-        return Ok(true);
-    }
-    let git_dir = run_git(Some(here), &["rev-parse", "--absolute-git-dir"])?;
-    let git_dir = Path::new(&git_dir);
-    // The primary checkout has no such file.
-    let Ok(registered) = fs::read_to_string(git_dir.join("gitdir")) else {
-        return Ok(false);
-    };
-    let registered = git_dir.join(registered.trim());
-    let (Some(registered), Some(expected)) =
-        (registered.parent(), checkout.expected_path.as_deref())
-    else {
-        return Ok(false);
-    };
-    // The folder itself does not exist, so only its parent can be compared as a path.
-    Ok(registered.file_name() == expected.file_name()
-        && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
-}
-
-/// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
-/// branch, this is still the task's checkout, with an operation in progress.
-// @spec WCTL-HAND-001
-fn is_detached_for_now(checkout: &Checkout) -> Result<bool> {
-    let Some(root) = checkout.observed_path.as_deref() else {
-        return Ok(false);
-    };
-    let detached = checkout
-        .problem
-        .as_ref()
-        .is_some_and(|problem| problem.code == "detached_head");
-    if !detached || !checkout.operation.is_some_and(Operation::detaches_head) {
-        return Ok(false);
-    }
-    Ok(paused_branch_at(root)?.as_deref() == Some(checkout.expected_branch.as_str()))
 }
 
 /// Loads the task for its holder, who may finish it after the lease expired only if nothing is in

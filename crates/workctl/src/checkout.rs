@@ -15,7 +15,8 @@ use serde::Serialize;
 use crate::command;
 use crate::db::{TaskRecord, fetch_task, open_db_readonly};
 use crate::git::{
-    checked_git_output, complete_git_output, git_output, hash_bytes, run_git, show_path,
+    checked_git_output, complete_git_output, current_branch, git_output, hash_bytes, run_git,
+    show_path,
 };
 use crate::lease::{LeaseLock, WorktreeLease};
 use crate::readiness::is_active_task_claim;
@@ -37,6 +38,10 @@ pub const AMBIGUOUS_BRANCH: &str = "ambiguous_branch";
 pub const UNREADABLE_BRANCH: &str = "unreadable_branch";
 /// Code for a checkout that nobody can judge, because the task is changing hands at this moment.
 pub const BEING_CLAIMED: &str = "being_claimed";
+/// Code for a checkout that Git has registered, but that is not there.
+const MISSING_CHECKOUT: &str = "missing_checkout";
+/// Code for a checkout that is on no branch.
+const DETACHED_HEAD: &str = "detached_head";
 
 /// Longest accepted task ID. Keeps worktree paths usable on Windows.
 const MAX_ID_LEN: usize = 100;
@@ -340,6 +345,60 @@ impl Checkout {
             .context("a verified checkout has no path")
     }
 
+    fn has_problem(&self, code: &str) -> bool {
+        self.problem
+            .as_ref()
+            .is_some_and(|problem| problem.code == code)
+    }
+
+    /// Tells a deleted checkout that Git still has registered from one that is out of reach. A
+    /// missing parent folder can be a drive that is not connected.
+    // @spec WCTL-HAND-001
+    #[must_use]
+    pub fn is_missing(&self) -> bool {
+        let parent = self.expected_path.as_deref().and_then(Path::parent);
+        self.has_problem(MISSING_CHECKOUT) && parent.is_some_and(Path::is_dir)
+    }
+
+    /// Returns `true` if the caller stands in this checkout of the task `id`, although `here` is not
+    /// where it belongs.
+    ///
+    /// The branch alone does not show that, because a rebase detaches HEAD. Git's registration names
+    /// the old place until `git worktree repair` runs, and the lease file moves with the folder.
+    // @spec WCTL-HAND-001
+    pub fn is_moved_to(&self, here: &Path, id: &str) -> Result<bool> {
+        if current_branch()? == self.expected_branch || lease_names(here, id) {
+            return Ok(true);
+        }
+        let git_dir = git_dir_at(here)?;
+        // The primary checkout has no such file.
+        let Ok(Some(registered)) = read_note(&git_dir.join("gitdir")) else {
+            return Ok(false);
+        };
+        let registered = git_dir.join(registered.trim());
+        let (Some(registered), Some(expected)) =
+            (registered.parent(), self.expected_path.as_deref())
+        else {
+            return Ok(false);
+        };
+        // The folder itself does not exist, so only its parent can be compared as a path.
+        Ok(registered.file_name() == expected.file_name()
+            && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
+    }
+
+    /// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
+    /// branch, this is still the task's checkout, with an operation in progress.
+    // @spec WCTL-HAND-001
+    pub fn is_detached_for_now(&self) -> Result<bool> {
+        let paused = self.operation.is_some_and(Operation::detaches_head);
+        match &self.observed_path {
+            Some(root) if paused && self.has_problem(DETACHED_HEAD) => {
+                paused_on(root, &self.expected_branch)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Lists changed files in Git's order.
     #[must_use]
     pub fn files(&self) -> Vec<ChangedFile> {
@@ -593,10 +652,8 @@ impl RepoLayout {
     /// rebase or bisect notes the branch that it started on.
     // @spec WCTL-HAND-001
     pub fn detached_elsewhere(&self, task: &TaskRecord, branch: &str) -> Option<&Path> {
-        let belongs = |root: &Path| {
-            matches!(peek_lease_file(root), LeaseFile::Present(lease) if lease.task_id == task.id)
-                || paused_branch_at(root).is_ok_and(|paused| paused.as_deref() == Some(branch))
-        };
+        let belongs =
+            |root: &Path| lease_names(root, &task.id) || paused_on(root, branch).unwrap_or(false);
         self.worktrees
             .iter()
             .filter(|entry| entry.role == WorktreeRole::Linked)
@@ -879,7 +936,7 @@ impl RepoLayout {
                     .map_or_else(String::new, |name| format!(" during a {name}"));
                 let detail =
                     format!("`{shown}` has a detached HEAD{during}, expected branch `{expected}`");
-                return checkout.refuse(Problem::new("detached_head", detail));
+                return checkout.refuse(Problem::new(DETACHED_HEAD, detail));
             }
         }
         match read_lease_file(path) {
@@ -909,7 +966,7 @@ impl RepoLayout {
                 "Git has a worktree registered at `{}`, but the directory is missing; restore it or run `git worktree repair` if it moved, or `git worktree prune` if it is gone for good",
                 self.display(path)
             );
-            return checkout.refuse(Problem::new("missing_checkout", detail));
+            return checkout.refuse(Problem::new(MISSING_CHECKOUT, detail));
         }
         for entry in &self.worktrees {
             let Some(held) = entry.branch_name() else {
@@ -1268,6 +1325,11 @@ pub fn peek_lease_file(root: &Path) -> LeaseFile {
     read_lease_file(root).unwrap_or(LeaseFile::Unreadable)
 }
 
+/// Returns `true` if the lease file in `root` is that of the task `id`.
+fn lease_names(root: &Path, id: &str) -> bool {
+    matches!(peek_lease_file(root), LeaseFile::Present(lease) if lease.task_id == id)
+}
+
 /// Runs `git status` without refreshing the index and without repository-supplied helpers. Fails
 /// if Git could not look into every folder.
 // @spec WCTL-REC-001, WCTL-DOC-004
@@ -1405,8 +1467,11 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
 /// in.
 // @spec WCTL-HOOK-002
 pub fn operation_at(root: &Path) -> Result<Option<Operation>> {
-    let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
-    Ok(operation_in_progress(Path::new(&git_dir)))
+    Ok(operation_in_progress(&git_dir_at(root)?))
+}
+
+fn git_dir_at(root: &Path) -> Result<PathBuf> {
+    run_git(Some(root), &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
 }
 
 /// `git am` uses the same folder as `git rebase --apply`, and only a file in it tells them apart.
@@ -1442,8 +1507,12 @@ fn paused_sequence(git_dir: &Path) -> Option<Operation> {
 /// Returns the branch that a rebase or bisect in the checkout at `root` detached HEAD from.
 // @spec WCTL-HAND-001
 pub fn paused_branch_at(root: &Path) -> Result<Option<String>> {
-    let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
-    paused_branch(Path::new(&git_dir))
+    paused_branch(&git_dir_at(root)?)
+}
+
+/// Returns `true` if a rebase or bisect in the checkout at `root` started on `branch`.
+fn paused_on(root: &Path, branch: &str) -> Result<bool> {
+    Ok(paused_branch_at(root)?.as_deref() == Some(branch))
 }
 
 fn paused_branch(git_dir: &Path) -> Result<Option<String>> {
