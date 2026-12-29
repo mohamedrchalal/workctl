@@ -8,6 +8,8 @@ mod command;
 mod dashboard;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/link.rs"]
+mod link;
 #[path = "support/repository.rs"]
 mod repository;
 #[path = "support/review.rs"]
@@ -993,23 +995,6 @@ fn a_lease_file_held_open_stops_a_new_owner_until_it_is_closed() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    Ok(std::os::unix::fs::symlink(target, link)?)
-}
-
-/// A junction needs no special privilege on Windows, unlike a symbolic link.
-#[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    let out = command::at(None, "cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()?;
-    ensure!(out.status.success(), "{out:?}");
-    Ok(())
-}
-
 fn snapshot(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = BTreeMap::new();
     if dir.is_dir() {
@@ -1063,13 +1048,13 @@ fn unsafe_checkouts() -> [(&'static str, Tamper); 12] {
         ("path_is_link", |lab, tree| {
             let moved = lab.root.join("elsewhere");
             fs::rename(tree, &moved)?;
-            link_dir(&moved, tree)
+            link::folder(&moved, tree)
         }),
         ("path_is_link", |lab, tree| {
             fs::remove_dir_all(tree)?;
             let other = lab.root.join("unrelated");
             init_repo(&other)?;
-            link_dir(&other, tree)
+            link::folder(&other, tree)
         }),
         ("unregistered_checkout", |lab, tree| {
             // A copied `.git` file claims to be a different, real worktree of this repository.

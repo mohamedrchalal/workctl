@@ -2,10 +2,14 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/link.rs"]
+mod link;
 #[path = "support/program.rs"]
 mod program;
 #[path = "support/repository.rs"]
@@ -735,23 +739,6 @@ fn repositories_inside_a_checkout_are_found_in_disposable_folders_too() -> Resul
     })
 }
 
-/// Links a folder the way that needs no rights: a junction on Windows, a symbolic link elsewhere.
-#[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    let out = command::at(None, "cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()?;
-    ensure!(out.status.success(), "{out:?}");
-    Ok(())
-}
-
-#[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    Ok(std::os::unix::fs::symlink(target, link)?)
-}
-
 /// Removes the link itself and nothing behind it.
 fn unlink_dir(link: &Path) -> Result<()> {
     if cfg!(windows) {
@@ -772,7 +759,7 @@ fn a_link_at_the_recorded_path_is_not_the_recorded_checkout() -> Result<()> {
         let moved = repo.with_file_name("moved");
         let paths = [&tree, &moved].map(|path| path.to_str().unwrap_or_default());
         ok(repo, "git", &["worktree", "move", paths[0], paths[1]])?;
-        link_dir(&moved, &tree)?;
+        link::folder(&moved, &tree)?;
         ensure!(tree.join("t-1.txt").is_file(), "the link leads nowhere");
         for args in [
             &["gc-worktrees"][..],
@@ -801,7 +788,7 @@ fn a_junction_keeps_the_checkout_and_is_not_followed() -> Result<()> {
         let file = put(&elsewhere, "inner/.git/precious.txt", "precious\n")?;
         fs::create_dir(tree.join("target"))?;
         let link = tree.join("target").join("shared");
-        link_dir(&elsewhere, &link)?;
+        link::folder(&elsewhere, &link)?;
         for args in [
             &["gc-worktrees"][..],
             &["gc-worktrees", "--include-ignored"],
@@ -1211,13 +1198,7 @@ fn the_lease_lock_is_held_until_the_checkout_and_its_branch_are_gone() -> Result
             shown(&reached),
             shown(&go)
         );
-        let draft = put(&hooks, "draft", &script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-        }
-        program::copy(&draft, &hooks.join("reference-transaction"))?;
+        executable::write(&hooks.join("reference-transaction"), &script)?;
         ok(repo, "git", &["config", "core.hooksPath", &shown(&hooks)])?;
 
         let child = command::at(Some(repo), WORKCTL)

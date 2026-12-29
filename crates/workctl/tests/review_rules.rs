@@ -6,6 +6,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/program.rs"]
@@ -1261,19 +1263,12 @@ fn a_renewal_waits_for_a_slow_publication_and_succeeds() -> Result<()> {
     let started = desk.root.join("started");
     let mark = started.to_string_lossy().replace('\\', "/");
     let hook = desk.repo.join(".git/hooks/reference-transaction");
-    let draft = desk.root.join("draft");
-    write(
-        &draft,
-        &format!(
+    executable::write(
+        &hook,
+        format!(
             "#!/bin/sh\nif test \"$1\" = prepared && ! test -e '{mark}'; then\n  : > '{mark}'\n  sleep {HOOK_SECONDS}\nfi\n"
         ),
     )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-    }
-    program::copy(&draft, &hook)?;
     let publisher = review
         .command(&desk.repo, "publish")
         .stdout(Stdio::piped())

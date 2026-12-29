@@ -7,6 +7,9 @@
 mod command;
 #[path = "support/dashboard.rs"]
 mod dashboard;
+#[cfg(unix)]
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[cfg(unix)]
@@ -73,17 +76,12 @@ fn install_tool(dir: &Path, name: &str, label: &str) -> Result<()> {
 
 #[cfg(unix)]
 fn install_tool(dir: &Path, name: &str, label: &str) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let draft = dir.join("draft");
-    write(
-        &draft,
-        &format!(
+    executable::write(
+        &dir.join(name),
+        format!(
             "#!/bin/sh\nprintf '%s %s cwd=%s target=[%s]\\n' '{label}' \"$2\" \"$PWD\" \"$CARGO_TARGET_DIR\" >> \"$1\"\n"
         ),
-    )?;
-    fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-    program::copy(&draft, &dir.join(name))?;
-    Ok(fs::remove_file(draft)?)
+    )
 }
 
 /// Builds a `PATH` that can find Git and nothing from a Rust toolchain.

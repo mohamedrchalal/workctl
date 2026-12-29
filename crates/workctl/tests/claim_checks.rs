@@ -4,6 +4,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/program.rs"]
@@ -135,16 +137,8 @@ impl Desk {
     /// locally, so one that the person running the tests has configured is not used.
     fn commit_on_checkout(&self, subject: &str) -> Result<()> {
         let hooks = self.root.join("fixture-hooks");
-        fs::create_dir(&hooks)?;
-        let draft = hooks.join("draft");
         let script = format!("#!/bin/sh\ngit commit -q --allow-empty -m '{subject}'\n");
-        fs::write(&draft, script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-        }
-        program::copy(&draft, &hooks.join("post-checkout"))?;
+        executable::write(&hooks.join("post-checkout"), &script)?;
         let place = hooks.to_string_lossy().into_owned();
         git(&self.repo, &["config", "--local", "core.hooksPath", &place])?;
         Ok(())

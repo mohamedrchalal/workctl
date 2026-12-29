@@ -4,10 +4,14 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/link.rs"]
+mod link;
 #[path = "support/program.rs"]
 mod program;
 #[path = "support/resolved.rs"]
@@ -207,23 +211,6 @@ impl Shop {
     fn stage(&self, dir: &Path, name: &str, text: &str) -> Result<()> {
         fs::write(dir.join(name), text)?;
         self.git_in(dir, &["add", name])?;
-        Ok(())
-    }
-
-    /// Writes a hook of somebody else, one that Git runs.
-    fn own_hook(path: &Path, text: &str) -> Result<()> {
-        if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        let draft = path.with_extension("draft");
-        fs::write(&draft, text)?;
-        program::copy(&draft, path)?;
-        fs::remove_file(&draft)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-        }
         Ok(())
     }
 }
@@ -1084,17 +1071,14 @@ fn a_hook_of_an_earlier_version_is_updated_but_not_one_that_was_edited() -> Resu
     let shebang = lines.next().context("no first line")?;
     let marker = lines.next().context("no second line")?;
     let (words, _) = marker.rsplit_once(' ').context("no digest")?;
-    Shop::own_hook(
-        &shop.hook(),
-        &format!("{shebang}\n{words} {digest}\n{body}"),
-    )?;
+    executable::write(&shop.hook(), format!("{shebang}\n{words} {digest}\n{body}"))?;
     let shown = shop.ok(&["init", "--hook"])?;
     ensure!(shown.contains("Updated the commit hook"), "{shown}");
     ensure!(fs::read_to_string(shop.hook())? == current);
 
     let edited = current.replace("exec ", "echo checking\nexec ");
     ensure!(edited != current);
-    Shop::own_hook(&shop.hook(), &edited)?;
+    executable::write(&shop.hook(), &edited)?;
     let shown = shop.ok(&["init", "--hook"])?;
     ensure!(shown.contains("already calls workctl"), "{shown}");
     ensure!(fs::read_to_string(shop.hook())? == edited);
@@ -1107,16 +1091,16 @@ fn a_hook_of_an_earlier_version_is_updated_but_not_one_that_was_edited() -> Resu
 fn a_hook_of_somebody_else_stays_and_works_with_the_line_to_add() -> Result<()> {
     let shop = Shop::bare()?;
     let theirs = "#!/bin/sh\necho theirs\nexit 0\n";
-    Shop::own_hook(&shop.hook(), theirs)?;
+    executable::write(&shop.hook(), theirs)?;
     let shown = shop.ok(&["init", "--hook"])?;
     ensure!(shown.contains("was not installed"), "{shown}");
     ensure!(fs::read_to_string(shop.hook())? == theirs);
     ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
 
     let line = line_to_add(&shown)?;
-    Shop::own_hook(
+    executable::write(
         &shop.hook(),
-        &theirs.replacen('\n', &format!("\n{line}\n"), 1),
+        theirs.replacen('\n', &format!("\n{line}\n"), 1),
     )?;
     ensure!(
         shop.ok(&["init", "--hook"])?
@@ -1130,7 +1114,7 @@ fn a_hook_of_somebody_else_stays_and_works_with_the_line_to_add() -> Result<()> 
 #[test]
 fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
     let shop = Shop::bare()?;
-    Shop::own_hook(&shop.hook(), "#!/bin/sh\n")?;
+    executable::write(&shop.hook(), "#!/bin/sh\n")?;
     let place = shop.root.join("ada's copy");
     fs::create_dir(&place)?;
     let own = place.join(format!("workctl{EXE}"));
@@ -1138,7 +1122,7 @@ fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
     let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
     // The hook of somebody else may go on after the line.
     let hook = format!("#!/bin/sh\n{}\necho went on\n", line_to_add(&shown)?);
-    Shop::own_hook(&shop.hook(), &hook)?;
+    executable::write(&shop.hook(), &hook)?;
     check_that_it_runs(&shop)?;
 
     let on_path = shop.root.join("tools");
@@ -1197,21 +1181,6 @@ fn check_that_it_runs(shop: &Shop) -> Result<()> {
     Ok(())
 }
 
-/// Makes `link` lead to a folder. Windows allows everybody to create junctions, but not links.
-fn link_folder(link: &Path, target: &Path) -> Result<()> {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link)?;
-    #[cfg(windows)]
-    {
-        let out = command::at(None, "cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .args([link, target])
-            .output()?;
-        ensure!(out.status.success(), "{}", shown(&out));
-    }
-    Ok(())
-}
-
 // @spec WCTL-HOOK-001
 #[test]
 fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
@@ -1219,7 +1188,7 @@ fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
     let hooks = shop.repo.join(".git/hooks");
     let shared = shop.root.join("shared hooks");
     fs::rename(&hooks, &shared)?;
-    link_folder(&hooks, &shared)?;
+    link::folder(&shared, &hooks)?;
     let count = || -> Result<usize> { Ok(fs::read_dir(&shared)?.count()) };
     let before = count()?;
     let shown = shop.ok(&["init", "--hook"])?;
@@ -1232,7 +1201,7 @@ fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
     other.ok(&["init", "--hook"])?;
     let text = fs::read_to_string(other.hook())?;
     let hook = shared.join("pre-commit");
-    Shop::own_hook(&hook, &text)?;
+    executable::write(&hook, &text)?;
     let program = shop.root.join(format!("another{EXE}"));
     copy_workctl(&program)?;
     let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
@@ -1292,7 +1261,7 @@ fn a_hook_folder_that_others_share_is_not_written_to() -> Result<()> {
     ensure!(shown.contains("It needs workctl on PATH"), "{shown}");
     let line = line_to_add(&shown)?;
     let hook = shared.join("pre-commit");
-    Shop::own_hook(&hook, &format!("#!/bin/sh\n{line}\necho shared\n"))?;
+    executable::write(&hook, format!("#!/bin/sh\n{line}\necho shared\n"))?;
     ensure!(!shop.ok(&["init"])?.contains("not checked"));
 
     // People without workctl can commit, but nobody can in a task's checkout.

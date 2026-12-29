@@ -6,6 +6,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/program.rs"]
@@ -75,22 +77,9 @@ impl Bench {
     /// Puts something called `file` into a new folder that a test can add to `PATH`.
     fn tools(&self, name: &str, file: &str) -> Result<PathBuf> {
         let folder = self.folder(name)?;
-        script(&folder.join(file), "#!/bin/sh\necho other\n")?;
+        executable::write(&folder.join(file), "#!/bin/sh\necho other\n")?;
         Ok(folder)
     }
-}
-
-/// Puts a script in place that can be started at once.
-fn script(path: &Path, text: &str) -> Result<()> {
-    let draft = path.with_extension("draft");
-    fs::write(&draft, text)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-    }
-    program::copy(&draft, path)?;
-    Ok(fs::remove_file(draft)?)
 }
 
 fn installer(name: &str) -> PathBuf {
@@ -150,9 +139,9 @@ mod unix {
     impl Setup<'_> {
         fn run(&self, bench: &Bench, args: &[&str]) -> Result<Output> {
             let fake = bench.folder(&format!("uname {}", self.uname))?;
-            script(
+            executable::write(
                 &fake.join("uname"),
-                &format!(
+                format!(
                     "#!/bin/sh\ncase \"$1\" in -s) echo {} ;; *) echo x86_64 ;; esac\n",
                     self.uname
                 ),
