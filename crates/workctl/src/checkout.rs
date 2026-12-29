@@ -1215,7 +1215,21 @@ fn shorten(line: &str) -> String {
 // @spec WCTL-REC-002
 #[must_use]
 pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) -> Observations {
-    let candidates: Vec<&TaskRecord> = tasks
+    observe_some(cwd, ledger, tasks, tasks, now)
+}
+
+/// Observes like [`observe`], but only the tasks that are `wanted`. `all` are the tasks in the ledger,
+/// because two IDs must not differ only by case.
+// @spec WCTL-REC-002, WCTL-READY-006
+#[must_use]
+pub fn observe_some(
+    cwd: &Path,
+    ledger: &Connection,
+    wanted: &[TaskRecord],
+    all: &[TaskRecord],
+    now: i64,
+) -> Observations {
+    let candidates: Vec<&TaskRecord> = wanted
         .iter()
         .filter(|task| {
             task.state == "ready" || (task.state == "claimed" && !is_active_task_claim(task, now))
@@ -1227,7 +1241,7 @@ pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) 
     match RepoLayout::discover(cwd, ledger) {
         Ok(layout) => candidates
             .into_iter()
-            .map(|task| (task.id.clone(), layout.inspect_unlocked(task, tasks)))
+            .map(|task| (task.id.clone(), layout.inspect_unlocked(task, all)))
             .collect(),
         Err(error) => candidates
             .into_iter()

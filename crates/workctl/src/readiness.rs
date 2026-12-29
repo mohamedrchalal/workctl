@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    BEING_CLAIMED, ChangeCounts, Checkout, CheckoutStatus, Observations, observe,
+    BEING_CLAIMED, ChangeCounts, Checkout, CheckoutStatus, Observations, observe, observe_some,
 };
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
 use crate::git::{repo_root, show_path};
@@ -268,11 +268,16 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
 // @spec WCTL-READY-001, WCTL-READY-002, WCTL-REC-002
 pub fn evaluate_queue(conn: &Connection, cwd: &Path) -> Result<(i64, Vec<TaskReadiness>)> {
     let now = now_epoch_secs()?;
-    let (tasks, integrations) = in_read_snapshot(conn, || {
-        Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
-    })?;
+    let (tasks, integrations) = read_queue(conn)?;
     let checkouts = observe(cwd, conn, &tasks, now);
     Ok((now, evaluate_all(&tasks, &integrations, &checkouts, now)))
+}
+
+/// Reads all tasks and open reviews as they were at one moment.
+fn read_queue(conn: &Connection) -> Result<(Vec<TaskRecord>, Vec<OpenIntegrationLease>)> {
+    in_read_snapshot(conn, || {
+        Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
+    })
 }
 
 /// Evaluates ledger rows at `now` inside one consistent read snapshot, without any checkout.
@@ -291,14 +296,18 @@ pub fn evaluate_queue_at(conn: &Connection, now: i64) -> Result<Vec<TaskReadines
     })
 }
 
-/// Evaluates readiness for one task by ID at the current epoch second, including its checkout.
-// @spec WCTL-READY-001, WCTL-READY-002
+/// Evaluates readiness for one task by ID at the current epoch second, including its checkout. The
+/// checkouts of the others say nothing about it, so nobody waits for a look at them.
+// @spec WCTL-READY-001, WCTL-READY-002, WCTL-READY-006
 pub fn explain_task(conn: &Connection, cwd: &Path, id: &str) -> Result<TaskReadiness> {
-    evaluate_queue(conn, cwd)?
-        .1
-        .into_iter()
-        .find(|eval| eval.id == id)
-        .with_context(|| format!("task `{id}` not found"))
+    let now = now_epoch_secs()?;
+    let (tasks, integrations) = read_queue(conn)?;
+    let task = tasks
+        .iter()
+        .find(|task| task.id == id)
+        .with_context(|| format!("task `{id}` not found"))?;
+    let checkouts = observe_some(cwd, conn, std::slice::from_ref(task), &tasks, now);
+    Ok(evaluate_task(task, &tasks, &integrations, &checkouts, now))
 }
 
 /// Evaluates one ledger row by ID at `now`, without its checkout.

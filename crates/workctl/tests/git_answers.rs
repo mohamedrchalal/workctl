@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use folder::Folder;
@@ -48,11 +49,15 @@ impl Desk {
         self.root.join("wt-app-1")
     }
 
+    fn json(&self, args: &[&str]) -> Result<Value> {
+        let out = command::at(Some(&self.repo), WORKCTL).args(args).output()?;
+        ensure!(out.status.success(), "{args:?}: {out:?}");
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+
     /// Claims `APP-1` and returns the identity.
     fn claim(&self) -> Result<String> {
-        let args = ["claim", "APP-1", "--agent", "ada", "--json"];
-        let out = command::at(Some(&self.repo), WORKCTL).args(args).output()?;
-        let claim: Value = serde_json::from_slice(&out.stdout)?;
+        let claim = self.json(&["claim", "APP-1", "--agent", "ada", "--json"])?;
         Ok(claim["claim"].as_str().context("identity")?.to_owned())
     }
 
@@ -161,6 +166,40 @@ fn the_hook_asks_only_what_it_needs() -> Result<()> {
         "diff --cached",
     ] {
         ensure!(count(&inside, once) == 1, "{once}: {inside:#?}");
+    }
+    Ok(())
+}
+
+/// Every task here has a checkout that somebody left, so `ready` has to look at both.
+// @spec WCTL-READY-006, WCTL-READY-001
+#[test]
+fn explaining_a_task_looks_at_its_own_checkout_only() -> Result<()> {
+    const LOOK: &str = "--show-toplevel --absolute-git-dir";
+    let desk = Desk::new()?;
+    desk.claim()?;
+    desk.asked(&desk.repo, &["claim", "APP-2", "--agent", "bob"], "")?;
+    fs::create_dir(desk.tree().join("a"))?;
+    fs::write(desk.tree().join("a/left.txt"), "left\n")?;
+    let ledger = Connection::open(desk.repo.join(".git/workctl.db"))?;
+    ledger.execute("UPDATE tasks SET lease_expires_at = 1", [])?;
+
+    let all = desk.asked(&desk.repo, &["ready"], "")?;
+    ensure!(count(&all, LOOK) == 2, "{all:#?}");
+    let ready = desk.json(&["ready", "--all", "--json"])?;
+    for (at, id, status) in [
+        (0, "APP-1", "recovery_required"),
+        (1, "APP-2", "expired_reclaimable"),
+    ] {
+        for args in [&["explain", id][..], &["ready", "--task", id]] {
+            let one = desk.asked(&desk.repo, args, "")?;
+            ensure!(count(&one, LOOK) == 1, "{args:?}: {one:#?}");
+        }
+        let mut one = desk.json(&["explain", id, "--json"])?;
+        ensure!(one["status"] == status, "{one:#}");
+        // The clock may have gone on between the two commands.
+        one["now_epoch"] = ready["now_epoch"].clone();
+        one["lease_remaining_seconds"] = ready["tasks"][at]["lease_remaining_seconds"].clone();
+        ensure!(one == ready["tasks"][at], "{one:#} is not {ready:#}");
     }
     Ok(())
 }
