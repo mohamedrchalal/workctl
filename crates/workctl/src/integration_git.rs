@@ -65,6 +65,11 @@ pub fn is_ancestor(older: &str, newer: &str) -> Result<bool> {
 }
 
 fn ancestor_at(root: Option<&Path>, older: &str, newer: &str) -> Result<bool> {
+    // A commit contains itself. Every caller has just resolved one of the two to its ID, so the
+    // commit is there. A name has to be resolved, even if both are the same.
+    if older == newer && is_object_id(older) {
+        return Ok(true);
+    }
     let args = ["merge-base", "--is-ancestor", "--", older, newer];
     let output = git_output(root, &args)?;
     match output.status.code() {

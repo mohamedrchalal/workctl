@@ -203,3 +203,30 @@ fn explaining_a_task_looks_at_its_own_checkout_only() -> Result<()> {
     }
     Ok(())
 }
+
+/// Without `--candidate`, the submission itself is the candidate. It contains itself, but only Git
+/// knows whether it contains the target.
+// @spec WCTL-GIT-001, WCTL-INT-001
+#[test]
+fn nobody_asks_whether_a_commit_contains_itself() -> Result<()> {
+    let desk = Desk::new()?;
+    let identity = desk.claim()?;
+    let tree = desk.tree();
+    fs::create_dir(tree.join("a"))?;
+    fs::write(tree.join("a/work.txt"), "work\n")?;
+    git(&tree, &["add", "."])?;
+    git(&tree, &["commit", "-qm", "work"])?;
+    let finish = ["finish", "APP-1", "--agent", "ada", "--summary", "done"];
+    desk.asked(&tree, &finish, &identity)?;
+
+    let claim = ["integrate", "claim", "APP-1", "--agent", "bob"];
+    let asked = desk.asked(&tree, &claim, "")?;
+    let [base, source] = ["main", "task/app-1"].map(|name| git(&tree, &["rev-parse", name]));
+    let (base, source) = (base?, source?);
+    ensure!(
+        count(&asked, "merge-base") == 1
+            && count(&asked, &format!("--is-ancestor -- {base} {source}")) == 1,
+        "{asked:#?}"
+    );
+    Ok(())
+}
