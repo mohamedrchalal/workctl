@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -16,6 +17,12 @@ use crate::command;
 /// creating. A failure that lasts is reported after two thirds of a second, plus the time of the
 /// attempts.
 const PAUSES: [u64; 6] = [10, 20, 40, 80, 160, 320];
+
+/// The Git directory and the checkout that this process works in. Nothing here changes the current
+/// directory or the environment, so the first answer stays true for as long as the process lives. A
+/// failure is never kept, because `init` creates the repository after it found none.
+static COMMON_DIR: OnceLock<PathBuf> = OnceLock::new();
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// No attempt begins later than this after the first one. Git stops at the notes of another checkout
 /// before it does anything slow, so all attempts fit, also on a busy computer. A failure that takes
@@ -150,40 +157,48 @@ pub fn run_git_with_input(root: &Path, args: &[&str], input: &[u8]) -> Result<St
     checked_git_output(&child.wait_with_output()?, args)
 }
 
-/// Returns `false` only when Git says that no repository contains the current directory. A broken or
-/// untrusted repository is an error, so nobody is offered a new one in its place.
-// @spec WCTL-SETUP-001
+/// Returns `false` only when Git says that no repository contains the current directory.
 pub fn in_repository() -> Result<bool> {
-    let args = ["rev-parse", "--git-common-dir"];
+    Ok(find_common_dir()?.is_some())
+}
+
+/// Returns the absolute `<git-common-dir>` shared across all worktrees.
+pub fn git_common_dir() -> Result<PathBuf> {
+    find_common_dir()?
+        .context("this directory is not in a Git repository; `workctl init` can set one up")
+}
+
+/// Asks Git for the shared directory, or returns `None` if it says that no repository contains the
+/// current directory. A broken or untrusted repository is an error, so nobody is offered a new one in
+/// its place.
+// @spec WCTL-SETUP-001, WCTL-GIT-001
+fn find_common_dir() -> Result<Option<PathBuf>> {
+    if let Some(known) = COMMON_DIR.get() {
+        return Ok(Some(known.clone()));
+    }
     let output = command::at(None, "git")
-        .args(args)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         // The message is compared, so it must not be translated.
         .env("LC_ALL", "C")
         .env_remove("LANGUAGE")
         .output()
         .context("failed to execute git; is it installed and on your PATH?")?;
     if String::from_utf8_lossy(&output.stderr).contains("not a git repository (or any") {
-        return Ok(false);
+        return Ok(None);
     }
-    checked_git_output(&output, &args).map(|_| true)
-}
-
-/// Returns the absolute `<git-common-dir>` shared across all worktrees.
-pub fn git_common_dir() -> Result<PathBuf> {
-    if !in_repository()? {
-        bail!("this directory is not in a Git repository; `workctl init` can set one up");
-    }
-    let raw = run_git(
-        None,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    Ok(PathBuf::from(raw))
+    let found = checked_git_output(&output, &["rev-parse", "--git-common-dir"])?;
+    let known = COMMON_DIR.get_or_init(|| PathBuf::from(found));
+    Ok(Some(known.clone()))
 }
 
 /// Returns the current worktree root directory.
+// @spec WCTL-GIT-001
 pub fn repo_root() -> Result<PathBuf> {
-    let raw = run_git(None, &["rev-parse", "--show-toplevel"])?;
-    Ok(PathBuf::from(raw))
+    if let Some(known) = ROOT.get() {
+        return Ok(known.clone());
+    }
+    let found = run_git(None, &["rev-parse", "--show-toplevel"])?;
+    Ok(ROOT.get_or_init(|| PathBuf::from(found)).clone())
 }
 
 /// Returns the current Git branch name (`HEAD` when detached).

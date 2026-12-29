@@ -1,0 +1,109 @@
+//! Which questions a command asks Git, and that it asks again wherever the answer can change.
+
+#[path = "support/command.rs"]
+mod command;
+#[path = "support/folder.rs"]
+mod folder;
+#[path = "support/repository.rs"]
+mod repository;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+
+use folder::Folder;
+use repository::git;
+
+const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
+const RULES: &str = "schema_version = 1\nprofile = \"generic\"\n";
+
+/// A disposable repository whose `main` has a `workctl.toml`, with the ledger and two tasks.
+struct Desk {
+    root: Folder,
+    repo: PathBuf,
+}
+
+impl Desk {
+    fn new() -> Result<Self> {
+        let root = folder::create("workctl answers")?;
+        let desk = Self {
+            repo: root.join("repo"),
+            root,
+        };
+        repository::create(&desk.repo, "main", "")?;
+        fs::write(desk.repo.join("workctl.toml"), RULES)?;
+        git(&desk.repo, &["add", "."])?;
+        git(&desk.repo, &["commit", "-qm", "base"])?;
+        desk.asked(&desk.repo, &["init"], "")?;
+        for (id, scope) in [("APP-1", "a/**"), ("APP-2", "b/**")] {
+            let add = ["add", id, "--segment", "s", "--title", id, "--scope", scope];
+            desk.asked(&desk.repo, &add, "")?;
+        }
+        Ok(desk)
+    }
+
+    fn tree(&self) -> PathBuf {
+        self.root.join("wt-app-1")
+    }
+
+    /// Claims `APP-1` and returns the identity.
+    fn claim(&self) -> Result<String> {
+        let args = ["claim", "APP-1", "--agent", "ada", "--json"];
+        let out = command::at(Some(&self.repo), WORKCTL).args(args).output()?;
+        let claim: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(claim["claim"].as_str().context("identity")?.to_owned())
+    }
+
+    /// Runs a command, which must succeed, and returns the Git commands that it started, one by one
+    /// and without `git`.
+    fn asked(&self, dir: &Path, args: &[&str], claim: &str) -> Result<Vec<String>> {
+        let log = self.root.join("trace");
+        let mut workctl = command::at(Some(dir), WORKCTL);
+        workctl.args(args).env("GIT_TRACE", &log);
+        if !claim.is_empty() {
+            workctl.env("WORKCTL_CLAIM", claim);
+        }
+        let out = workctl.output()?;
+        ensure!(out.status.success(), "{args:?}: {out:?}");
+        let trace = fs::read_to_string(&log)?;
+        fs::remove_file(&log)?;
+        let started = trace
+            .lines()
+            .filter_map(|line| line.split_once("trace: built-in: git "));
+        Ok(started.map(|(_, asked)| asked.to_owned()).collect())
+    }
+}
+
+fn count(asked: &[String], part: &str) -> usize {
+    asked.iter().filter(|call| call.contains(part)).count()
+}
+
+/// Neither place can change while a command runs. A look at claimable tasks asks for the Git
+/// directory itself once, because it ignores the variables that Git sets for a hook.
+// @spec WCTL-GIT-001
+#[test]
+fn a_command_asks_only_once_where_it_is() -> Result<()> {
+    const COMMON: &str = "rev-parse --path-format=absolute --git-common-dir";
+    let desk = Desk::new()?;
+    let check = |dir: &Path, args: &[&str], claim: &str, common: usize| -> Result<()> {
+        let asked = desk.asked(dir, args, claim)?;
+        ensure!(
+            count(&asked, "rev-parse --git-common-dir") == 0
+                && count(&asked, COMMON) == common
+                && count(&asked, "rev-parse --show-toplevel") <= 1,
+            "{args:?}: {asked:#?}"
+        );
+        Ok(())
+    };
+    check(&desk.repo, &["context", "APP-1"], "", 1)?;
+    check(&desk.repo, &["ready"], "", 2)?;
+    check(&desk.repo, &["claim", "APP-2", "--agent", "ada"], "", 2)?;
+    let identity = desk.claim()?;
+    check(&desk.repo, &["doctor"], "", 1)?;
+    check(&desk.tree(), &["verify-write"], &identity, 1)?;
+    check(&desk.tree(), &["verify-write", "--hook"], &identity, 1)?;
+    let heartbeat = ["heartbeat", "APP-1", "--agent", "ada"];
+    check(&desk.tree(), &heartbeat, &identity, 1)
+}

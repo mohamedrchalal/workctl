@@ -175,6 +175,10 @@
 - **WCTL-OUT-002**: When a claim or transfer has committed but its identity could not be written, `workctl` shall fail, name the task and its new owner, and explain how to regain the task. The message shall not contain the identity.
 - **WCTL-OUT-003**: When `init`, `claim` or `recover --resume` shows a path to a person, `workctl` shall write `/` between folders, on Windows too. JSON output shall keep a path as the ledger has it. The text of the hook file shall not depend on this rule, because `workctl` recognizes its own hooks by their text.
 
+## Questions to Git
+
+- **WCTL-GIT-001**: While one process runs, `workctl` may use an answer of Git again only if nothing can change it meanwhile. These are the shared Git directory and the top of the checkout that the process was started in. It shall never keep a failure, or the answer that there is no repository.
+
 ## Ledger format
 
 - **WCTL-VER-001**: When `version --json` runs, `workctl` shall print `version` and `ledger_format`, the number of the ledger format it writes, without needing a repository. `version` and `--version` shall print the one line `workctl <version>`.
