@@ -65,9 +65,29 @@ pub fn primary(worktrees: &[WorktreeEntry]) -> Option<&Path> {
 
 /// Returns `true` if both paths lead to the same place. Paths that do not exist are compared as text.
 pub fn same_path(left: &Path, right: &Path) -> bool {
-    match (fs::canonicalize(left), fs::canonicalize(right)) {
-        (Ok(l), Ok(r)) => l == r,
-        _ => left == right,
+    ResolvedPath::of(left).is(right)
+}
+
+/// A path that is compared with many others, looked up on the disk only once.
+pub struct ResolvedPath<'a> {
+    path: &'a Path,
+    resolved: Option<PathBuf>,
+}
+
+impl<'a> ResolvedPath<'a> {
+    pub fn of(path: &'a Path) -> Self {
+        Self {
+            path,
+            resolved: fs::canonicalize(path).ok(),
+        }
+    }
+
+    /// Compares like [`same_path`].
+    pub fn is(&self, other: &Path) -> bool {
+        match (&self.resolved, fs::canonicalize(other)) {
+            (Some(resolved), Ok(other)) => *resolved == other,
+            _ => self.path == other,
+        }
     }
 }
 

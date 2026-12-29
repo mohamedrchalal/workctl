@@ -135,3 +135,32 @@ fn the_rules_of_one_commit_are_read_once() -> Result<()> {
     ensure!(count(&asked, "refs/heads/main^{commit}") == 1, "{asked:#?}");
     Ok(())
 }
+
+/// The hook runs for every commit in the clone, so each question costs everybody time.
+// @spec WCTL-HOOK-004, WCTL-GIT-001
+#[test]
+fn the_hook_asks_only_what_it_needs() -> Result<()> {
+    let desk = Desk::new()?;
+    let identity = desk.claim()?;
+    let hook = ["verify-write", "--hook"];
+    let place = [
+        "rev-parse --path-format=absolute --git-common-dir",
+        "rev-parse --show-toplevel",
+        "branch --show-current",
+    ];
+    let outside = desk.asked(&desk.repo, &hook, "")?;
+    ensure!(outside == place, "{outside:#?}");
+    let inside = desk.asked(&desk.tree(), &hook, &identity)?;
+    ensure!(
+        inside.starts_with(&place.map(str::to_owned)) && inside.len() == 6,
+        "{inside:#?}"
+    );
+    for once in [
+        "branch --show-current",
+        "--abbrev-ref HEAD",
+        "diff --cached",
+    ] {
+        ensure!(count(&inside, once) == 1, "{once}: {inside:#?}");
+    }
+    Ok(())
+}

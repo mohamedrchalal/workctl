@@ -167,6 +167,14 @@ impl Desk {
         Ok(())
     }
 
+    /// Changes where the ledger says that the checkout of a finished task is.
+    fn record_place(&self, id: &str, path: &str) -> Result<()> {
+        let conn = Connection::open(self.repo.join(".git/workctl.db"))?;
+        let set = "UPDATE tasks SET worktree_path = ?2, state = 'done' WHERE id = ?1";
+        ensure!(conn.execute(set, [id, path])? == 1, "{id} is missing");
+        Ok(())
+    }
+
     fn ledger(&self) -> Result<Vec<String>> {
         let conn = Connection::open(self.repo.join(".git/workctl.db"))?;
         let mut all = Vec::new();
@@ -1350,6 +1358,9 @@ fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
     let desk = Desk::new()?;
     desk.add("APP-1", "a/**", "")?;
     desk.add("APP-2", "b/**", "")?;
+    // An older version recorded this place. Only for such a path the hook needs the list.
+    desk.add("OLD-1", "c/**", "")?;
+    desk.record_place("OLD-1", "../wt-old-1")?;
     let place = desk.root.join("other").to_string_lossy().into_owned();
     git(&desk.repo, &["worktree", "add", "-q", "--detach", &place])?;
     let lock = desk.repo.join(".git/worktrees/other/locked");
@@ -1387,5 +1398,16 @@ fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
     fs::create_dir(&lock)?;
     let shown = desk.ok(&["ready", "--all"])?;
     ensure!(shown.contains("worktrees cannot be read"), "{shown}");
+    let hook = ["verify-write", "--hook"];
+    let errors = refused(&desk.run(&hook)?)?;
+    ensure!(errors.contains("cannot tell whether"), "{errors}");
+
+    // The hook can judge a full path without the list, for this checkout and for another one.
+    let elsewhere = desk.root.join("wt-old-1").to_string_lossy().into_owned();
+    desk.record_place("OLD-1", &elsewhere)?;
+    ensure!(desk.ok(&hook)?.is_empty(), "the hook should say nothing");
+    desk.record_place("OLD-1", &desk.repo.to_string_lossy())?;
+    let errors = refused(&desk.run(&hook)?)?;
+    ensure!(errors.contains("the checkout of task `OLD-1`"), "{errors}");
     Ok(())
 }
