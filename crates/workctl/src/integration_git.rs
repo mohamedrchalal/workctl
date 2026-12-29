@@ -421,7 +421,9 @@ fn land_refs(
     )
 }
 
-fn is_object_id(oid: &str) -> bool {
+/// Returns `true` for the full ID of an object. Everything else that Git takes for a revision can name
+/// another one tomorrow.
+pub fn is_object_id(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 

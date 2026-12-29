@@ -177,7 +177,7 @@
 
 ## Questions to Git
 
-- **WCTL-GIT-001**: While one process runs, `workctl` may use an answer of Git again only if nothing can change it meanwhile. These are the shared Git directory and the top of the checkout that the process was started in. It shall never keep a failure, or the answer that there is no repository.
+- **WCTL-GIT-001**: While one process runs, `workctl` may use an answer of Git again only if nothing can change it meanwhile. These are the shared Git directory, the top of the checkout that the process was started in, and the content of an object that is named by its full ID, such as `workctl.toml` in one commit. It shall look up which commit a branch is at each time it needs to know. It shall never keep a failure, or the answer that there is no repository.
 
 ## Ledger format
 

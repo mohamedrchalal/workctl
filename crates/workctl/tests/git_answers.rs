@@ -107,3 +107,31 @@ fn a_command_asks_only_once_where_it_is() -> Result<()> {
     let heartbeat = ["heartbeat", "APP-1", "--agent", "ada"];
     check(&desk.tree(), &heartbeat, &identity, 1)
 }
+
+// @spec WCTL-GIT-001, WCTL-CFG-003
+#[test]
+fn the_rules_of_one_commit_are_read_once() -> Result<()> {
+    let desk = Desk::new()?;
+    for (args, tips) in [
+        (&["summary"][..], 2),
+        (&["doctor"], 2),
+        (&["claim", "APP-1", "--agent", "ada"], 2),
+    ] {
+        let asked = desk.asked(&desk.repo, args, "")?;
+        ensure!(
+            count(&asked, "ls-tree") == 1 && count(&asked, "cat-file") == 1,
+            "{args:?}: {asked:#?}"
+        );
+        ensure!(
+            count(&asked, "refs/heads/main^{commit}") == tips,
+            "{args:?} must ask where the target is each time: {asked:#?}"
+        );
+    }
+    // Without a file in the checkout there is nothing to point out.
+    git(&desk.repo, &["rm", "-q", "workctl.toml"])?;
+    git(&desk.repo, &["commit", "-qm", "remove"])?;
+    let asked = desk.asked(&desk.repo, &["claim", "APP-2", "--agent", "ada"], "")?;
+    ensure!(count(&asked, "ls-tree") == 1, "{asked:#?}");
+    ensure!(count(&asked, "refs/heads/main^{commit}") == 1, "{asked:#?}");
+    Ok(())
+}
