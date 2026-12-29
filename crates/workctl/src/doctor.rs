@@ -10,10 +10,11 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    ChangeCounts, LeaseFile, Observations, has_moved_on, observe, peek_lease_file,
+    ChangeCounts, LeaseFile, Observations, has_moved_on, is_worktree_clean_except_lease, observe,
+    peek_lease_file,
 };
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, task_on_branch};
-use crate::gc::{is_worktree_clean_except_lease, ownership};
+use crate::gc::ownership;
 use crate::git::{git_common_dir, repo_root};
 use crate::integration_git::pending_publication;
 use crate::lease::LeaseLock;

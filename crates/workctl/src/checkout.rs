@@ -28,6 +28,8 @@ use crate::worktrees::{
 pub const LEASE_FILE: &str = ".worktree-lease.json";
 /// Partially written lease, renamed over [`LEASE_FILE`] once complete.
 pub const LEASE_TEMP_FILE: &str = ".worktree-lease.json.tmp";
+/// Everything that workctl itself puts into a checkout. It is never work, and goes with the checkout.
+pub const OWN_FILES: [&str; 2] = [LEASE_FILE, LEASE_TEMP_FILE];
 
 /// Code of the problem that several branches of a task are one to the disk.
 pub const AMBIGUOUS_BRANCH: &str = "ambiguous_branch";
@@ -1254,6 +1256,12 @@ fn read_lease_file(root: &Path) -> Result<LeaseFile, Problem> {
     }
 }
 
+/// Returns `true` for one of [`OWN_FILES`], given as Git prints a path below the checkout.
+#[must_use]
+pub fn is_own_file(path: &[u8]) -> bool {
+    OWN_FILES.iter().any(|name| name.as_bytes() == path)
+}
+
 /// Reads a live task's lease file for diagnostics, without judging the rest of the checkout.
 #[must_use]
 pub fn peek_lease_file(root: &Path) -> LeaseFile {
@@ -1277,19 +1285,45 @@ pub fn status_output(root: &Path, format: &[&str]) -> Result<Vec<u8>> {
     complete_git_output(root, &args)
 }
 
+/// Returns `true` if nothing but workctl's own files is new or changed.
+pub fn is_worktree_clean_except_lease(wt_path: &Path) -> Result<bool> {
+    let output = status_output(wt_path, &["--porcelain=v1"])?;
+    Ok(!has_non_lease_changes(&output))
+}
+
+fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
+    let mut iter = porcelain_z.split(|byte| *byte == 0);
+    while let Some(entry) = iter.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 4 {
+            return true;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _orig = iter.next();
+            return true;
+        }
+        let path = &entry[3..];
+        if !is_own_file(path) {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_status(checkout: &mut Checkout, root: &Path, git_dir: &Path) -> Result<()> {
     checkout.operation = operation_in_progress(git_dir);
     let output = status_output(root, &["--porcelain=v2", "--branch", "--no-renames"])?;
-    let mut own = BTreeSet::new();
-    own.insert(LEASE_FILE.as_bytes());
-    own.insert(LEASE_TEMP_FILE.as_bytes());
     for record in output.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
         if let Some(header) = record.strip_prefix(b"# ") {
             read_header(checkout, &String::from_utf8_lossy(header));
             continue;
         }
         let (change, path) = parse_record(record)?;
-        if own.contains(path) {
+        if is_own_file(path) {
             continue;
         }
         for kind in &change.kinds {
@@ -1559,6 +1593,18 @@ mod tests {
         assert!(parse_record(b"x nonsense").is_err());
         assert!(parse_record(b"1 M.").is_err());
         Ok(())
+    }
+
+    // @spec WCTL-GC-002
+    #[test]
+    fn porcelain_clean_check_ignores_only_worktree_lease_file() {
+        assert!(!has_non_lease_changes(b""));
+        assert!(!has_non_lease_changes(b"?? .worktree-lease.json\0"));
+        assert!(has_non_lease_changes(
+            b"?? .worktree-lease.json\0 M src/lib.rs\0"
+        ));
+        assert!(has_non_lease_changes(b"?? scratch.txt\0"));
+        assert!(has_non_lease_changes(b"R  new.rs\0old.rs\0"));
     }
 
     // @spec WCTL-REC-001

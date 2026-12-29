@@ -12,7 +12,7 @@ use super::{
     Cleanup, EligibleWorktree, EvalContext, FailedWorktree, GcReport, RemovedWorktree, Skip,
     SkippedWorktree, classify_worktree,
 };
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, paused_user, same_branch};
+use crate::checkout::{OWN_FILES, paused_user, same_branch};
 use crate::db::{append_event, begin, check_format, now_epoch_secs};
 use crate::git::run_git;
 use crate::lease::LeaseLock;
@@ -176,7 +176,7 @@ fn what_is_left(missing: bool, listed: Result<bool>, lease_deleted: bool) -> (Ex
 /// Deletes the files that `git worktree remove` would refuse as untracked. `deleted` also says so
 /// if the first one is gone and the second one cannot be deleted.
 fn delete_lease_files(checkout: &Path, deleted: &mut bool) -> Result<()> {
-    for name in [LEASE_FILE, LEASE_TEMP_FILE] {
+    for name in OWN_FILES {
         let lease_path = checkout.join(name);
         match fs::remove_file(&lease_path) {
             Ok(()) => *deleted = true,
@@ -277,6 +277,7 @@ mod tests {
 
     use super::super::evaluate_worktrees;
     use super::*;
+    use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
     use crate::db::{NewTaskSpec, add_task, get_task_context, init_schema, open_db};
 
     struct Fixture {
@@ -386,7 +387,7 @@ mod tests {
         };
         fs::write(tree.join("draft.txt"), "draft\n")?;
         refused(false)?;
-        for name in [LEASE_FILE, LEASE_TEMP_FILE] {
+        for name in OWN_FILES {
             fs::write(tree.join(name), "{}")?;
             refused(true)?;
         }

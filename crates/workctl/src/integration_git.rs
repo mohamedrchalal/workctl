@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::build_target::CARGO_TARGET_DIR_ENV;
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
+use crate::checkout::is_own_file;
 use crate::checks;
 use crate::config::{Checks, DEFAULT_TARGET, show_command};
 use crate::git::{
@@ -239,8 +239,8 @@ fn count_ignored(root: &Path, disposable: &[String]) -> Result<usize> {
     Ok(output
         .stdout
         .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty() && !is_own_file(path))
         .map(String::from_utf8_lossy)
-        .filter(|path| !matches!(path.as_ref(), "" | LEASE_FILE | LEASE_TEMP_FILE))
         .filter(|path| !is_in_scope(path.trim_end_matches('/'), disposable))
         .count())
 }

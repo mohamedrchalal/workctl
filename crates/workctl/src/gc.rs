@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail, ensure};
 use rusqlite::Connection;
 
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, status_output};
+use crate::checkout::is_worktree_clean_except_lease;
 use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, task_on_branch};
 use crate::git::{git_common_dir, git_output, repo_root, run_git};
 use crate::output;
@@ -446,34 +446,6 @@ fn check_git_clean_and_merged(
     Ok(tip)
 }
 
-pub(crate) fn is_worktree_clean_except_lease(wt_path: &Path) -> Result<bool> {
-    let output = status_output(wt_path, &["--porcelain=v1"])?;
-    Ok(!has_non_lease_changes(&output))
-}
-
-fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
-    let mut iter = porcelain_z.split(|byte| *byte == 0);
-    while let Some(entry) = iter.next() {
-        if entry.is_empty() {
-            continue;
-        }
-        if entry.len() < 4 {
-            return true;
-        }
-        let x = entry[0];
-        let y = entry[1];
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
-            let _orig = iter.next();
-            return true;
-        }
-        let path = &entry[3..];
-        if path != LEASE_FILE.as_bytes() && path != LEASE_TEMP_FILE.as_bytes() {
-            return true;
-        }
-    }
-    false
-}
-
 fn is_merged(git_cwd: &Path, commit: &str, target_ref: &str) -> Result<bool> {
     let args = ["merge-base", "--is-ancestor", "--", commit, target_ref];
     let output = git_output(Some(git_cwd), &args)?;
@@ -500,17 +472,5 @@ mod tests {
             one_line("error: one\r\nerror: two\n"),
             "error: one; error: two"
         );
-    }
-
-    // @spec WCTL-GC-002
-    #[test]
-    fn porcelain_clean_check_ignores_only_worktree_lease_file() {
-        assert!(!has_non_lease_changes(b""));
-        assert!(!has_non_lease_changes(b"?? .worktree-lease.json\0"));
-        assert!(has_non_lease_changes(
-            b"?? .worktree-lease.json\0 M src/lib.rs\0"
-        ));
-        assert!(has_non_lease_changes(b"?? scratch.txt\0"));
-        assert!(has_non_lease_changes(b"R  new.rs\0old.rs\0"));
     }
 }
