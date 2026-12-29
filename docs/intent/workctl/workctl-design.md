@@ -10,6 +10,7 @@
 - `PRAGMA user_version` holds the ledger format. See *Ledger format*.
 - Lease transfers (`claim` and `recover --resume`), cleanup, `init --target`, the first commit of `init` and the installation of the hook serialize on `<git-common-dir>/workctl-lease.lock`. They wait up to 60 seconds for it. The operating system releases the lock if the process dies.
 - Every Git command runs with replacement objects and grafts switched off, so a clone cannot show workctl another history than the one that it publishes. Programs that workctl starts, such as checks, never get `WORKCTL_CLAIM` or `WORKCTL_REVIEW`.
+- Starting Git takes time, above all on Windows. An answer is used again only if it cannot change while the process runs: where the shared Git directory and the current checkout are, and the `workctl.toml` of one commit, which is kept under the full ID of that commit. Where a branch is gets looked up every time, because others publish meanwhile and the dashboard runs for days. Failures are not kept.
 - Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
 - Under the `rust` profile, build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
 
