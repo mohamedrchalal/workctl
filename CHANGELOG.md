@@ -68,7 +68,7 @@ Installing:
 - `init` makes an empty first commit in a repository without any, and points out a missing `main`.
 - `workctl update` installs released binaries after checking their SHA-256, with `--check`, `--to`, `--rollback`, `--unpin` and `--auto on|off`. It works only for copies made by the new installers, `scripts/install.sh` and `scripts/install.ps1`. An interrupted update is repaired by the next `update` command.
 - Releases can be signed with a key that is kept off GitHub. **The project has no key yet.** Until it has one, `update` detects only damage, not a forged release, and automatic updates are refused. See [Releasing](docs/releasing.md#the-signing-key).
-- GitHub Actions workflows that test every change to `main` on Linux, macOS and Windows, and draft a release for a version tag. **They have never run.**
+- GitHub Actions workflows that test every pull request and every change to `main` on Linux, macOS and Windows, and draft a release for a version tag. **The one for releases has never run.**
 - `workctl recover <ID>` inspects interrupted work without changing it. `--resume` hands it to a new owner in place.
 - `recovery_required` status in `ready --all`, `explain`, `status`, `summary`, `doctor` and the dashboard, all from one decision function.
 - `claim --json` and `recover --json`, both with `schema_version`.

@@ -28,12 +28,12 @@ Every line was compared with the code at `b2e2f1e`. F14, F24 and what this page 
 | F16 | Low | `finish` could wait almost five minutes for an automatic update. | Fixed. It ends within 30 seconds. | WCTL-UPD-008, `update/program.rs` |
 | F17 | Low | `update --check` shared temporary files with a running update. | Fixed. The names contain the process ID. | WCTL-UPD-009, `update/install.rs` |
 | F18 | Low | A damaged `update.json` blocked every update action without naming a way out. | Fixed. The message names the file and what to do. | WCTL-UPD-010, `update/install.rs` |
-| F19 | Low | On macOS, the installer could create a `~/.bash_profile` that hid an existing `~/.profile`. | Fixed. It uses the file that the shell already reads. Tested on Linux with a simulated macOS only. | WCTL-SETUP-007, `scripts/install.sh` |
+| F19 | Low | On macOS, the installer could create a `~/.bash_profile` that hid an existing `~/.profile`. | Fixed. It uses the file that the shell already reads. The test pretends to be on macOS. It has passed on Windows, on Linux and on a real macOS. | WCTL-SETUP-007, `scripts/install.sh` |
 | F20 | Low | `init --create-repo` inside another repository used the outer one without a word. | Fixed. It refuses and names the outer one. | WCTL-SETUP-008, `setup.rs` |
 | F21 | Low | Nothing installed `verify-write` as a hook, and `init` did not say so. | Fixed. `init --hook` installs it. Without it, `init` says that commits are not checked. | WCTL-HOOK-001 to WCTL-HOOK-003, `hook.rs`, `setup.rs` |
 | F22 | Unproven | Ignored files in the checkout can influence the checks. | Limit. `verify` counts them, prints a note and records the number. It does not refuse them. | WCTL-INT-011, `integration_git.rs` |
 | F23 | Unproven | A publication holds the ledger's write lock while Git works, so another agent's renewal could fail. | Reduced. Less happens under the lock, and other commands wait for up to 60 seconds. Limit: after that they fail with a message and can be repeated. | WCTL-INT-012, `db.rs`, `integration.rs` |
-| F24 | Requirement | workctl has to be used to develop workctl. | Fixed. [AGENTS.md](../AGENTS.md) describes the routine. One command builds the target branch and replaces the coordinating copy, also while the old one runs. The tests also pass when they are started from a claimed task. CI is set up to run the same checks and to validate `workctl.toml`, but it has never run. Limit: the tests of that command build a small stand-in, not workctl itself. | WCTL-SELF-001 to WCTL-SELF-003, `scripts/workctl`, `crates/workctl/examples/self_install.rs` |
+| F24 | Requirement | workctl has to be used to develop workctl. | Fixed. [AGENTS.md](../AGENTS.md) describes the routine. One command builds the target branch and replaces the coordinating copy, also while the old one runs. The tests also pass when they are started from a claimed task. CI runs the same checks and validates `workctl.toml`, for every pull request and every change to `main`. Limit: the tests of that command build a small stand-in, not workctl itself. | WCTL-SELF-001 to WCTL-SELF-003, `scripts/workctl`, `crates/workctl/examples/self_install.rs` |
 | F25 | Docs | The README promised more than the code did. | Rewritten from the code, with the limits next to the promises. | [README](../README.md#what-you-can-rely-on) |
 
 ## Decisions
@@ -64,7 +64,7 @@ Needs the owner:
 
 - **There is no signing key.** `crates/workctl/release-key.pub` is empty. Until that changes, an update detects damage but not a forged release, and automatic updates are refused. [Releasing](releasing.md#the-signing-key) has the steps. The installers never check a signature, also with a key.
 - **There is no release and no license.** The rest of the list is under [Before the first release](releasing.md#before-the-first-release).
-- **CI has never run, and workctl has never run on macOS.** Linux was tested in a local container. See the [portability plan](portability-test-plan.md).
+- **Look at CI before you rely on a platform.** It runs on Linux, macOS and Windows, and GitHub shows the state of the latest run. The first one compiled workctl on all three and then failed because of faults in the tests: 397 of 399 debug tests passed on Linux, 396 of 399 on macOS and 397 of 401 on Windows. It did not reach the release build. See the [portability plan](portability-test-plan.md#the-first-run-on-github). The release workflow has never run.
 
 Work that is left:
 

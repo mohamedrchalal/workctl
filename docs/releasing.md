@@ -6,7 +6,7 @@
 
 1. **Choose a license** and add its text. `Cargo.toml` says `MIT OR Apache-2.0`, but the repository has no license file and the README says it is undecided. The licenses of the bundled Rust crates should be shipped too. Those of the dashboard fonts already are.
 2. **Decide who should be able to download.** While the repository is private, installing takes access and a GitHub login.
-3. **Get CI green on Linux and macOS.** The workflows have never run. workctl has been tested on Windows, and on Linux only in a local container on x86_64. It has never been compiled or run on macOS or on arm64. See the [portability plan](portability-test-plan.md).
+3. **Get CI green on Linux, macOS and Windows.** It runs for every pull request and every change to `main`, and GitHub shows the state of the latest run. The first one failed, because of faults in the tests. The [portability plan](portability-test-plan.md#the-first-run-on-github) says what it showed. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
 4. In the repository settings, turn on **release immutability**, so that a published tag or file cannot be replaced, and protect `main` and `v*` tags. Not every plan offers these for private repositories.
 5. Check your Actions budget. Private repositories pay for minutes beyond the included ones, and macOS and Windows cost more than Linux.
 6. **Decide about a signing key**, described in the next section. You can publish without one. Then nobody can have automatic updates, and a manual update shows only that the download is not damaged, not who made it.

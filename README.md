@@ -67,7 +67,7 @@ You need Git 2.36 or later. **There is no release to download yet**, so for now 
 cargo install --locked --path crates/workctl   # puts workctl in ~/.cargo/bin, which Rust adds to your PATH
 ```
 
-workctl is developed and tested on Windows. It has also been tested on Linux in a container, and never on macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+workctl is developed and tested on Windows. For every pull request and every change to `main`, GitHub also runs the tests on Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
 
 An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is ready for the first release. [Installing and updating](docs/installing.md) describes it.
 
