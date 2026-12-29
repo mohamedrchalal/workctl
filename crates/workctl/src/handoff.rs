@@ -108,11 +108,13 @@ fn submission_pin(conn: &Connection, task: &TaskRecord) -> Result<Option<String>
     ).optional()?)
 }
 
+/// Compares the branch with what was submitted. An older version did not record that. Claiming a
+/// review does so first, also if the claim is then refused because there is no candidate yet.
+// @spec WCTL-INT-001
 fn check_submission_tip(conn: &Connection, task: &TaskRecord, observed: &str) -> Result<()> {
     let pinned = submission_pin(conn, task)?.with_context(|| {
         format!(
-            "no submission pin for task {id} at fence {}; run `workctl integrate claim {id} --agent <NAME>` once, which records the commit",
-            task.fence_token,
+            "the commit that was submitted for `{id}` is not recorded, because an older version finished the task\nRun `workctl integrate claim {id} --agent <NAME>` once. That records it, even if the claim is refused because the target branch has moved on. Then commit again.",
             id = task.id
         )
     })?;
@@ -672,8 +674,6 @@ mod tests {
             .err()
             .context("a submission without a pin was accepted")?
             .to_string();
-        // The commit hook recognizes the beginning.
-        assert!(unpinned.starts_with("no submission pin"), "{unpinned}");
         let way_out = "`workctl integrate claim T-review --agent <NAME>`";
         assert!(unpinned.contains(way_out), "{unpinned}");
         observe_legacy_submission(&mut conn, "T-review", |_| Ok("first".into()))?;

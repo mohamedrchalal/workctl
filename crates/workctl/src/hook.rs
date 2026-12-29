@@ -107,7 +107,7 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
         );
     }
     check_reviewer(conn, &task, caller)?;
-    let submission = reviewed_source(conn, &task).map_err(|why| explain_unpinned(why, &id))?;
+    let submission = reviewed_source(conn, &task)?;
     let contained = is_ancestor(&submission, "HEAD")?
         || match merge_head()? {
             Some(merged) => is_ancestor(&submission, &merged)?,
@@ -126,18 +126,6 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
         );
     }
     Ok(id)
-}
-
-/// Adds the way out for a submission from an older version, which did not record the commit. Claiming
-/// a review does that first, also if the claim is then refused because there is no candidate yet.
-// @spec WCTL-INT-001
-fn explain_unpinned(why: anyhow::Error, id: &str) -> anyhow::Error {
-    if !why.to_string().starts_with("no submission pin") {
-        return why;
-    }
-    anyhow!(
-        "the commit that was submitted for `{id}` is not recorded, because an older version finished the task\nRun `workctl integrate claim {id} --agent <NAME>` once. That records it, even if the claim is refused because the target branch has moved on. Then commit again."
-    )
 }
 
 /// Says why a detached HEAD is no place for work on a task that is not in review.
