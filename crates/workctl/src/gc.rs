@@ -147,15 +147,16 @@ impl Cleanup {
     fn observe(&self, ledger: Option<&Connection>) -> Result<EvalContext<'_>> {
         let worktrees = list_worktrees(&self.current_root, &[])?;
         let target = rules::target(ledger)?;
-        rules::target_tip(&self.current_root, &target)?;
+        let tip = rules::target_tip(&self.current_root, &target)?;
         let (tasks, open_reviews) = match ledger {
             Some(conn) => (list_tasks(conn)?, load_open_integration_leases(conn)?),
             None => (Vec::new(), Vec::new()),
         };
-        let (disposable, rules_problem) = match rules::load(ledger, &self.current_root) {
-            Ok(rules) => (rules.config.disposable_files, None),
-            Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-        };
+        let (disposable, rules_problem) =
+            match rules::at_tip(&self.current_root, target.clone(), tip) {
+                Ok(rules) => (rules.config.disposable_files, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
         Ok(EvalContext {
             cleanup: self,
             git_cwd: self.select_git_cwd(&worktrees, &target.branch),

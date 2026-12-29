@@ -146,7 +146,15 @@ fn branch_tip(cwd: &Path, branch: &str) -> Result<Option<String>> {
 // @spec WCTL-CFG-001, WCTL-CFG-003
 pub fn load(conn: Option<&Connection>, cwd: &Path) -> Result<Rules> {
     let target = target(conn)?;
-    let Some(commit) = target_tip(cwd, &target)? else {
+    let tip = target_tip(cwd, &target)?;
+    at_tip(cwd, target, tip)
+}
+
+/// Loads the configuration in force for a caller that has just looked up the tip with
+/// [`target_tip`].
+// @spec WCTL-CFG-001, WCTL-CFG-003
+pub fn at_tip(cwd: &Path, target: Target, tip: Option<String>) -> Result<Rules> {
+    let Some(commit) = tip else {
         return Ok(Rules {
             target,
             commit: None,

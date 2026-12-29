@@ -230,3 +230,15 @@ fn nobody_asks_whether_a_commit_contains_itself() -> Result<()> {
     );
     Ok(())
 }
+
+// @spec WCTL-GIT-001, WCTL-GC-001
+#[test]
+fn a_preview_of_the_cleanup_looks_up_the_target_once() -> Result<()> {
+    let desk = Desk::new()?;
+    let asked = desk.asked(&desk.repo, &["gc-worktrees"], "")?;
+    ensure!(
+        count(&asked, "refs/heads/main^{commit}") == 1 && count(&asked, "ls-tree") == 1,
+        "{asked:#?}"
+    );
+    Ok(())
+}

@@ -433,10 +433,10 @@ mod tests {
 
     /// Something happens to every checkout but one after the evaluation. They stay, the report says
     /// why, and the last one is removed all the same.
-    // @spec WCTL-GC-007
+    // @spec WCTL-GC-007, WCTL-GIT-001
     #[test]
     fn whatever_changes_after_the_evaluation_keeps_the_checkout() -> Result<()> {
-        let changes: [(&str, &str, Change); 7] = [
+        let changes: [(&str, &str, Change); 8] = [
             // Also with `--include-ignored`: nobody has been shown this file.
             ("t-env", "changed while cleanup was running", |_, tree| {
                 Ok(fs::write(tree.join(".env"), "KEY=1\n")?)
@@ -466,10 +466,23 @@ mod tests {
                 let to = to.to_str().context("UTF-8 fixture path")?;
                 run_git(Some(&fixture.repo), &["worktree", "move", path, to]).map(|_| ())
             }),
+            // The folder `target` was disposable, so nobody has been shown what is in it.
+            (
+                "t-rules",
+                "changed while cleanup was running",
+                |fixture, _| {
+                    let rules = "schema_version = 1\nprofile = \"generic\"\n";
+                    fs::write(fixture.repo.join("workctl.toml"), rules)?;
+                    run_git(Some(&fixture.repo), &["add", "workctl.toml"])?;
+                    run_git(Some(&fixture.repo), &["commit", "-m", "rules"]).map(|_| ())
+                },
+            ),
         ];
         let mut ids: Vec<&str> = changes.iter().map(|(id, ..)| *id).collect();
         ids.push("t-unchanged");
         let mut fixture = Fixture::new(&ids)?;
+        fs::create_dir(fixture.base.join("t-rules/target"))?;
+        fs::write(fixture.base.join("t-rules/target/built"), "")?;
         let mut report = evaluate_worktrees(&fixture.cleanup.observe(Some(&fixture.conn))?);
         assert_eq!(report.eligible.len(), ids.len(), "{report:#?}");
         for (id, _, change) in &changes {
