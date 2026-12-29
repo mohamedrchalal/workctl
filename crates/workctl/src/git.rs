@@ -73,6 +73,23 @@ pub fn complete_git_output(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+/// Runs `git` with `args` and returns stdout exactly as it is.
+pub fn git_bytes(cwd: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
+    let output = git_output(cwd, args)?;
+    checked_git_output(&output, args)?;
+    Ok(output.stdout)
+}
+
+/// Returns the object ID that Git finds for a revision, or `None` if there is no such revision.
+pub fn find_revision(cwd: &Path, revision: &str) -> Result<Option<String>> {
+    let args = ["rev-parse", "--verify", "--quiet", revision];
+    let output = git_output(Some(cwd), &args)?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked_git_output(&output, &args).map(Some)
+}
+
 /// Runs `git` with `args` and returns trimmed stdout.
 pub fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     checked_git_output(&git_output(cwd, args)?, args)
@@ -234,10 +251,7 @@ fn list_staged(against: &[&str]) -> Result<Vec<String>> {
         "-z",
     ];
     args.extend_from_slice(against);
-    let output = git_output(None, &args)?;
-    checked_git_output(&output, &args)?;
-    output
-        .stdout
+    git_bytes(None, &args)?
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| {
@@ -278,6 +292,22 @@ pub fn provision_worktree(
         fs::symlink_metadata(worktree_path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
     };
     try_again(create, nothing_there).map(drop)
+}
+
+/// Lets the system start a file that workctl wrote. Windows has no such permission.
+#[cfg(unix)]
+pub fn make_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "keeps one signature for all systems"
+)]
+pub const fn make_executable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Reads a UTF-8 file from disk.

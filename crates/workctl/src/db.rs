@@ -28,7 +28,7 @@ use crate::readiness::{
     is_active_task_claim, load_open_integration_leases,
 };
 use crate::rules;
-use crate::scope::{check_scopes, violations};
+use crate::scope::{check_scopes, list_violations, violations};
 
 /// Format of the ledger that this version reads and writes. It rises when an older version would
 /// misread or damage a ledger, and `workctl version --json` prints it.
@@ -939,16 +939,15 @@ fn validate_file_scopes(task: &TaskRecord, rules: &ClaimRules, files: &[String])
     if found.is_empty() {
         return Ok(());
     }
-    let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
     let hint = if merge_head()?.is_some() {
         "\nThis commit completes a merge, and only files that are exactly as on the target branch are left out of the check. Take the target's version of a file that is not yours, or use `git merge --abort` if you merged another branch, whose work has to land on the target first."
     } else {
         ""
     };
     bail!(
-        "verify-write failed with {} violation(s):\n  - {}{hint}",
-        lines.len(),
-        lines.join("\n  - ")
+        "verify-write failed with {} violation(s):{}{hint}",
+        found.len(),
+        list_violations(task, &found)
     );
 }
 

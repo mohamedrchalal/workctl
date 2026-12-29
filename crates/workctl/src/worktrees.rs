@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::git::{checked_git_output, git_output, try_again};
+use crate::git::{git_bytes, try_again};
 
 /// Whether a worktree is the primary checkout or a linked worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,12 +51,7 @@ impl WorktreeEntry {
 // @spec WCTL-LEASE-008
 pub fn list_worktrees(cwd: &Path, global: &[&str]) -> Result<Vec<WorktreeEntry>> {
     let args = [global, &["worktree", "list", "--porcelain", "-z"]].concat();
-    let list = || {
-        let output = git_output(Some(cwd), &args)?;
-        checked_git_output(&output, &args)?;
-        Ok(output.stdout)
-    };
-    let listed = String::from_utf8(try_again(list, || true)?)
+    let listed = String::from_utf8(try_again(|| git_bytes(Some(cwd), &args), || true)?)
         .context("git worktree list output is not valid UTF-8")?;
     parse_worktree_list_porcelain(&listed)
 }

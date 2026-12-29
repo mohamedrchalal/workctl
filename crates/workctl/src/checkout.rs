@@ -13,10 +13,11 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::command;
+use crate::config::printable;
 use crate::db::{TaskRecord, fetch_task, open_db_readonly};
 use crate::git::{
-    checked_git_output, complete_git_output, current_branch, git_output, hash_bytes, run_git,
-    show_path,
+    checked_git_output, complete_git_output, current_branch, find_revision, git_output, hash_bytes,
+    run_git, show_path,
 };
 use crate::lease::{LeaseLock, WorktreeLease};
 use crate::readiness::is_active_task_claim;
@@ -789,7 +790,7 @@ impl RepoLayout {
     /// creates its branch beside one from the list, and may be interrupted then.
     // @spec WCTL-LEASE-007
     fn find_in_any_case(&self, full: &str, base: &str) -> Result<Option<(String, String)>> {
-        let opened = find_commit(&self.common_dir, full)?;
+        let opened = find_revision(&self.common_dir, full)?;
         if !branch_files_ignore_case(&self.common_dir)? {
             return Ok(opened.map(|tip| (full.to_owned(), tip)));
         }
@@ -1182,8 +1183,8 @@ pub fn same_branch(common_dir: &Path, left: &str, right: &str) -> Result<bool> {
         return Ok(false);
     }
     let [left, right] = names;
-    let tip = find_commit(common_dir, &left)?;
-    Ok(tip.is_some() && tip == find_commit(common_dir, &right)?)
+    let tip = find_revision(common_dir, &left)?;
+    Ok(tip.is_some() && tip == find_revision(common_dir, &right)?)
 }
 
 /// Returns `true` if two branch names that differ only in letter case share a file. A Git directory
@@ -1200,26 +1201,10 @@ fn branch_files_ignore_case(common_dir: &Path) -> Result<bool> {
         .context("Git's folder of branches cannot be read")
 }
 
-/// Returns the commit that Git opens for the full name of a branch, or `None` if there is none.
-fn find_commit(cwd: &Path, full: &str) -> Result<Option<String>> {
-    let args = ["rev-parse", "--verify", "--quiet", full];
-    let output = git_output(Some(cwd), &args)?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    checked_git_output(&output, &args).map(Some)
-}
-
 /// Cuts a line short and escapes what could control a terminal. Quotes and backslashes are harmless.
 fn shorten(line: &str) -> String {
-    let mut shown = String::new();
-    for c in line.chars().take(MAX_SUBJECT_CHARS) {
-        if matches!(c, '"' | '\'' | '\\') {
-            shown.push(c);
-        } else {
-            shown.extend(c.escape_debug());
-        }
-    }
+    let start: String = line.chars().take(MAX_SUBJECT_CHARS).collect();
+    let mut shown = printable(&start);
     if line.chars().nth(MAX_SUBJECT_CHARS).is_some() {
         shown.push_str("...");
     }

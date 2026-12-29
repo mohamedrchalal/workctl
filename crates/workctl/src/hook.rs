@@ -22,7 +22,8 @@ use crate::db::{
     recorded_checkout, verify_write,
 };
 use crate::git::{
-    git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git, show_path,
+    git_common_dir, git_output, hash_bytes, make_executable, merge_head, repo_root, run_git,
+    show_path,
 };
 use crate::handoff::reviewed_source;
 use crate::integration_git::is_ancestor;
@@ -446,16 +447,12 @@ exec "$program" verify-write --hook
 /// Path of the running copy, quoted for `sh`.
 fn quoted_program() -> Result<String> {
     let exe = std::env::current_exe().context("the path of this program is unknown")?;
-    let exe = exe
-        .to_str()
-        .context("the path of this copy of workctl is not valid UTF-8, so a hook cannot name it")?;
+    ensure!(
+        exe.to_str().is_some(),
+        "the path of this copy of workctl is not valid UTF-8, so a hook cannot name it"
+    );
     // The `sh` of Git for Windows accepts drive letters with either slash.
-    let exe = if cfg!(windows) {
-        exe.replace('\\', "/")
-    } else {
-        exe.to_owned()
-    };
-    Ok(format!("'{}'", exe.replace('\'', r"'\''")))
+    Ok(format!("'{}'", show_path(&exe).replace('\'', r"'\''")))
 }
 
 /// Installs or updates the `pre-commit` hook, or says which line to add to one that is not ours.
@@ -583,21 +580,6 @@ fn write_hook(path: &Path, text: &str) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     written.with_context(|| format!("failed to write {}", show_path(path)))
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "keeps one signature for all systems"
-)]
-const fn make_executable(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Git skips a hook that is not executable. Windows has no such permission.

@@ -21,7 +21,7 @@ use crate::integration_git::{
 use crate::integration_identity::{ReviewArg, belongs_to, issue};
 use crate::integration_scope::{Accepted, Change, Landed, Landing, read_reason};
 use crate::output::say;
-use crate::rules::{self, Rules, Target};
+use crate::rules::{self, Rules};
 use crate::trust;
 
 /// Columns that reviews of older versions lack.
@@ -161,11 +161,7 @@ impl Plan {
         lease: &Lease,
         reason: Option<&str>,
     ) -> Result<Self> {
-        let target = Target {
-            branch: lease.target.clone(),
-            recorded: true,
-        };
-        let rules = rules::at_commit(root, target, lease.base.clone())?;
+        let rules = rules::on_target(root, &lease.target, &lease.base)?;
         let accepted =
             Change::between(root, &rules, &lease.base, &lease.candidate)?.judge(task, reason)?;
         trust::require(conn, &rules)?;
@@ -944,7 +940,7 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
         "submission or {target} changed during mark-done"
     );
     tx.commit()?;
-    Ok(landed.message())
+    Ok(landed.message(&task))
 }
 
 /// Builds the query for [`status`]. An older ledger has no table of reviews or lacks some of its

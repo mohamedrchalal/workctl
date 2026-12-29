@@ -11,7 +11,7 @@ use crate::checkout::is_own_file;
 use crate::checks;
 use crate::config::{Checks, DEFAULT_TARGET, show_command};
 use crate::git::{
-    checked_git_output, complete_git_output, git_output, repo_root, run_git, run_git_input,
+    complete_git_output, git_bytes, git_output, repo_root, run_git, run_git_input,
     spawn_inherited_with_env,
 };
 use crate::output::say;
@@ -97,10 +97,7 @@ pub fn changed_between(root: &Path, old: &str, new: &str) -> Result<Vec<String>>
         new,
         "--",
     ];
-    let output = git_output(Some(root), &args)?;
-    checked_git_output(&output, &args)?;
-    output
-        .stdout
+    git_bytes(Some(root), &args)?
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| {
@@ -234,10 +231,7 @@ fn count_ignored(root: &Path, disposable: &[String]) -> Result<usize> {
         "--exclude-standard",
         "-z",
     ];
-    let output = git_output(Some(root), &args)?;
-    checked_git_output(&output, &args)?;
-    Ok(output
-        .stdout
+    Ok(git_bytes(Some(root), &args)?
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty() && !is_own_file(path))
         .map(String::from_utf8_lossy)
@@ -325,9 +319,8 @@ fn protect_untracked(root: &Path, old: &str, new: &str) -> Result<()> {
         new,
         "--",
     ];
-    let out = git_output(Some(root), &args)?;
-    checked_git_output(&out, &args)?;
-    for name in std::str::from_utf8(&out.stdout)?.split_terminator('\0') {
+    let added = git_bytes(Some(root), &args)?;
+    for name in std::str::from_utf8(&added)?.split_terminator('\0') {
         let mut prefix = PathBuf::new();
         for part in Path::new(name).components() {
             prefix.push(part);
