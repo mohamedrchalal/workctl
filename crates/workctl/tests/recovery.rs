@@ -4,21 +4,24 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/dashboard.rs"]
+mod dashboard;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/repository.rs"]
 mod repository;
 #[path = "support/review.rs"]
 mod review;
+#[path = "support/running.rs"]
+mod running;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::Barrier;
 use std::time::SystemTime;
 
@@ -26,6 +29,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use dashboard::Dashboard;
 use folder::Folder;
 use repository::git;
 use unreadable::Unreadable;
@@ -1693,21 +1697,9 @@ fn a_verified_candidate_is_refused_once_main_advances_until_verified_again() -> 
     Ok(())
 }
 
-struct Server(std::process::Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn get(address: &str, path: &str) -> Result<Value> {
-    let mut stream = TcpStream::connect(address)?;
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n")?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
-    let body = raw.split_once("\r\n\r\n").context("no body")?.1;
+fn get(dashboard: &Dashboard, path: &str) -> Result<Value> {
+    let reply = dashboard.reply(path)?;
+    let body = reply.split_once("\r\n\r\n").context("no body")?.1;
     Ok(serde_json::from_str(body)?)
 }
 
@@ -1719,23 +1711,11 @@ fn the_dashboard_reports_recovery_with_the_same_verdict_and_changes_nothing() ->
     lab.add("DEMO-2", "other/**")?;
     let tree = lab.tree("DEMO-1");
     let before = lab.evidence(&tree)?;
-    let mut child = command::at(Some(&lab.repo), WORKCTL)
-        .args(["dashboard", "--bind", "127.0.0.1:0"])
-        .env("WORKCTL_FIXTURE_NOW", LATER.to_string())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().context("stdout")?;
-    let _server = Server(child);
-    let mut line = String::new();
-    BufReader::new(stdout).read_line(&mut line)?;
-    let address = line
-        .trim()
-        .rsplit("//")
-        .next()
-        .context("address")?
-        .to_owned();
+    let mut workctl = command::at(Some(&lab.repo), WORKCTL);
+    workctl.env("WORKCTL_FIXTURE_NOW", LATER.to_string());
+    let dashboard = Dashboard::start(workctl)?;
 
-    let state = get(&address, "/api/state")?;
+    let state = get(&dashboard, "/api/state")?;
     let explain = lab.at(LATER).json(&["explain", "DEMO-1", "--json"])?;
     let task = &state["tasks"][0];
     ensure!(task["id"] == "DEMO-1" && task["claimable"] == false && task["expired"] == true);
@@ -1744,7 +1724,7 @@ fn the_dashboard_reports_recovery_with_the_same_verdict_and_changes_nothing() ->
     ensure!(task["blockers"][0]["detail"] == explain["blockers"][0]["detail"]);
     ensure!(task["blockers"][0]["changes"]["untracked"] == 1);
     ensure!(state["tasks"][1]["status"] == "ready" && state["tasks"][1]["claimable"] == true);
-    let detail = get(&address, "/api/tasks/DEMO-1")?;
+    let detail = get(&dashboard, "/api/tasks/DEMO-1")?;
     ensure!(detail["task"]["blockers"] == task["blockers"]);
     ensure!(!state.to_string().contains(&identity[3..]));
     ensure!(!detail.to_string().contains(&identity[3..]));

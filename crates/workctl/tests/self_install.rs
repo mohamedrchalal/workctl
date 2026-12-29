@@ -6,16 +6,19 @@
 
 #[path = "support/repository.rs"]
 mod repository;
+#[path = "support/running.rs"]
+mod running;
 #[path = "../examples/self_install.rs"]
 mod self_install;
 
 use std::env::consts::EXE_SUFFIX;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
+use running::Running;
 use rusqlite::Connection;
 use self_install::command;
 use self_install::folder::{self, Folder};
@@ -247,18 +250,9 @@ impl Bench {
     }
 }
 
-struct Running(Child);
-
 impl Running {
     fn is_alive(&mut self) -> Result<bool> {
         Ok(self.0.try_wait()?.is_none())
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 

@@ -5,6 +5,8 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/dashboard.rs"]
+mod dashboard;
 #[path = "support/folder.rs"]
 mod folder;
 #[cfg(unix)]
@@ -14,20 +16,21 @@ mod program;
 mod repository;
 #[path = "support/review.rs"]
 mod review;
+#[path = "support/running.rs"]
+mod running;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Output, Stdio};
+use std::process::Output;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use dashboard::Dashboard;
 use folder::Folder;
 use repository::git;
 use unreadable::Unreadable;
@@ -597,58 +600,32 @@ fn a_configuration_that_is_not_a_regular_file_is_refused() -> Result<()> {
     Ok(())
 }
 
-struct Server {
-    child: Child,
-    address: String,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+impl Shop {
+    fn dashboard(&self) -> Result<Dashboard> {
+        let mut workctl = command::at(Some(&self.repo), WORKCTL);
+        workctl
+            .env("PATH", &self.path)
+            .env("WORKCTL_FIXTURE_NOW", T0.to_string());
+        Dashboard::start(workctl)
     }
 }
 
-impl Server {
-    fn start(shop: &Shop) -> Result<Self> {
-        let mut child = command::at(Some(&shop.repo), WORKCTL)
-            .args(["dashboard", "--bind", "127.0.0.1:0"])
-            .env("PATH", &shop.path)
-            .env("WORKCTL_FIXTURE_NOW", T0.to_string())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let stdout = child.stdout.take().context("stdout")?;
-        let mut server = Self {
-            child,
-            address: String::new(),
-        };
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line)?;
-        let address = line.trim().rsplit("//").next().context("address")?;
-        address.clone_into(&mut server.address);
-        Ok(server)
-    }
+/// Returns what the dashboard knows about the repository.
+fn shown_state(server: &Dashboard) -> Result<Value> {
+    let reply = server.reply("/api/state")?;
+    let body = reply.split_once("\r\n\r\n").context("no body")?.1;
+    Ok(serde_json::from_str(body)?)
+}
 
-    fn state(&self) -> Result<Value> {
-        let mut stream = TcpStream::connect(&self.address)?;
-        let host = &self.address;
-        write!(stream, "GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
-        let mut raw = String::new();
-        stream.read_to_string(&mut raw)?;
-        let body = raw.split_once("\r\n\r\n").context("no body")?.1;
-        Ok(serde_json::from_str(body)?)
-    }
-
-    fn task(&self, id: &str) -> Result<Value> {
-        let state = self.state()?;
-        let tasks = state["tasks"].as_array().context("tasks")?;
-        let found = tasks.iter().find(|task| task["id"] == id);
-        Ok(found.with_context(|| id.to_owned())?.clone())
-    }
+fn shown_task(server: &Dashboard, id: &str) -> Result<Value> {
+    let state = shown_state(server)?;
+    let tasks = state["tasks"].as_array().context("tasks")?;
+    let found = tasks.iter().find(|task| task["id"] == id);
+    Ok(found.with_context(|| id.to_owned())?.clone())
 }
 
 /// Asserts that every surface gives the same reason why `FREE-1` cannot be claimed.
-fn check_one_answer(shop: &Shop, server: &Server) -> Result<()> {
+fn check_one_answer(shop: &Shop, server: &Dashboard) -> Result<()> {
     let now = shop.at(T0 + 60);
     let explain = now.json(&["explain", "FREE-1", "--json"])?;
     let blocker = &explain["blockers"][0];
@@ -670,7 +647,7 @@ fn check_one_answer(shop: &Shop, server: &Server) -> Result<()> {
     );
     ensure!(now.ok(&["ready", "--all"])?.contains(detail));
     ensure!(now.ok(&["summary"])?.contains("config | "));
-    let task = server.task("FREE-1")?;
+    let task = shown_task(server, "FREE-1")?;
     ensure!(
         task["claimable"] == false && task["blockers"][0]["detail"] == *detail,
         "{task:#}"
@@ -698,9 +675,9 @@ fn a_broken_file_stops_new_ownership_with_one_answer_and_strands_nobody() -> Res
     // LEFT-1 stopped long ago with unfinished work.
     let (_, left, _) = shop.claim("LEFT-1", T0 - 2 * HOUR)?;
     write(&left.join("left/note.txt"), "unfinished\n")?;
-    let server = Server::start(&shop)?;
-    ensure!(server.state()?["repository"]["target_branch"] == "develop");
-    ensure!(server.task("FREE-1")?["claimable"] == true);
+    let server = shop.dashboard()?;
+    ensure!(shown_state(&server)?["repository"]["target_branch"] == "develop");
+    ensure!(shown_task(&server, "FREE-1")?["claimable"] == true);
 
     shop.land(&format!("{GENERIC}lease_minuts = 45\n"))?;
     check_one_answer(&shop, &server)?;
@@ -736,7 +713,7 @@ fn a_broken_file_stops_new_ownership_with_one_answer_and_strands_nobody() -> Res
     // Repairing the target restores everything, including the interrupted task.
     shop.land(GENERIC)?;
     ensure!(now.json(&["explain", "FREE-1", "--json"])?["claimable"] == true);
-    ensure!(server.task("FREE-1")?["claimable"] == true);
+    ensure!(shown_task(&server, "FREE-1")?["claimable"] == true);
     ensure!(now.json(&["recover", "LEFT-1", "--json"])?["resumable"] == true);
     ensure!(fs::read_to_string(left.join("left/note.txt"))? == "unfinished\n");
     Ok(())

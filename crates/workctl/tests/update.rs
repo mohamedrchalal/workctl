@@ -7,10 +7,12 @@ mod command;
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/running.rs"]
+mod running;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Command, Output};
 #[cfg(debug_assertions)]
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
@@ -23,6 +25,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use folder::Folder;
+use running::Running;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
@@ -34,16 +37,6 @@ struct Shelf {
     root: Folder,
     /// Signs what is published from now on, and is the key that the copies trust.
     key: Option<KeyPair>,
-}
-
-/// Stops a program that a test started, whatever happens.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// A version that automatic updates may install.
