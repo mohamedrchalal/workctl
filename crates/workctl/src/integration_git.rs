@@ -501,19 +501,12 @@ fn materialize(tree: &Path, target: &str, base: &str, candidate: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::write_text_file;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::git::{in_temp_dir, write_text_file};
 
     // @spec WCTL-INT-003
     #[test]
     fn protects_checkout_through_hook_rejection_and_interrupted_publication() -> Result<()> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("workctl-receiver-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let result = receiver_fixture(&root);
-        std::fs::remove_dir_all(&root)?;
-        result
+        in_temp_dir("receiver", receiver_fixture)
     }
 
     fn receiver_fixture(root: &Path) -> Result<()> {

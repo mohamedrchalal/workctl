@@ -1564,31 +1564,17 @@ fn read_note(path: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task, init_schema, list_tasks, open_db};
-    use crate::git::{provision_worktree, write_text_file};
+    use crate::git::{in_temp_dir, make_repo, provision_worktree, write_text_file};
 
     /// The changes of a new owner are no unfinished work of the task that was read before.
     // @spec WCTL-READY-005
     #[test]
     fn work_that_began_after_the_ledger_was_read_needs_no_recovery() -> Result<()> {
-        let stamp = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-late-{}-{stamp}", std::process::id()));
-        let result = look_too_late(&base);
-        fs::remove_dir_all(&base)?;
-        result
+        in_temp_dir("late", look_too_late)
     }
 
     fn look_too_late(base: &Path) -> Result<()> {
-        let repo = base.join("repo");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        run_git(Some(&repo), &["init", "-q", "-b", "main"])?;
-        run_git(Some(&repo), &["config", "user.name", "t"])?;
-        run_git(Some(&repo), &["config", "user.email", "t@example.invalid"])?;
-        run_git(Some(&repo), &["config", "commit.gpgsign", "false"])?;
-        run_git(Some(&repo), &["add", "."])?;
-        run_git(Some(&repo), &["commit", "-qm", "base"])?;
+        let repo = make_repo(base)?;
         let mut conn = open_db(&repo.join(".git"))?;
         init_schema(&conn)?;
         let spec = NewTaskSpec {
@@ -1691,19 +1677,16 @@ mod tests {
     // @spec WCTL-LEASE-007
     #[test]
     fn only_branches_in_files_of_their_own_can_be_mixed_up_by_the_disk() -> Result<()> {
-        let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
-        let name = format!("workctl-branch-files-{}-{stamp}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        fs::create_dir_all(dir.join("refs/heads"))?;
-        fs::write(dir.join("probe"), "")?;
-        let ignores = dir.join("PROBE").exists();
-        let files = branch_files_ignore_case(&dir);
-        fs::remove_dir(dir.join("refs/heads"))?;
-        fs::write(dir.join("refs/heads"), "this repository uses reftable\n")?;
-        let list = branch_files_ignore_case(&dir);
-        fs::remove_dir_all(&dir)?;
-        assert_eq!((files?, list?), (ignores, false));
-        Ok(())
+        in_temp_dir("branch-files", |dir| {
+            fs::create_dir_all(dir.join("refs/heads"))?;
+            fs::write(dir.join("probe"), "")?;
+            let ignores = dir.join("PROBE").exists();
+            assert_eq!(branch_files_ignore_case(dir)?, ignores);
+            fs::remove_dir(dir.join("refs/heads"))?;
+            fs::write(dir.join("refs/heads"), "this repository uses reftable\n")?;
+            assert!(!branch_files_ignore_case(dir)?);
+            Ok(())
+        })
     }
 
     // @spec WCTL-LEASE-006

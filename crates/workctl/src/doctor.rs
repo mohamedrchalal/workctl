@@ -1192,7 +1192,7 @@ pub fn run(args: &DoctorArgs) -> Result<ExitCode> {
 mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task, init_schema, open_db};
-    use crate::git::{run_git, write_text_file};
+    use crate::git::{in_temp_dir, make_repo, run_git, write_text_file};
     use crate::integration;
     use rusqlite::params;
     use std::path::PathBuf;
@@ -1364,31 +1364,14 @@ mod tests {
     // @spec WCTL-DOC-005
     #[test]
     fn work_that_ended_while_doctor_looked_is_no_fault() -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-ended-{}-{stamp}", std::process::id()));
-        let result = look_after_the_end(&base);
-        std::fs::remove_dir_all(&base)?;
-        result
+        in_temp_dir("ended", look_after_the_end)
     }
 
     fn look_after_the_end(base: &Path) -> Result<()> {
-        let repo = base.join("repo");
+        let repo = make_repo(base)?;
         let common_dir = repo.join(".git");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@example.invalid"],
-            &["config", "commit.gpgsign", "false"],
-            &["add", "."],
-            &["commit", "-qm", "base"],
-            &["worktree", "add", "-q", "--detach", "../wt-t-1"],
-        ] {
-            run_git(Some(&repo), args)?;
-        }
+        let add = ["worktree", "add", "-q", "--detach", "../wt-t-1"];
+        run_git(Some(&repo), &add)?;
         let tree = base.join("wt-t-1");
         write_text_file(&tree.join("a.txt"), "work of the new owner")?;
 

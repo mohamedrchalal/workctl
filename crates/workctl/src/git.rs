@@ -325,6 +325,35 @@ pub fn write_text_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Runs `test` with a new folder of its own and deletes the folder afterwards.
+#[cfg(test)]
+pub fn in_temp_dir(name: &str, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
+    let base = std::env::temp_dir().join(format!("workctl-{name}-{}-{stamp}", std::process::id()));
+    fs::create_dir(&base)?;
+    let result = test(&base);
+    fs::remove_dir_all(&base)?;
+    result
+}
+
+/// Makes a repository with one commit in `base`.
+#[cfg(test)]
+pub fn make_repo(base: &Path) -> Result<PathBuf> {
+    let repo = base.join("repo");
+    write_text_file(&repo.join("a.txt"), "base")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "t"],
+        &["config", "user.email", "t@example.invalid"],
+        &["config", "commit.gpgsign", "false"],
+        &["add", "."],
+        &["commit", "-qm", "base"],
+    ] {
+        run_git(Some(&repo), args)?;
+    }
+    Ok(repo)
+}
+
 /// Runs a visible child process in an optional worktree with explicit environment overrides.
 pub fn spawn_inherited_with_env(
     cwd: Option<&Path>,
@@ -373,34 +402,6 @@ fn walk_dir(dir: &Path, suffix: &str, found: &mut BTreeSet<PathBuf>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn in_temp_dir(name: &str, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-{name}-{}-{stamp}", std::process::id()));
-        let result = test(&base);
-        fs::remove_dir_all(&base)?;
-        result
-    }
-
-    /// Makes a repository with one commit in `base`.
-    fn make_repo(base: &Path) -> Result<PathBuf> {
-        let repo = base.join("repo");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["config", "user.name", "t"],
-            &["config", "user.email", "t@example.invalid"],
-            &["config", "commit.gpgsign", "false"],
-            &["add", "."],
-            &["commit", "-qm", "base"],
-        ] {
-            run_git(Some(&repo), args)?;
-        }
-        Ok(repo)
-    }
 
     /// Git leaves a note about a new checkout empty for a moment, and then every other
     /// `git worktree add` stops.
@@ -477,11 +478,7 @@ mod tests {
                 Some(&repo),
                 &["config", "core.hooksPath", &show_path(&hooks)],
             )?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
-            }
+            make_executable(&hook)?;
             let place = base.join("wt-t-1");
             let error = provision_worktree(&repo, "task/t-1", "main", &place)
                 .err()

@@ -1017,6 +1017,7 @@ pub(super) fn append_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::in_temp_dir;
 
     fn columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
         let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
@@ -1103,13 +1104,7 @@ mod tests {
     // @spec WCTL-VER-004, WCTL-INT-012
     #[test]
     fn the_switch_to_wal_waits_as_long_as_it_says_and_can_be_repeated() -> Result<()> {
-        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("workctl-switch-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let outcome = switch_while_locked(&dir);
-        std::fs::remove_dir_all(&dir)?;
-        outcome
+        in_temp_dir("switch", switch_while_locked)
     }
 
     fn switch_while_locked(dir: &Path) -> Result<()> {
@@ -1147,19 +1142,15 @@ mod tests {
     // @spec WCTL-INT-012, WCTL-VER-003
     #[test]
     fn a_ledger_that_stays_locked_is_explained_also_during_an_upgrade() -> Result<()> {
-        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("workctl-locked-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&dir)?;
-        let outcome = refusals_while_locked(&dir);
-        std::fs::remove_dir_all(&dir)?;
-        let (wait_millis, refusals) = outcome?;
-        assert_eq!(u128::try_from(wait_millis)?, WRITE_WAIT.as_millis());
-        for refusal in refusals {
-            let refusal = refusal.context("two transactions held the write lock")?;
-            assert!(refusal.contains("still writing"), "{refusal}");
-        }
-        Ok(())
+        in_temp_dir("locked", |dir| {
+            let (wait_millis, refusals) = refusals_while_locked(dir)?;
+            assert_eq!(u128::try_from(wait_millis)?, WRITE_WAIT.as_millis());
+            for refusal in refusals {
+                let refusal = refusal.context("two transactions held the write lock")?;
+                assert!(refusal.contains("still writing"), "{refusal}");
+            }
+            Ok(())
+        })
     }
 
     /// Returns how long a new connection waits, and how it explains that it waited too long.

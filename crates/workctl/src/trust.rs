@@ -201,25 +201,23 @@ pub fn run(args: &TrustArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
 
     use anyhow::Context;
 
     use super::*;
     use crate::db::open_db;
+    use crate::git::in_temp_dir;
 
     // @spec WCTL-TRUST-002, WCTL-INT-012
     #[test]
     fn an_approval_explains_that_another_command_is_writing() -> Result<()> {
-        let stamp = UNIX_EPOCH.elapsed()?.as_nanos();
-        let name = format!("workctl-trust-{}-{stamp}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir(&dir)?;
-        let refusal = accept_while_locked(&dir);
-        std::fs::remove_dir_all(&dir)?;
-        let refusal = refusal?.context("the approval did not wait for the other transaction")?;
-        assert!(refusal.contains("still writing"), "{refusal}");
-        Ok(())
+        in_temp_dir("trust", |dir| {
+            let refusal = accept_while_locked(dir)?
+                .context("the approval did not wait for the other transaction")?;
+            assert!(refusal.contains("still writing"), "{refusal}");
+            Ok(())
+        })
     }
 
     fn accept_while_locked(dir: &Path) -> Result<Option<String>> {
