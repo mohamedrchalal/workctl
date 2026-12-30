@@ -387,9 +387,11 @@ mod tests {
         };
         fs::write(tree.join("draft.txt"), "draft\n")?;
         refused(false)?;
-        for name in OWN_FILES {
+        // Named here and not taken from `OWN_FILES`, so that a name missing there is noticed.
+        for name in [LEASE_FILE, LEASE_TEMP_FILE] {
             fs::write(tree.join(name), "{}")?;
             refused(true)?;
+            assert!(!tree.join(name).exists(), "{name} is still there");
         }
         // The first one is deleted before the second one fails.
         fs::write(tree.join(LEASE_FILE), "{}")?;
