@@ -29,7 +29,7 @@ pub type Commands = Vec<Vec<String>>;
 const MESSAGE: &str = "Set up workctl\n\nReviews run the checks in `workctl.toml` before they publish. Written by `workctl init`.\n";
 /// What a shell would act on, or would let another meaning have. workctl starts programs without one,
 /// so these would reach the program as plain text, or split a word where nobody meant it.
-const SHELL_ONLY: &str = "|;<>&$`*?()[]{}!\\";
+const SHELL_ONLY: &str = "|;<>&$`*?()[]{}!\\\r\n";
 /// The same, but only at the start of a word.
 const SHELL_ONLY_FIRST: &str = "#~";
 /// The same, also between double quotes.
@@ -60,10 +60,14 @@ pub fn parse(text: &str) -> Result<Commands, String> {
                 words.extend(word.take());
                 commands.push(std::mem::take(&mut words));
             }
-            (None, _) if c.is_whitespace() => words.extend(word.take()),
+            (None, _) if c.is_whitespace() && !special => words.extend(word.take()),
             _ if special => {
+                let shown = match c {
+                    '\r' | '\n' => "a line break".to_owned(),
+                    _ => format!("`{c}`"),
+                };
                 return Err(format!(
-                    "`{c}` means something to a shell, and checks run without one; put the command in a script and name that, or use single quotes if it is meant literally"
+                    "{shown} means something to a shell, and checks run without one; put the command in a script and name that, or use single quotes if it is meant literally"
                 ));
             }
             _ => word.get_or_insert_default().push(c),
@@ -295,11 +299,12 @@ fn file_text(profile: Profile, commands: &[Vec<String>]) -> Result<String, Strin
 /// here yet, on disk or staged, and nothing else may be going on.
 // @spec WCTL-SETUP-009
 fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
-    // Some disks take another letter case for the same file.
-    let staged = format!(":(top,icase){CONFIG_FILE}");
-    if fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok()
-        || !git_bytes(Some(root), &["ls-files", "-z", "--", &staged])?.is_empty()
-    {
+    // A file that is only staged exists nowhere else. Some disks take another letter case for the same
+    // file.
+    let staged = git_bytes(Some(root), &["ls-files", "-z"])?
+        .split(|byte| *byte == 0)
+        .any(|name| name.eq_ignore_ascii_case(CONFIG_FILE.as_bytes()));
+    if staged || fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok() {
         return Ok(Some(format!(
             "`{CONFIG_FILE}` is here but not committed on `{}`. Commit it there, then run `workctl init` again",
             target.branch
@@ -308,7 +313,7 @@ fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     if current != target.branch {
         return Ok(Some(format!(
-            "`{0}` is not checked out here. Run `git switch {0}`, then `workctl init` again",
+            "`{}` is not checked out here. Switch to it, then run `workctl init` again",
             target.branch
         )));
     }
@@ -332,8 +337,6 @@ fn commit_file(root: &Path, target: &Target, tip: &str, text: &str) -> Result<()
     let tree = run_git_with_input(root, &["mktree", "-z", "--missing"], &entries)?;
     let (commit, _) = setup::commit_tree(root, &tree, Some(tip), MESSAGE)?;
 
-    // The branch moves last. If something fails or stops before that, the file is at most staged, and
-    // the user can commit it.
     let path = root.join(CONFIG_FILE);
     OpenOptions::new()
         .create_new(true)
@@ -341,24 +344,22 @@ fn commit_file(root: &Path, target: &Target, tip: &str, text: &str) -> Result<()
         .open(&path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .with_context(|| format!("failed to write {}", show_path(&path)))?;
+    // The branch moves last. Whatever goes wrong before that leaves a file that the user can commit.
+    // Nothing is undone, because by then the file or its entry could be somebody else's.
     let entry = format!("100644,{blob},{CONFIG_FILE}");
     let stage = ["update-index", "--add", "--cacheinfo", &entry];
     // The old value makes Git refuse if somebody published in the meantime.
     let full = target.full_ref();
     let reason = "workctl init: add workctl.toml";
     let advance = ["update-ref", "-m", reason, &full, &commit, tip];
-    let done = run_git(Some(root), &stage).and_then(|_| {
-        run_git(Some(root), &advance).inspect_err(|_| {
-            let _ = run_git(Some(root), &["update-index", "--force-remove", CONFIG_FILE]);
-        })
-    });
-    if let Err(error) = done {
-        // Only the file as it was written here. Somebody may have changed it since.
-        if fs::read(&path).is_ok_and(|now| now == text.as_bytes()) {
-            let _ = fs::remove_file(&path);
-        }
-        return Err(error).with_context(|| format!("nothing was committed to `{}`", target.branch));
-    }
+    run_git(Some(root), &stage)
+        .and_then(|_| run_git(Some(root), &advance))
+        .with_context(|| {
+            format!(
+                "`{CONFIG_FILE}` is written, but could not be committed to `{}`; commit it there, then run `workctl init` again",
+                target.branch
+            )
+        })?;
     Ok(())
 }
 
@@ -383,9 +384,9 @@ pub fn run(
         return approve(conn, root, &rules, named);
     }
     match named {
-        Some(commands) => record(conn, common_dir, root, commands),
+        Some(commands) => record(conn, common_dir, root, &rules.target, commands),
         None => match choose(root, &rules)? {
-            Some(commands) => record(conn, common_dir, root, commands),
+            Some(commands) => record(conn, common_dir, root, &rules.target, commands),
             None => Ok(()),
         },
     }
@@ -418,7 +419,7 @@ fn choose(root: &Path, rules: &Rules) -> Result<Option<Commands>> {
     }
     let answer = ask_for_checks(&rules.target.branch, suggested.as_ref())?;
     if answer.is_none() {
-        say!("Nothing can be reviewed until you name a check. `workctl init` asks again")?;
+        say!("Reviews have no check for this project yet. `workctl init` asks again")?;
     }
     Ok(answer)
 }
@@ -428,9 +429,21 @@ fn choose(root: &Path, rules: &Rules) -> Result<Option<Commands>> {
 /// Everything is looked at under the lock, whatever was true before: while a question waits for its
 /// answer, somebody can switch branches, publish, or run `init` too.
 // @spec WCTL-SETUP-009
-fn record(conn: &mut Connection, common_dir: &Path, root: &Path, commands: Commands) -> Result<()> {
+fn record(
+    conn: &mut Connection,
+    common_dir: &Path,
+    root: &Path,
+    wanted: &Target,
+    commands: Commands,
+) -> Result<()> {
     let lock = LeaseLock::acquire(common_dir)?;
     let rules = rules::load(Some(conn), root)?;
+    ensure!(
+        rules.target.branch == wanted.branch,
+        "the target branch is `{}` now and was `{}` before, so nothing was changed; run `workctl init` again",
+        rules.target.branch,
+        wanted.branch
+    );
     if rules.blob.is_some() {
         drop(lock);
         return approve(conn, root, &rules, Some(commands));
@@ -534,6 +547,7 @@ mod tests {
             ("tool My\\ File", "`\\` means something"),
             ("tool \"a\\\"b\"", "`\\` means something"),
             ("tool {a,b}", "`{` means something"),
+            ("npm test\nnpm run lint", "a line break means something"),
             ("../tool", "../tool"),
             ("CI=1 npm test", "sets a variable"),
             ("npm test &&", "a command is missing"),

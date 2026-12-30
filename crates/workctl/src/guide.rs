@@ -14,14 +14,14 @@ use crate::rules::{self, Rules};
 
 const GUIDE: &str = include_str!("guide.md");
 
-/// A branch name as one word of a command. Git allows `;` and `$` in it, and an agent runs what it
-/// reads here.
-fn shell_word(name: &str) -> String {
-    let plain = |c: char| c.is_alphanumeric() || "-_./".contains(c);
-    if name.chars().all(plain) {
-        name.to_owned()
+/// The branch as a word of a command. Git allows `;` and `&` in a name, shells disagree about how to
+/// quote them, and an agent runs what it reads here. So an odd name is left for the agent to fill in.
+fn command_word(branch: &str) -> &str {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    if branch.chars().all(plain) {
+        branch
     } else {
-        format!("'{}'", name.replace('\'', r"'\''"))
+        "<TARGET BRANCH>"
     }
 }
 
@@ -47,7 +47,7 @@ fn text(rules: &Rules, hooked: bool) -> String {
     };
     GUIDE
         .replace("{target}", &rules.target.branch)
-        .replace("{target_word}", &shell_word(&rules.target.branch))
+        .replace("{target_word}", command_word(&rules.target.branch))
         .replace("{minutes}", &config.lease_minutes.to_string())
         .replace("{renew}", &(config.lease_minutes / 2).max(1).to_string())
         .replace("{commits}", commits)

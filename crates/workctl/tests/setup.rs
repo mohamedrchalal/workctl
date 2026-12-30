@@ -375,7 +375,7 @@ fn a_check_that_cannot_be_recorded_changes_nothing() -> Result<()> {
     fs::remove_file(place.dir.join("workctl.toml"))?;
 
     place.git(&["switch", "-q", "-c", "topic"])?;
-    place.refused(&check, "`git switch main`")?;
+    place.refused(&check, "`main` is not checked out here")?;
     place.git(&["switch", "-q", "main"])?;
     fs::write(place.dir.join(".git/MERGE_HEAD"), format!("{base}\n"))?;
     place.refused(&check, "in the middle of something")?;
@@ -387,16 +387,29 @@ fn a_check_that_cannot_be_recorded_changes_nothing() -> Result<()> {
     place.refused(&check, "not committed on `main`")?;
     ensure!(place.git(&["show", ":workctl.toml"])? == "staged");
     place.git(&["rm", "-q", "--cached", "workctl.toml"])?;
-    // Another program holds the index, or a hook refuses that the branch moves.
+    ensure!(place.git(&["status", "--porcelain"])?.is_empty());
+
+    // Another program holds the index, or a hook refuses that the branch moves. The file stays for
+    // the user to commit, and is not mistaken for one that is in force.
     let lock = place.dir.join(".git/index.lock");
-    fs::write(&lock, "")?;
-    place.refused(&check, "nothing was committed to `main`")?;
-    fs::remove_file(&lock)?;
     let hook = place.dir.join(".git/hooks/reference-transaction");
-    executable::write(&hook, "#!/bin/sh\nexit 1\n")?;
-    place.refused(&check, "nothing was committed to `main`")?;
-    fs::remove_file(&hook)?;
-    ensure!(!place.dir.join("workctl.toml").exists());
+    for (obstacle, state) in [(&lock, "?? workctl.toml"), (&hook, "A  workctl.toml")] {
+        executable::write(obstacle, "#!/bin/sh\nexit 1\n")?;
+        place.refused(&check, "could not be committed to `main`")?;
+        fs::remove_file(obstacle)?;
+        ensure!(place.git(&["status", "--porcelain"])? == state);
+        ensure!(place.git(&["rev-parse", "main"])? == base);
+        place.refused(&check, "not committed on `main`")?;
+        place.git(&[
+            "rm",
+            "-q",
+            "-f",
+            "--cached",
+            "--ignore-unmatch",
+            "workctl.toml",
+        ])?;
+        fs::remove_file(place.dir.join("workctl.toml"))?;
+    }
     ensure!(place.git(&["rev-parse", "main"])? == base);
     ensure!(place.git(&["status", "--porcelain"])?.is_empty());
 
@@ -470,8 +483,8 @@ fn the_guide_names_the_settings_of_the_project() -> Result<()> {
         "after 50 minutes",
         "every 25 minutes",
         "\n- `git log -1`\n\n",
-        "git merge 'odd;pwd' ",
-        "git diff 'odd;pwd'...task/cart-1",
+        "git merge <TARGET BRANCH> ",
+        "git diff <TARGET BRANCH>...task/cart-1",
     ] {
         ensure!(shown.contains(part), "`{part}` missing: {shown}");
     }
