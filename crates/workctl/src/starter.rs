@@ -27,10 +27,16 @@ use crate::trust::{self, TrustStatus};
 pub type Commands = Vec<Vec<String>>;
 
 const MESSAGE: &str = "Set up workctl\n\nReviews run the checks in `workctl.toml` before they publish. Written by `workctl init`.\n";
-/// What a shell would act on. workctl starts programs without one, so it would pass these on as text.
-const SHELL_ONLY: &[char] = &['|', ';', '<', '>', '&', '$', '`', '*', '?', '(', ')'];
+/// What a shell would act on, or would let another meaning have. workctl starts programs without one,
+/// so these would reach the program as plain text, or split a word where nobody meant it.
+const SHELL_ONLY: &str = "|;<>&$`*?()[]{}!\\";
+/// The same, but only at the start of a word.
+const SHELL_ONLY_FIRST: &str = "#~";
+/// The same, also between double quotes.
+const SHELL_ONLY_QUOTED: &str = "$`\\";
 
 /// Reads commands as somebody would type them, joined by `&&`, into programs with exact arguments.
+/// Whatever a shell would read differently is refused, because the person has the shell in mind.
 // @spec WCTL-SETUP-009
 pub fn parse(text: &str) -> Result<Commands, String> {
     let mut commands = Vec::new();
@@ -39,6 +45,11 @@ pub fn parse(text: &str) -> Result<Commands, String> {
     let mut quote: Option<char> = None;
     let mut chars = text.trim().chars().peekable();
     while let Some(c) = chars.next() {
+        let special = match quote {
+            Some('"') => SHELL_ONLY_QUOTED.contains(c),
+            Some(_) => false,
+            None => SHELL_ONLY.contains(c) || (word.is_none() && SHELL_ONLY_FIRST.contains(c)),
+        };
         match (quote, c) {
             (Some(open), _) if c == open => quote = None,
             (None, '"' | '\'') => {
@@ -50,9 +61,9 @@ pub fn parse(text: &str) -> Result<Commands, String> {
                 commands.push(std::mem::take(&mut words));
             }
             (None, _) if c.is_whitespace() => words.extend(word.take()),
-            (None, _) if SHELL_ONLY.contains(&c) => {
+            _ if special => {
                 return Err(format!(
-                    "`{c}` needs a shell, and checks run without one; put the command in a script and name that, or quote the argument if it is meant literally"
+                    "`{c}` means something to a shell, and checks run without one; put the command in a script and name that, or use single quotes if it is meant literally"
                 ));
             }
             _ => word.get_or_insert_default().push(c),
@@ -74,6 +85,8 @@ pub fn parse(text: &str) -> Result<Commands, String> {
             Some(_) => {}
         }
     }
+    // Refuses now what the settings would refuse later.
+    file_text(Profile::Generic, &commands)?;
     Ok(commands)
 }
 
@@ -122,9 +135,10 @@ impl<'a> Project<'a> {
             .unwrap_or_default()
     }
 
-    /// Whether `just check` and `just test`, which run without a `workctl.toml`, exist.
+    /// Whether `just check` and `just test`, which run without a `workctl.toml`, exist. A review names
+    /// the file `justfile`, so other spellings do not count.
     fn has_builtin_checks(&self) -> bool {
-        let recipes = self.text(&["justfile", "Justfile", ".justfile"]);
+        let recipes = self.text(&["justfile"]);
         has_recipe(&recipes, "check") && has_recipe(&recipes, "test")
     }
 
@@ -246,7 +260,7 @@ fn ask_for_checks(branch: &str, suggested: Option<&Commands>) -> Result<Option<C
 }
 
 /// Writes the file for these checks, and makes sure that workctl accepts it.
-fn file_text(profile: Profile, commands: &[Vec<String>]) -> Result<String> {
+fn file_text(profile: Profile, commands: &[Vec<String>]) -> Result<String, String> {
     let mut text = format!(
         "# Settings of workctl. The copy on the target branch counts.\n\
          schema_version = 1\n\
@@ -260,28 +274,32 @@ fn file_text(profile: Profile, commands: &[Vec<String>]) -> Result<String> {
         let words = command
             .iter()
             .map(serde_json::to_string)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
         text.push_str("    [");
         text.push_str(&words.join(", "));
         text.push_str("],\n");
     }
     text.push_str("]\n");
-    let written = Config::parse(text.as_bytes())
-        .map_err(|why| anyhow::anyhow!("these checks cannot be used: {why}"))?;
-    ensure!(
-        matches!(&written.checks, Checks::Repository(read) if read == commands),
-        "these checks cannot be written to `{CONFIG_FILE}`"
-    );
-    Ok(text)
+    let written = Config::parse(text.as_bytes())?;
+    if matches!(&written.checks, Checks::Repository(read) if read == commands) {
+        Ok(text)
+    } else {
+        Err(format!("this cannot be written to `{CONFIG_FILE}`"))
+    }
 }
 
 /// Says why `init` cannot put the file on the target branch from here, or `None` if it can.
 ///
-/// The commit moves the branch and adds the file to this checkout, so both must be the user's own
-/// and at rest.
+/// The commit moves the branch and adds the file to this checkout, so nothing of that name may be
+/// here yet, on disk or staged, and nothing else may be going on.
 // @spec WCTL-SETUP-009
 fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
-    if fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok() {
+    // Some disks take another letter case for the same file.
+    let staged = format!(":(top,icase){CONFIG_FILE}");
+    if fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok()
+        || !git_bytes(Some(root), &["ls-files", "-z", "--", &staged])?.is_empty()
+    {
         return Ok(Some(format!(
             "`{CONFIG_FILE}` is here but not committed on `{}`. Commit it there, then run `workctl init` again",
             target.branch
@@ -314,6 +332,8 @@ fn commit_file(root: &Path, target: &Target, tip: &str, text: &str) -> Result<()
     let tree = run_git_with_input(root, &["mktree", "-z", "--missing"], &entries)?;
     let (commit, _) = setup::commit_tree(root, &tree, Some(tip), MESSAGE)?;
 
+    // The branch moves last. If something fails or stops before that, the file is at most staged, and
+    // the user can commit it.
     let path = root.join(CONFIG_FILE);
     OpenOptions::new()
         .create_new(true)
@@ -321,31 +341,23 @@ fn commit_file(root: &Path, target: &Target, tip: &str, text: &str) -> Result<()
         .open(&path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .with_context(|| format!("failed to write {}", show_path(&path)))?;
-    // The old value makes Git refuse if somebody published in the meantime.
-    let moved = run_git(
-        Some(root),
-        &[
-            "update-ref",
-            "-m",
-            "workctl init: add workctl.toml",
-            &target.full_ref(),
-            &commit,
-            tip,
-        ],
-    );
-    if let Err(error) = moved {
-        // Written a moment ago, and in no commit.
-        let _ = fs::remove_file(&path);
-        return Err(error).with_context(|| format!("nothing was committed to `{}`", target.branch));
-    }
     let entry = format!("100644,{blob},{CONFIG_FILE}");
-    if let Err(error) = run_git(
-        Some(root),
-        &["update-index", "--add", "--cacheinfo", &entry],
-    ) {
-        complain!(
-            "note: `{CONFIG_FILE}` is committed, but Git's index could not be updated: run `git add {CONFIG_FILE}` ({error:#})"
-        );
+    let stage = ["update-index", "--add", "--cacheinfo", &entry];
+    // The old value makes Git refuse if somebody published in the meantime.
+    let full = target.full_ref();
+    let reason = "workctl init: add workctl.toml";
+    let advance = ["update-ref", "-m", reason, &full, &commit, tip];
+    let done = run_git(Some(root), &stage).and_then(|_| {
+        run_git(Some(root), &advance).inspect_err(|_| {
+            let _ = run_git(Some(root), &["update-index", "--force-remove", CONFIG_FILE]);
+        })
+    });
+    if let Err(error) = done {
+        // Only the file as it was written here. Somebody may have changed it since.
+        if fs::read(&path).is_ok_and(|now| now == text.as_bytes()) {
+            let _ = fs::remove_file(&path);
+        }
+        return Err(error).with_context(|| format!("nothing was committed to `{}`", target.branch));
     }
     Ok(())
 }
@@ -367,56 +379,75 @@ pub fn run(
         }
         Err(error) => return Err(error),
     };
-    let branch = &rules.target.branch;
-    let Some(tip) = rules.commit.as_deref() else {
-        // `init` has pointed out the missing branch already.
-        ensure!(
-            named.is_none(),
-            "there is no local branch `{branch}` for `{CONFIG_FILE}`; name yours with `--target <BRANCH>`"
-        );
-        return Ok(());
-    };
     if rules.blob.is_some() {
         return approve(conn, root, &rules, named);
     }
-    let project = Project::read(root, tip)?;
-    if named.is_none() && project.has_builtin_checks() {
-        return Ok(());
+    match named {
+        Some(commands) => record(conn, common_dir, root, commands),
+        None => match choose(root, &rules)? {
+            Some(commands) => record(conn, common_dir, root, commands),
+            None => Ok(()),
+        },
     }
-    let obstacle = obstacle(root, &rules.target)?;
-    let commands = match (named, obstacle) {
-        (Some(_), Some(why)) => bail!("{why}"),
-        (None, Some(why)) => {
-            complain!("note: reviews have no check for this project yet. {why}");
-            return Ok(());
-        }
-        (Some(commands), None) => commands,
-        (None, None) => {
-            let suggested = project.suggestion();
-            if !prompt::attended() {
-                let example = suggested
-                    .as_ref()
-                    .map_or_else(|| "<COMMAND>".to_owned(), |commands| show(commands));
-                complain!(
-                    "note: reviews have no check for this project yet. Ask the user which command proves that it works, then run `workctl init --check \"{example}\"`"
-                );
-                return Ok(());
-            }
-            let Some(commands) = ask_for_checks(branch, suggested.as_ref())? else {
-                complain!(
-                    "note: nothing can be reviewed until you name a check. `workctl init` asks again"
-                );
-                return Ok(());
-            };
-            commands
-        }
+}
+
+/// Asks for the checks, or says how somebody can name them.
+// @spec WCTL-SETUP-010
+fn choose(root: &Path, rules: &Rules) -> Result<Option<Commands>> {
+    let Some(tip) = rules.commit.as_deref() else {
+        // `init` has pointed out the missing branch already.
+        return Ok(None);
     };
-    let text = file_text(project.profile(), &commands)?;
-    {
-        // Claims and publications start from the target branch.
-        let _lock = LeaseLock::acquire(common_dir)?;
-        commit_file(root, &rules.target, tip, &text)?;
+    let project = Project::read(root, tip)?;
+    if project.has_builtin_checks() {
+        return Ok(None);
     }
+    if let Some(why) = obstacle(root, &rules.target)? {
+        say!("Reviews have no check for this project yet. {why}")?;
+        return Ok(None);
+    }
+    let suggested = project.suggestion();
+    if !prompt::attended() {
+        let example = suggested
+            .as_ref()
+            .map_or_else(|| "<COMMAND>".to_owned(), |commands| show(commands));
+        say!(
+            "Reviews have no check for this project yet. Ask the user which command proves that it works, then run `workctl init --check \"{example}\"`"
+        )?;
+        return Ok(None);
+    }
+    let answer = ask_for_checks(&rules.target.branch, suggested.as_ref())?;
+    if answer.is_none() {
+        say!("Nothing can be reviewed until you name a check. `workctl init` asks again")?;
+    }
+    Ok(answer)
+}
+
+/// Commits the checks and approves them.
+///
+/// Everything is looked at under the lock, whatever was true before: while a question waits for its
+/// answer, somebody can switch branches, publish, or run `init` too.
+// @spec WCTL-SETUP-009
+fn record(conn: &mut Connection, common_dir: &Path, root: &Path, commands: Commands) -> Result<()> {
+    let lock = LeaseLock::acquire(common_dir)?;
+    let rules = rules::load(Some(conn), root)?;
+    if rules.blob.is_some() {
+        drop(lock);
+        return approve(conn, root, &rules, Some(commands));
+    }
+    let branch = &rules.target.branch;
+    let tip = rules.commit.as_deref().with_context(|| {
+        format!(
+            "there is no local branch `{branch}` for `{CONFIG_FILE}`; name yours with `--target <BRANCH>`"
+        )
+    })?;
+    if let Some(why) = obstacle(root, &rules.target)? {
+        bail!("{why}");
+    }
+    let profile = Project::read(root, tip)?.profile();
+    let text = file_text(profile, &commands).map_err(anyhow::Error::msg)?;
+    commit_file(root, &rules.target, tip, &text)?;
+    drop(lock);
     trust::approve(conn, root, &commands)?;
     say!(
         "Committed `{CONFIG_FILE}` to `{branch}`. Every review runs: {}",
@@ -484,17 +515,26 @@ mod tests {
     // @spec WCTL-SETUP-009
     #[test]
     fn typed_commands_become_programs_with_exact_arguments() {
-        let read = parse("  npm ci&&npm  test -- --name \"round up\" '' 'a*b' ");
+        let read = parse("  npm ci&&npm  test -- --name \"round up\" '' 'a*b $1' c#~d ");
         let wanted: &[&[&str]] = &[
             &["npm", "ci"],
-            &["npm", "test", "--", "--name", "round up", "", "a*b"],
+            &[
+                "npm", "test", "--", "--name", "round up", "", "a*b $1", "c#~d",
+            ],
         ];
         assert_eq!(read, Ok(commands(wanted)));
         for (typed, part) in [
-            ("npm test | cat", "`|` needs a shell"),
-            ("npm test & npm run lint", "`&` needs a shell"),
-            ("pytest tests/*.py", "`*` needs a shell"),
-            ("echo $HOME", "`$` needs a shell"),
+            ("npm test | cat", "`|` means something"),
+            ("npm test & npm run lint", "`&` means something"),
+            ("pytest tests/*.py", "`*` means something"),
+            ("echo $HOME", "`$` means something"),
+            ("echo \"$HOME\"", "`$` means something"),
+            ("echo ok # skip && echo extra", "`#` means something"),
+            ("tool ~/file", "`~` means something"),
+            ("tool My\\ File", "`\\` means something"),
+            ("tool \"a\\\"b\"", "`\\` means something"),
+            ("tool {a,b}", "`{` means something"),
+            ("../tool", "../tool"),
             ("CI=1 npm test", "sets a variable"),
             ("npm test &&", "a command is missing"),
             ("", "a command is missing"),
@@ -545,7 +585,7 @@ mod tests {
 
     // @spec WCTL-SETUP-009
     #[test]
-    fn the_written_file_means_what_was_typed() -> Result<()> {
+    fn the_written_file_means_what_was_typed() -> Result<(), String> {
         let odd = commands(&[
             &["tool", "a \"b\" \\ c", "tab\there", "é"],
             &["npm", "test"],

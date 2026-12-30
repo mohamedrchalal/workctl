@@ -76,8 +76,11 @@ pub fn run(args: &InitArgs) -> Result<()> {
     if let Some(branch) = target.or(only) {
         rules::set_target(&mut conn, &common_dir, &root, branch)?;
         say!("Target branch: {branch}")?;
-    } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none() {
-        note_missing_target(&root)?;
+    } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none()
+        && let Some(branch) = choose_target(&root)?
+    {
+        rules::set_target(&mut conn, &common_dir, &root, &branch)?;
+        say!("Target branch: {branch}")?;
     }
     starter::run(&mut conn, &common_dir, &root, checks)?;
     if args.hook {
@@ -211,9 +214,10 @@ pub fn commit_tree(
     Ok((checked_git_output(&output, &args)?, known))
 }
 
-/// Points out a repository whose branch has another name, before a claim or review runs into it.
+/// Asks whether the current branch is the one to publish to, if there is no `main`. Without an answer
+/// it points that out, before a claim or review runs into it.
 // @spec WCTL-SETUP-004
-fn note_missing_target(root: &Path) -> Result<()> {
+fn choose_target(root: &Path) -> Result<Option<String>> {
     // Empty when HEAD is detached. A branch without commits cannot be a target.
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     let full = format!("refs/heads/{current}");
@@ -221,11 +225,19 @@ fn note_missing_target(root: &Path) -> Result<()> {
         && git_output(Some(root), &["rev-parse", "--verify", "--quiet", &full])?
             .status
             .success();
+    if usable && prompt::attended() {
+        let question = format!(
+            "\nThere is no branch `{DEFAULT_TARGET}` here. Publish finished work to `{current}`? [Y/n]"
+        );
+        if prompt::agrees(prompt::ask(&question)?.as_deref(), true) {
+            return Ok(Some(current));
+        }
+    }
     let suggestion = if usable { &current } else { "<BRANCH>" };
     complain!(
         "note: there is no local branch `{DEFAULT_TARGET}` to publish to. Choose another with `workctl init --target {suggestion}`"
     );
-    Ok(())
+    Ok(None)
 }
 
 /// Refuses a claim that has nothing to start from.

@@ -58,7 +58,8 @@ Installing:
 
 ### Added
 
-- **`workctl init` sets up the checks.** At a terminal it asks which command proves that the project works, suggests one that it finds, commits the answer as `workctl.toml` and approves it. `init --check "npm test"` does the same without a question. Until now, somebody had to write and commit the file, and copy a digest into `workctl trust --accept`. In a clone whose checks are not approved yet, `init` shows them and asks.
+- **`workctl init` sets up the checks.** At a terminal it asks which command proves that the project works, suggests one that it finds, commits the answer as `workctl.toml` and approves it. `init --check "npm test"` does the same without that question. Until now, somebody had to write and commit the file, and copy a digest into `workctl trust --accept`. In a clone whose checks are not approved yet, `init` shows them and asks.
+- In a repository without `main`, `workctl init` asks at a terminal whether to publish to the current branch, such as `master`.
 - `workctl init` offers the commit hook at a terminal. `--hook` still installs it without a question.
 - `workctl guide` prints what an agent has to know to work in the repository. Telling an agent to run it is all the instruction it needs.
 - `workctl init --hook` installs a `pre-commit` hook that runs `verify-write` in task checkouts and lets all other commits pass. It never changes a hook that somebody else wrote. `git commit --no-verify` skips it, as any hook, and Git does not run it for a merge without conflicts. A refusal on a detached HEAD says how to get back to the task's branch, also in the middle of a merge, `git am`, cherry-pick or revert.

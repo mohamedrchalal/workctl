@@ -92,9 +92,10 @@ It asks before it does anything that is yours to decide, and is safe to repeat:
 | What | When |
 | --- | --- |
 | A Git repository | if there is none and you say yes |
+| The branch to publish to | `main`. If there is none, `init` asks whether to use the one that you are on. |
 | An empty first commit | if there is no commit. Your files stay uncommitted, and agents see only committed work, so commit what they need. |
-| `workctl.toml` with your check | if there is none and you name a command. `init` commits this one file to `main` and touches nothing else that is staged or changed. |
-| Your approval of the checks | when you name them, or when you say yes to the ones that a project brings. Until then, workctl [runs none](#trusting-the-checks). |
+| `workctl.toml` with your check | if there is none and you name a command. `init` commits this one file and touches nothing else that is staged or changed. |
+| Your approval of the checks | when you name them, or when you say yes to the ones that a project brings. Until then, workctl [runs no command](#trusting-the-checks) from `workctl.toml`. |
 | A [commit hook](#check-every-commit) | if you say yes. It checks commits in task checkouts only. |
 | The list of tasks | always, inside the Git directory. Lease files are ignored through `.git/info/exclude`; your `.gitignore` is not changed. |
 

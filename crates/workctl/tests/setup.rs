@@ -2,8 +2,12 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/program.rs"]
+mod program;
 #[path = "support/resolved.rs"]
 mod resolved;
 
@@ -314,9 +318,8 @@ fn a_named_check_is_committed_alone_and_approved() -> Result<()> {
     fs::write(place.dir.join("staged.txt"), "staged\n")?;
     fs::write(place.dir.join("new.txt"), "new\n")?;
     place.git(&["add", "staged.txt"])?;
-    fs::create_dir_all(place.dir.join(".git/hooks"))?;
-    fs::write(
-        place.dir.join(".git/hooks/pre-commit"),
+    executable::write(
+        &place.dir.join(".git/hooks/pre-commit"),
         "#!/bin/sh\nexit 1\n",
     )?;
     let before = place.git(&["status", "--porcelain"])?;
@@ -359,7 +362,8 @@ fn a_named_check_is_committed_alone_and_approved() -> Result<()> {
 fn a_check_that_cannot_be_recorded_changes_nothing() -> Result<()> {
     let place = Place::new(true)?;
     let typed = ["init", "--create-repo", "--check", "npm test | cat"];
-    place.refused(&typed, "needs a shell")?;
+    place.refused(&typed, "means something to a shell")?;
+    place.refused(&["init", "--create-repo", "--check", "../tool"], "../tool")?;
     ensure!(fs::read_dir(&place.dir)?.next().is_none());
 
     let place = Place::with_project(&[("Cargo.toml", "")])?;
@@ -376,7 +380,23 @@ fn a_check_that_cannot_be_recorded_changes_nothing() -> Result<()> {
     fs::write(place.dir.join(".git/MERGE_HEAD"), format!("{base}\n"))?;
     place.refused(&check, "in the middle of something")?;
     fs::remove_file(place.dir.join(".git/MERGE_HEAD"))?;
-    place.refused(&["init", "--check", "../tool"], "cannot be used")?;
+    // A file that is only staged exists nowhere else.
+    fs::write(place.dir.join("workctl.toml"), "staged\n")?;
+    place.git(&["add", "workctl.toml"])?;
+    fs::remove_file(place.dir.join("workctl.toml"))?;
+    place.refused(&check, "not committed on `main`")?;
+    ensure!(place.git(&["show", ":workctl.toml"])? == "staged");
+    place.git(&["rm", "-q", "--cached", "workctl.toml"])?;
+    // Another program holds the index, or a hook refuses that the branch moves.
+    let lock = place.dir.join(".git/index.lock");
+    fs::write(&lock, "")?;
+    place.refused(&check, "nothing was committed to `main`")?;
+    fs::remove_file(&lock)?;
+    let hook = place.dir.join(".git/hooks/reference-transaction");
+    executable::write(&hook, "#!/bin/sh\nexit 1\n")?;
+    place.refused(&check, "nothing was committed to `main`")?;
+    fs::remove_file(&hook)?;
+    ensure!(!place.dir.join("workctl.toml").exists());
     ensure!(place.git(&["rev-parse", "main"])? == base);
     ensure!(place.git(&["status", "--porcelain"])?.is_empty());
 
@@ -421,7 +441,11 @@ fn without_a_terminal_init_says_what_to_ask_the_user() -> Result<()> {
     }
     let place = Place::with_project(&[("justfile", "check:\n    a\ntest:\n    b\n")])?;
     let shown = place.ok(&["init"])?;
-    ensure!(!shown.contains("note:"), "{shown}");
+    ensure!(!shown.contains("no check"), "{shown}");
+    // A review would not find this one.
+    let place = Place::with_project(&[(".justfile", "check:\n    a\ntest:\n    b\n")])?;
+    let shown = place.ok(&["init"])?;
+    ensure!(shown.contains("no check"), "{shown}");
 
     // Checks that arrive with a project run only after somebody has agreed.
     let settings = "schema_version = 1\nprofile = \"generic\"\nchecks = [[\"git\", \"log\"]]\n";
@@ -438,15 +462,16 @@ fn the_guide_names_the_settings_of_the_project() -> Result<()> {
     let settings = "schema_version = 1\nprofile = \"generic\"\nlease_minutes = 50\nchecks = [[\"git\", \"log\", \"-1\"]]\n";
     let place = Place::with_project(&[("workctl.toml", settings)])?;
     place.refused(&["guide"], "workctl init")?;
-    place.git(&["branch", "-m", "main", "trunk"])?;
-    place.ok(&["init", "--target", "trunk"])?;
+    place.git(&["branch", "-m", "main", "odd;pwd"])?;
+    place.ok(&["init", "--target", "odd;pwd"])?;
     let shown = place.ok(&["guide"])?;
     for part in [
-        "publishes finished work to `trunk`",
+        "publishes finished work to `odd;pwd`",
         "after 50 minutes",
         "every 25 minutes",
         "\n- `git log -1`\n\n",
-        "git merge trunk",
+        "git merge 'odd;pwd' ",
+        "git diff 'odd;pwd'...task/cart-1",
     ] {
         ensure!(shown.contains(part), "`{part}` missing: {shown}");
     }

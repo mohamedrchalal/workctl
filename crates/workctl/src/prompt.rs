@@ -3,15 +3,15 @@
 //! Agents usually have none. A command that needs an answer must work without this module too, with
 //! an option that carries the answer.
 
-use std::io::{IsTerminal, stdin};
+use std::io::{IsTerminal, stderr, stdin};
 
 use anyhow::{Context, Result};
 
 use crate::output::complain;
 
-/// Whether somebody is there to answer.
+/// Whether somebody is there who can both see the question and answer it.
 pub fn attended() -> bool {
-    stdin().is_terminal()
+    stdin().is_terminal() && stderr().is_terminal()
 }
 
 /// Prints a question and returns the line that was typed, or `None` if the input ended without one.

@@ -28,7 +28,7 @@ Choose a name for yourself that no other agent uses, such as `claude-1`. Command
    WORKCTL_CLAIM=<IDENTITY> git commit -m "Round totals"
    ```
 
-   In PowerShell, run `$env:WORKCTL_CLAIM = "<IDENTITY>"` before it. {commits}
+   PowerShell does not know that form. There, run `$env:WORKCTL_CLAIM = "<IDENTITY>"` first and then `git commit` alone. {commits}
 
 4. **Keep it.** The claim ends after {minutes} minutes unless you renew it. Do that about every {renew} minutes:
 
@@ -50,7 +50,7 @@ Another agent should review, not the one that did the work. If there is none, te
 
 ```sh
 workctl integrate claim CART-1 --agent codex-1            # prints your review identity, once
-git diff {target}...task/cart-1
+git diff {target_word}...task/cart-1
 workctl integrate verify CART-1 --agent codex-1 --review <IDENTITY>
 workctl integrate publish CART-1 --agent codex-1 --review <IDENTITY>
 ```
@@ -66,7 +66,7 @@ Read the change before you verify it. `verify` compares the changed files with t
 
   ```sh
   git switch --detach task/cart-1
-  git merge {target}    # resolve conflicts and commit
+  git merge {target_word}    # resolve conflicts and commit
   workctl integrate claim CART-1 --agent codex-1 --candidate HEAD
   ```
 

@@ -14,6 +14,17 @@ use crate::rules::{self, Rules};
 
 const GUIDE: &str = include_str!("guide.md");
 
+/// A branch name as one word of a command. Git allows `;` and `$` in it, and an agent runs what it
+/// reads here.
+fn shell_word(name: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "-_./".contains(c);
+    if name.chars().all(plain) {
+        name.to_owned()
+    } else {
+        format!("'{}'", name.replace('\'', r"'\''"))
+    }
+}
+
 /// Fills in what differs between repositories.
 fn text(rules: &Rules, hooked: bool) -> String {
     let config = &rules.config;
@@ -36,6 +47,7 @@ fn text(rules: &Rules, hooked: bool) -> String {
     };
     GUIDE
         .replace("{target}", &rules.target.branch)
+        .replace("{target_word}", &shell_word(&rules.target.branch))
         .replace("{minutes}", &config.lease_minutes.to_string())
         .replace("{renew}", &(config.lease_minutes / 2).max(1).to_string())
         .replace("{commits}", commits)
