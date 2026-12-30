@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::checkout::operation_at;
 use crate::config::{CONFIG_FILE, Checks, Config, Profile, show_command};
 use crate::git::{git_bytes, run_git, run_git_with_input, show_path};
-use crate::integration_git::pending_publication;
+use crate::integration_git::{pending_publication, target_checkouts};
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
 use crate::prompt;
@@ -118,16 +118,29 @@ fn show(commands: &[Vec<String>]) -> String {
 /// The files at the top of one commit. Agents and reviews see only what is committed.
 struct Project<'a> {
     root: &'a Path,
-    commit: &'a str,
+    /// `None` for the files on disk.
+    commit: Option<&'a str>,
     names: Vec<String>,
 }
 
 impl<'a> Project<'a> {
+    /// Looks at the commit. While that is empty, as after the first `init` in a new project, it looks
+    /// at the files that wait to be committed.
     fn read(root: &'a Path, commit: &'a str) -> Result<Self> {
         let names = git_bytes(Some(root), &["ls-tree", "-z", "--name-only", commit])?;
+        if names.is_empty() {
+            let names = fs::read_dir(root)?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect();
+            return Ok(Self {
+                root,
+                commit: None,
+                names,
+            });
+        }
         Ok(Self {
             root,
-            commit,
+            commit: Some(commit),
             names: String::from_utf8_lossy(&names)
                 .split_terminator('\0')
                 .map(str::to_owned)
@@ -145,7 +158,10 @@ impl<'a> Project<'a> {
         let Some(name) = names.iter().find(|name| self.has(name)) else {
             return String::new();
         };
-        let blob = format!("{}:{name}", self.commit);
+        let Some(commit) = self.commit else {
+            return fs::read_to_string(self.root.join(name)).unwrap_or_default();
+        };
+        let blob = format!("{commit}:{name}");
         git_bytes(Some(self.root), &["cat-file", "blob", &blob])
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
@@ -324,6 +340,17 @@ fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
     }
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     if current != target.branch {
+        // Git lets only one checkout have the branch, so switching would fail in the others.
+        let elsewhere = target_checkouts(root, &target.branch)?
+            .into_iter()
+            .find(|path| path.is_dir());
+        if let Some(path) = elsewhere {
+            return Ok(Some(format!(
+                "`{}` is checked out in {}. Run `workctl init` there",
+                target.branch,
+                show_path(&path)
+            )));
+        }
         return Ok(Some(format!(
             "`{}` is not checked out here. Switch to it, then run `workctl init` again",
             target.branch
@@ -402,6 +429,16 @@ pub fn run(
             None => Ok(()),
         },
     }
+}
+
+/// Whether reviews have nothing to run: nobody named a check, and the built-in ones do not exist here.
+// @spec WCTL-GUIDE-001
+pub fn has_no_check(root: &Path, rules: &Rules) -> Result<bool> {
+    Ok(match (&rules.config.checks, rules.commit.as_deref()) {
+        (Checks::Missing, _) => true,
+        (Checks::BuiltIn, Some(tip)) => !Project::read(root, tip)?.has_builtin_checks(),
+        _ => false,
+    })
 }
 
 /// Asks for the checks, or says how somebody can name them.

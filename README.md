@@ -101,7 +101,7 @@ It asks before it does anything that is yours to decide, and is safe to repeat:
 
 A review runs the checks in the folder of the task, without packages that you installed elsewhere. That is why `init` suggests `npm ci && npm test` for a project with dependencies. If the project has a `justfile` with the recipes `check` and `test`, reviews run those, and `init` does not ask.
 
-An agent has no terminal, so `init` does not ask there. It says what to ask you, and the answers are options:
+Agents mostly run commands without a terminal, and `init` does not ask there. It says what to ask you, and the answers are options:
 
 ```sh
 workctl init --create-repo --check "npm test" --hook

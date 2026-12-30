@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use folder::Folder;
 
@@ -309,6 +309,56 @@ impl Place {
         Ok(place)
     }
 
+    /// Does a task, hands it over and returns what `verify` answers.
+    fn verify_a_task(&self) -> Result<String> {
+        let identity = |shown: &str, name: &str| {
+            shown
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))
+                .map(str::to_owned)
+                .with_context(|| format!("no {name} in: {shown}"))
+        };
+        let tree = self.root.join("wt-app-1");
+        let add = [
+            "add",
+            "APP-1",
+            "--segment",
+            "a",
+            "--title",
+            "T",
+            "--scope",
+            "**",
+        ];
+        self.ok(&add)?;
+        let shown = self.ok(&["claim", "APP-1", "--agent", "ada"])?;
+        let claim = identity(&shown, "WORKCTL_CLAIM")?;
+        fs::write(tree.join("new.txt"), "new\n")?;
+        self.git_in(&tree, &["add", "new.txt"])?;
+        self.git_in(&tree, &["commit", "-q", "-m", "work"])?;
+        self.ok(&[
+            "finish",
+            "APP-1",
+            "--agent",
+            "ada",
+            "--claim",
+            &claim,
+            "--summary",
+            "S",
+        ])?;
+        let shown = self.ok(&["integrate", "claim", "APP-1", "--agent", "bo"])?;
+        let review = identity(&shown, "WORKCTL_REVIEW")?;
+        let verify = [
+            "integrate",
+            "verify",
+            "APP-1",
+            "--agent",
+            "bo",
+            "--review",
+            &review,
+        ];
+        Ok(text(&self.run(&tree, WORKCTL, &verify)?.stderr))
+    }
+
     fn trusted(&self) -> Result<bool> {
         Ok(self.ok(&["trust"])?.contains("\nTrusted."))
     }
@@ -475,6 +525,16 @@ fn without_a_terminal_init_says_what_to_ask_the_user() -> Result<()> {
     let shown = place.ok(&["init"])?;
     ensure!(shown.contains("no check"), "{shown}");
 
+    // Nothing is committed in a new project, so the files in the folder have to do.
+    let place = Place::new(true)?;
+    fs::write(place.dir.join("Cargo.toml"), "")?;
+    let shown = place.ok(&["init", "--create-repo"])?;
+    ensure!(shown.contains("--check \"cargo test\""), "{shown}");
+    place.ok(&["init", "--check", "cargo test"])?;
+    let written = fs::read_to_string(place.dir.join("workctl.toml"))?;
+    ensure!(written.contains("profile = \"rust\""), "{written}");
+    ensure!(place.git(&["ls-files"])? == "workctl.toml");
+
     // Checks that arrive with a project run only after somebody has agreed.
     let settings = "schema_version = 1\nprofile = \"generic\"\nchecks = [[\"git\", \"log\"]]\n";
     let place = Place::with_project(&[("workctl.toml", settings)])?;
@@ -508,5 +568,47 @@ fn the_guide_names_the_settings_of_the_project() -> Result<()> {
     ensure!(shown.contains(by_hand), "{shown}");
     place.ok(&["init", "--hook"])?;
     ensure!(!place.ok(&["guide"])?.contains(by_hand));
+    Ok(())
+}
+
+// @spec WCTL-CHECK-001, WCTL-GUIDE-001, WCTL-SETUP-009
+#[test]
+fn a_project_without_a_check_is_told_how_to_name_one() -> Result<()> {
+    let hint = "workctl init --check \"<COMMAND>\"";
+    let place = Place::with_project(&[])?;
+    place.ok(&["init"])?;
+    let guide = place.ok(&["guide"])?;
+    ensure!(guide.contains("None yet, so nothing can be reviewed"));
+    ensure!(guide.contains(hint) && !guide.contains("just check"));
+    let error = place.verify_a_task()?;
+    ensure!(
+        error.contains("no `justfile`") && error.contains(hint),
+        "{error}"
+    );
+    // The folder of a task cannot switch to the target branch.
+    let tree = place.root.join("wt-app-1");
+    let out = place.run(&tree, WORKCTL, &["init", "--check", "git log"])?;
+    let error = text(&out.stderr);
+    ensure!(
+        error.contains("`main` is checked out in ") && error.contains("shop. Run"),
+        "{error}"
+    );
+
+    let place = Place::with_project(&[("justfile", "check:\n    a\ntest:\n    b\n")])?;
+    place.ok(&["init"])?;
+    let guide = place.ok(&["guide"])?;
+    ensure!(guide.contains("\n- `just check`\n- `just test`\n"));
+    Ok(())
+}
+
+// @spec WCTL-CHECK-001
+#[test]
+fn a_check_that_leaves_files_behind_is_named_with_them() -> Result<()> {
+    let place = Place::with_project(&[])?;
+    place.ok(&["init", "--check", "git archive -o left.tar HEAD"])?;
+    let error = place.verify_a_task()?;
+    for part in ["`git archive -o left.tar HEAD` passed, but", ": left.tar"] {
+        ensure!(error.contains(part), "`{part}` missing: {error}");
+    }
     Ok(())
 }

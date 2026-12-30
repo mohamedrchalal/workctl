@@ -156,8 +156,9 @@ fn ensure_clean(root: &Path) -> Result<()> {
     .with_context(|| format!("worktree {} cannot be inspected", root.display()))?;
     ensure!(
         status.is_empty(),
-        "worktree {} must be clean",
-        root.display()
+        "worktree {} must be clean, but has changed or untracked files: {}",
+        root.display(),
+        name_files(&String::from_utf8_lossy(&status))
     );
     // Status deliberately skips these paths. It cannot certify the bytes that
     // the checks will execute or that an integration will replace.
@@ -172,10 +173,36 @@ fn ensure_clean(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Names the first files of a short status.
+fn name_files(status: &str) -> String {
+    const SHOWN: usize = 5;
+    let files: Vec<&str> = status.lines().filter_map(|line| line.get(3..)).collect();
+    let named = files
+        .iter()
+        .take(SHOWN)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    match files.len().saturating_sub(SHOWN) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+/// A check must leave the candidate as it found it, or the next one tests something else.
+// @spec WCTL-CHECK-001
+fn ensure_untouched(root: &Path, candidate: &str, check: &str) -> Result<()> {
+    ensure_candidate(root, candidate).with_context(|| {
+        format!(
+            "`{check}` passed, but the checkout is not as it was. Commit or ignore what the check writes"
+        )
+    })
+}
+
 fn ensure_candidate(root: &Path, candidate: &str) -> Result<()> {
     ensure!(
         run_git(Some(root), &["rev-parse", "--verify", "HEAD"])? == candidate,
-        "checkout is not the pinned candidate {candidate}"
+        "checkout is not the pinned candidate {candidate}; run this in the folder of the task, or in another checkout of that commit"
     );
     ensure_clean(root)
 }
@@ -200,18 +227,24 @@ pub fn check_candidate(
     }
     match checks {
         Checks::BuiltIn => {
+            ensure!(
+                root.join("justfile").is_file(),
+                "this project has no check yet: reviews would run `just check` and `just test`, but there is no `justfile`. Ask the user which command proves that the project works, and name it with `workctl init --check \"<COMMAND>\"`, or in `checks` if there is a `workctl.toml`"
+            );
             let recipes = ["check", "test"];
             for (index, recipe) in recipes.into_iter().enumerate() {
-                announce(index, recipes.len(), &format!("just {recipe}"))?;
+                let shown = format!("just {recipe}");
+                announce(index, recipes.len(), &shown)?;
                 run_recipe(root, recipe, target_dir)?;
-                ensure_candidate(root, oid)?;
+                ensure_untouched(root, oid, &shown)?;
             }
         }
         Checks::Repository(commands) => {
             for (index, command) in commands.iter().enumerate() {
-                announce(index, commands.len(), &show_command(command))?;
+                let shown = show_command(command);
+                announce(index, commands.len(), &shown)?;
                 checks::run(root, command, target_dir)?;
-                ensure_candidate(root, oid)?;
+                ensure_untouched(root, oid, &shown)?;
             }
         }
         Checks::Missing => bail!("no checks are configured"),
@@ -303,7 +336,8 @@ fn publish_at(
     recover_pending(root, target)
 }
 
-fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
+/// Lists the checkouts that have the target branch checked out.
+pub fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
     Ok(list_worktrees(root, &[])?
         .into_iter()
         .filter(|entry| entry.branch_name() == Some(target))
