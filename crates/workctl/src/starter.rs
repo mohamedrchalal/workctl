@@ -94,6 +94,18 @@ pub fn parse(text: &str) -> Result<Commands, String> {
     Ok(commands)
 }
 
+/// Reads the options of one command line. Each stands for itself, so a quotation mark that is open in
+/// one cannot swallow the next.
+// @spec WCTL-SETUP-009
+pub fn parse_all(texts: &[String]) -> Result<Commands, String> {
+    let mut all = Commands::new();
+    for text in texts {
+        all.extend(parse(text)?);
+    }
+    file_text(Profile::Generic, &all)?;
+    Ok(all)
+}
+
 /// Shows commands in the form that [`parse`] reads.
 fn show(commands: &[Vec<String>]) -> String {
     commands
@@ -488,9 +500,7 @@ fn approve(
     }
     let status = trust::status(Some(conn), &rules.config.checks)?;
     if status == TrustStatus::Missing {
-        complain!(
-            "note: nothing can be reviewed yet: add `checks` to `{CONFIG_FILE}` on `{branch}`"
-        );
+        return say!("Nothing can be reviewed yet: add `checks` to `{CONFIG_FILE}` on `{branch}`");
     }
     if status != TrustStatus::Untrusted {
         return Ok(());
@@ -510,7 +520,7 @@ fn approve(
         }
     }
     if let Some(why) = trust::unapproved(conn, root) {
-        complain!("note: {why}");
+        say!("Checks: {why}")?;
     }
     Ok(())
 }

@@ -109,7 +109,7 @@ workctl init --create-repo --check "npm test" --hook
 
 ## What the agents run
 
-You do not have to type these. `workctl guide` explains them to an agent, with the settings of your project.
+You do not have to type these. `workctl guide` explains them to an agent, with the settings of your project. The examples from here on publish to `main`; if your project publishes to another branch, use its name.
 
 ```sh
 workctl add CART-1 --segment cart --title "Round totals" --scope "src/cart/**"

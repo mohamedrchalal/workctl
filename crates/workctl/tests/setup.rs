@@ -237,6 +237,12 @@ fn a_repository_with_commits_gets_no_new_ones() -> Result<()> {
     let head = place.git(&["rev-parse", "HEAD"])?;
     let shown = place.ok(&["init"])?;
     ensure!(shown.contains("workctl init --target trunk"), "{shown}");
+    // Whoever pastes the command must not run the rest of the name.
+    place.git(&["switch", "-q", "-c", "odd;pwd"])?;
+    let shown = place.ok(&["init"])?;
+    ensure!(shown.contains("workctl init --target <BRANCH>"), "{shown}");
+    place.git(&["switch", "-q", "trunk"])?;
+    place.git(&["branch", "-q", "-d", "odd;pwd"])?;
     // An orphan branch has no commits, but the repository does.
     place.git(&["symbolic-ref", "HEAD", "refs/heads/fresh"])?;
     place.ok(&["init"])?;
@@ -363,6 +369,15 @@ fn a_check_that_cannot_be_recorded_changes_nothing() -> Result<()> {
     let place = Place::new(true)?;
     let typed = ["init", "--create-repo", "--check", "npm test | cat"];
     place.refused(&typed, "means something to a shell")?;
+    let open = [
+        "init",
+        "--create-repo",
+        "--check",
+        "echo 'a",
+        "--check",
+        "b'",
+    ];
+    place.refused(&open, "a quotation mark is not closed")?;
     place.refused(&["init", "--create-repo", "--check", "../tool"], "../tool")?;
     ensure!(fs::read_dir(&place.dir)?.next().is_none());
 
@@ -484,7 +499,7 @@ fn the_guide_names_the_settings_of_the_project() -> Result<()> {
         "every 25 minutes",
         "\n- `git log -1`\n\n",
         "git merge <TARGET BRANCH> ",
-        "git diff <TARGET BRANCH>...task/cart-1",
+        "git diff <TARGET BRANCH>...HEAD ",
     ] {
         ensure!(shown.contains(part), "`{part}` missing: {shown}");
     }

@@ -50,7 +50,7 @@ Another agent should review, not the one that did the work. If there is none, te
 
 ```sh
 workctl integrate claim CART-1 --agent codex-1            # prints your review identity, once
-git diff {target_word}...task/cart-1
+git diff {target_word}...HEAD                             # in the folder of the task
 workctl integrate verify CART-1 --agent codex-1 --review <IDENTITY>
 workctl integrate publish CART-1 --agent codex-1 --review <IDENTITY>
 ```
@@ -70,7 +70,7 @@ Read the change before you verify it. `verify` compares the changed files with t
   workctl integrate claim CART-1 --agent codex-1 --candidate HEAD
   ```
 
-  Verify and publish as above, then run `git switch task/cart-1`.
+  This result is what gets published, so read the change again. Verify and publish as above, then run `git switch task/cart-1`.
 
 ## When something is in the way
 

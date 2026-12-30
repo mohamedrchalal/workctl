@@ -18,6 +18,7 @@ use crate::git::{
     checked_git_output, git_common_dir, git_output, in_repository, repo_root, run_git,
     run_git_with_input, show_path,
 };
+use crate::guide;
 use crate::hook;
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
@@ -56,7 +57,7 @@ pub fn run(args: &InitArgs) -> Result<()> {
     let target = args.target.as_deref();
     // A mistake here must not leave half of a setup behind.
     let checks = (!args.check.is_empty())
-        .then(|| starter::parse(&args.check.join(" && ")))
+        .then(|| starter::parse_all(&args.check))
         .transpose()
         .map_err(|why| anyhow::anyhow!("--check: {why}"))?;
     require_repository(target, args.create_repo)?;
@@ -233,7 +234,9 @@ fn choose_target(root: &Path) -> Result<Option<String>> {
             return Ok(Some(current));
         }
     }
-    let suggestion = if usable { &current } else { "<BRANCH>" };
+    let suggestion = guide::command_word(&current)
+        .filter(|_| usable)
+        .unwrap_or("<BRANCH>");
     complain!(
         "note: there is no local branch `{DEFAULT_TARGET}` to publish to. Choose another with `workctl init --target {suggestion}`"
     );
