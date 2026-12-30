@@ -498,6 +498,7 @@ The installers put the binary in a directory of its own with an `update.json`. T
 - `handoff.rs`: `finish`, `reopen` and the commit that a submission is pinned to.
 - `hook.rs`: `verify-write`, by hand or as a Git hook, the rule for merge candidates, and the installation of the hook.
 - `version.rs`: `version`, with the ledger format for other programs.
+- `licenses.rs`, `licenses/notices.txt` and `licenses/musl.txt`: `workctl licenses`. `examples/licenses.rs` writes the notices.
 - `integration_cli.rs`: Arguments and output of `integrate` and `mark-done`.
 - `integration_identity.rs`: The caller's proof that it holds a review.
 - `integration_scope.rs`: What a candidate or a landed submission changed, compared with what its task may change.

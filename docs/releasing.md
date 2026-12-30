@@ -4,7 +4,7 @@
 
 ## Before the first release
 
-1. **Ship the licenses.** workctl is under `MIT OR Apache-2.0`, and both texts are in the repository. The release workflow does not add them yet, nor the licenses of the bundled Rust crates. Those of the dashboard fonts already are.
+1. **Read the licenses** that `workctl licenses` prints. Every copy and every release has them, as described [below](#the-licenses).
 2. **Decide who should be able to download.** While the repository is private, installing takes access and a GitHub login.
 3. **Get CI green on Linux, macOS and Windows.** It runs for every pull request and every change to `main`, and GitHub shows the state of the latest run. The first one failed, because of faults in the tests. The [portability plan](portability-test-plan.md#the-first-run-on-github) says what it showed. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
 4. In the repository settings, turn on **release immutability**, so that a published tag or file cannot be replaced, and protect `main` and `v*` tags. Not every plan offers these for private repositories.
@@ -29,12 +29,22 @@ Only the owner creates the key:
 
 From that release on, installed copies refuse a release without a valid signature, so every later release must be signed. Copies from before still update without one. They cannot check the release that brings the key either, so people who want to be sure check that one [by hand](installing.md#what-the-checks-prove).
 
+## The licenses
+
+`crates/workctl/src/licenses/notices.txt` has the licenses of workctl and the notices of everything in the released programs. It is compiled into the program, which prints it with `workctl licenses`, and the release workflow adds it to the draft as `LICENSES.txt`. `cargo test` fails if it does not fit the locked dependencies, the fonts or the Rust version of the release workflow. Then write it again, with that Rust version, and read what changed:
+
+```sh
+cargo run --locked --example licenses
+```
+
+The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGHT` of musl 1.2.5. No test notices when Rust moves to another version of musl, so compare it when you change the Rust version.
+
 ## Every release
 
-1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and give the version a section in `CHANGELOG.md`. **Raise the series** (0.2 to 0.3, or 1.x to 2.0) if old and new binaries must not share a ledger, or if commands change in a way that breaks callers. Automatic updates rely on this.
+1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, [write the licenses again](#the-licenses) if the tests ask for it, and give the version a section in `CHANGELOG.md`. **Raise the series** (0.2 to 0.3, or 1.x to 2.0) if old and new binaries must not share a ledger, or if commands change in a way that breaks callers. Automatic updates rely on this.
 2. Merge to `main` and wait for CI.
 3. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
-4. The workflow checks the tag, repeats CI, builds and tests five binaries, installs each one with the real installer, and creates a draft with checksums.
+4. The workflow checks the tag, repeats CI, builds and tests five binaries, installs each one with the real installer, and creates a draft with the licenses and checksums.
 5. Download the draft to your computer, check it, and try the binary for your system:
 
    ```sh

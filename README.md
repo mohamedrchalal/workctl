@@ -370,4 +370,4 @@ workctl is developed with workctl. [AGENTS.md](AGENTS.md) describes how, and app
 
 ## License
 
-Use workctl under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer.
+Use workctl under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer. `workctl licenses` prints both, and the notices of everything else that is in the program.
