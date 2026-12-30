@@ -1,7 +1,5 @@
 # Installing and updating
 
-> **Not available yet.** No release has been published, so these commands have nothing to download. Until then, build workctl as described in the [README](../README.md#quickstart).
-
 ## Install
 
 The installer downloads the binary for your system, checks it against the release's `SHA256SUMS`, starts it once, and puts it in `~/.workctl/bin`. You need neither Rust nor a compiler.
@@ -16,7 +14,7 @@ In the end it names every other `workctl` that it finds on your `PATH`, and says
 | macOS | Apple silicon and Intel |
 | Linux | x86_64 and arm64, statically linked |
 
-**What has been tested:** Windows and Linux on x86_64, and macOS on Apple silicon. **workctl has never been run on Linux on Arm or on an Intel Mac.** Windows 11 on Arm can run programs for x86_64, but nobody has tried workctl there. The [portability plan](portability-test-plan.md) has the details.
+**What has been tested:** Windows and Linux on x86_64, and macOS on Apple silicon. **On Linux on Arm and on Intel Macs, workctl had never run before 0.2.0.** The workflow that builds a release is the first to run the tests there, so expect surprises. Windows 11 on Arm can run programs for x86_64, but nobody has tried workctl there. The [portability plan](portability-test-plan.md) has the details.
 
 You need no GitHub account. On Windows, run this in PowerShell:
 

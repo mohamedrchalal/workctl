@@ -2,17 +2,19 @@
 
 `.github/workflows/release.yml` turns a version tag into a draft release. Nobody can install or update to it until a person publishes the draft. If there is a signing key, that person signs the draft first, on their own computer.
 
-## Before the first release
+## What a release relies on
+
+The first release was 0.2.0. Look at these points again before each one:
 
 1. **Read the licenses** that `workctl licenses` prints. Every copy and every release has them, as described [below](#the-licenses).
-2. **Get CI green on Linux, macOS and Windows**, for the commit that you are going to tag. It runs for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and the job for `macos-15` ends after 15 minutes without a single step. That says nothing about workctl. Choose **Re-run failed jobs**. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
+2. **Get CI green on Linux, macOS and Windows**, for the commit that you are going to tag. It runs for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and the job for `macos-15` ends after 15 minutes without a single step. That says nothing about workctl. Choose **Re-run failed jobs**. The release workflow is another one. It alone tests workctl on Linux on arm64 and on Intel Macs.
 3. **Protect what people download.** In the settings of the repository:
    - Under **Rulesets**, a branch ruleset for `main` that restricts deletions, blocks force pushes and requires a pull request with **0** approvals. With one or more, somebody who works alone cannot merge.
    - A tag ruleset for `v*` that restricts creations, updates and deletions, with **Repository admin** in the bypass list. Without that entry nobody can push a version tag.
    - Under **General**, in the section *Releases*, **Enable release immutability**, so that nobody can replace a published file or move its tag. It applies to releases that are published afterwards.
 4. **Decide about a signing key**, described in the next section. You can publish without one. Then nobody can have automatic updates, and a manual update shows only that the download is not damaged, not who made it.
 
-The first release is 0.2.0. Builds from before it call themselves 0.1.0 or 0.2.0, and the number does not say what they can do. Some of those with 0.1.0 do not know the number of the ledger format and can write to a ledger that 0.2.0 has upgraded. So ask people to replace all of them.
+Builds from before 0.2.0 call themselves 0.1.0 or 0.2.0, and the number does not say what they can do. Some of those with 0.1.0 do not know the number of the ledger format and can write to a ledger that 0.2.0 has upgraded. So ask people to replace all of them.
 
 ## The signing key
 
@@ -71,8 +73,6 @@ gh attestation verify <FILE> --repo mohamedrchalal/workctl \
   --signer-workflow mohamedrchalal/workctl/.github/workflows/release.yml \
   --source-ref refs/tags/v0.2.0 --source-digest <COMMIT>
 ```
-
-For the first release, also remove the "not available yet" notes in the README and in [Installing](installing.md).
 
 ## Replacing the key
 
