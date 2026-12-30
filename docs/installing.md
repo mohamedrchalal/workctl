@@ -1,6 +1,6 @@
 # Installing and updating
 
-> **Not available yet.** No release has been published, so these commands have nothing to download. Until then, build workctl as described in the [README](../README.md#install).
+> **Not available yet.** No release has been published, so these commands have nothing to download. Until then, build workctl as described in the [README](../README.md#quickstart).
 
 ## Install
 

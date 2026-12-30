@@ -10,9 +10,33 @@ Everything stays on your machine: one binary, one SQLite file inside your reposi
 
 **workctl coordinates agents that play along. It is not a sandbox.** [What you can rely on](#what-you-can-rely-on) says what it enforces, what depends on the agents and what it does not cover.
 
-> **Status:** early development, version 0.2.0. There is no release to download yet, so build it from source.
+> **Status:** early development, version 0.2.0. There is no release to download yet, so step 1 below builds it from source.
 
 Designed and directed by Mohamed Chalal. Built with coding agents (Claude Code and Codex).
+
+## Quickstart
+
+**1. Install workctl.** You need Git 2.36 or later. Until there is a release to download, you also need a recent [Rust](https://rustup.rs) and a C compiler:
+
+```sh
+cargo install --locked --git https://github.com/mohamedrchalal/workctl
+```
+
+**2. Set up your project.** In its folder, run:
+
+```sh
+workctl init
+```
+
+It asks which command proves that your project works, and suggests one, such as `npm test`, if it finds it. It creates whatever else is missing.
+
+**3. Tell your agents.** Start as many as you like, in any tool, and begin with this sentence:
+
+> Run `workctl guide` and follow it.
+
+Then say what you want done. The agents add the tasks, claim them, work in folders of their own and review each other. Put the sentence into your `AGENTS.md` or `CLAUDE.md`, and you need not say it again.
+
+To watch them, run `workctl dashboard` or `workctl summary`.
 
 ## What it does
 
@@ -61,50 +85,37 @@ Some words that come up everywhere:
 - **The moment between looking and acting.** A file that a program writes after `finish` or `gc-worktrees` has inspected a checkout, and before the command is done, is not noticed. `gc-worktrees --apply` deletes it with the checkout.
 - **What your checks do.** They run with your permissions and see everything in the checkout, also files that Git ignores.
 
-## Install
+## What `init` sets up
 
-You need Git 2.36 or later. The oldest version tested is 2.39.5. **There is no release to download yet**, so for now build workctl once from this repository. That takes a recent stable Rust toolchain (1.100 is what it is tested with) and a C compiler for the bundled SQLite:
+It asks before it does anything that is yours to decide, and is safe to repeat:
 
-```sh
-cargo install --locked --path crates/workctl   # puts workctl in ~/.cargo/bin, which Rust adds to your PATH
-```
+| What | When |
+| --- | --- |
+| A Git repository | if there is none and you say yes |
+| An empty first commit | if there is no commit. Your files stay uncommitted, and agents see only committed work, so commit what they need. |
+| `workctl.toml` with your check | if there is none and you name a command. `init` commits this one file to `main` and touches nothing else that is staged or changed. |
+| Your approval of the checks | when you name them, or when you say yes to the ones that a project brings. Until then, workctl [runs none](#trusting-the-checks). |
+| A [commit hook](#check-every-commit) | if you say yes. It checks commits in task checkouts only. |
+| The list of tasks | always, inside the Git directory. Lease files are ignored through `.git/info/exclude`; your `.gitignore` is not changed. |
 
-For every pull request and every change to `main`, GitHub runs the tests on Windows, Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+A review runs the checks in the folder of the task, without packages that you installed elsewhere. That is why `init` suggests `npm ci && npm test` for a project with dependencies. If the project has a `justfile` with the recipes `check` and `test`, reviews run those, and `init` does not ask.
 
-An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
-
-## Quickstart
-
-Tell workctl how to check your project. Commit this as `workctl.toml` at the root of the repository, with your own command in place of `npm test`:
-
-```toml
-schema_version = 1
-profile = "generic"
-checks = [["npm", "test"]]
-```
-
-workctl runs no command from a repository until you approve it. Then add a task and claim it:
+An agent has no terminal, so `init` does not ask there. It says what to ask you, and the answers are options:
 
 ```sh
-workctl init --hook
-workctl trust                                # shows the command and a digest
-workctl trust --accept <DIGEST>
+workctl init --create-repo --check "npm test" --hook
+```
+
+## What the agents run
+
+You do not have to type these. `workctl guide` explains them to an agent, with the settings of your project.
+
+```sh
 workctl add CART-1 --segment cart --title "Round totals" --scope "src/cart/**"
 workctl claim CART-1 --agent claude-1
 ```
 
-Without a `workctl.toml`, workctl uses the defaults of a Rust project: it runs `just check` and `just test`. [Configuration](#configuration) has the other settings.
-
-`init` does the setup that is still missing, and is safe to repeat:
-
-- **No Git repository?** It asks whether to create one. An agent without a terminal is told to ask you, and then runs `workctl init --create-repo`.
-- **No commits?** It makes an empty first commit. Your files stay uncommitted, and agents see only committed work, so commit what they need.
-- **Lease files** are ignored through `.git/info/exclude`. Your `.gitignore` is not changed.
-- **The commit hook** is installed only with `--hook`. See [Check every commit](#check-every-commit).
-
-`claim` creates the task's worktree and branch, `../wt-cart-1` on `task/cart-1`, from the tip of `main`.
-
-`claim` prints a **claim identity** once. It proves that you are the one holding this claim, so keep it in the environment of the process doing the work:
+`claim` creates the task's worktree and branch, `../wt-cart-1` on `task/cart-1`, from the tip of `main`. It prints a **claim identity** once. That proves who holds the claim, so the agent keeps it in the environment of the process that does the work:
 
 ```sh
 export WORKCTL_CLAIM=f1-...                  # PowerShell: $env:WORKCTL_CLAIM = "f1-..."
@@ -115,8 +126,6 @@ git commit -m "Round totals"
 workctl heartbeat CART-1 --agent claude-1    # leases last 30 minutes by default
 workctl finish CART-1 --agent claude-1 --summary "Rounds half up"
 ```
-
-Watch everything with `workctl summary`, or open the read-only dashboard with `workctl dashboard`.
 
 ### Scopes
 
@@ -261,7 +270,7 @@ Everything is looked at again right before each removal. Close programs that wor
 
 ## Configuration
 
-Without a configuration file, workctl publishes to `main`, runs `just check` and `just test`, and protects a built-in list of Rust project files. To change that, commit a `workctl.toml` at the root of the repository:
+`workctl init` writes a first `workctl.toml` with your checks. Edit it for everything else, and commit it at the root of the repository:
 
 ```toml
 schema_version = 1
@@ -275,6 +284,8 @@ checks = [["npm", "run", "lint"], ["npm", "test"]]
 self_review = false                  # an agent may not review a task that it held
 disposable_files = ["node_modules/**", "dist/**"]   # ignored files that cleanup may delete
 ```
+
+Without the file, workctl publishes to `main`, runs `just check` and `just test`, and protects a built-in list of Rust project files.
 
 Only `schema_version` and `profile` are required. The `generic` profile assumes no toolchain: it has no protected files, no disposable files and no checks until you list them. Without checks, nothing can be verified or published. The `rust` profile fills in today's defaults and also accepts `spec_check = false`. `self_review` is `true` unless you change it. workctl then allows a self-review and marks it.
 
@@ -325,6 +336,14 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 - **Trust is cooperative too.** Any process that can run workctl as you can also run `workctl trust --accept`.
 - **No shell for checks.** Each check is a program with exact arguments. For pipes or variables, call a script. On Windows, `.cmd` and `.bat` programs such as `npm` still pass through `cmd.exe`.
 - **Simple patterns.** Scopes, `protected_files` and `disposable_files` understand `*`, `?` and `**`, relative to the repository root.
+
+## Installing
+
+The oldest version of Git tested is 2.39.5, and of Rust 1.100. `cargo install` puts `workctl` into `~/.cargo/bin`, which Rust adds to your `PATH`. The C compiler is for the bundled SQLite. From a checkout, use `cargo install --locked --path crates/workctl`.
+
+For every pull request and every change to `main`, GitHub runs the tests on Windows, Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+
+An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
 
 ## Development
 

@@ -15,6 +15,7 @@ mod doctor;
 mod fixture;
 mod gc;
 mod git;
+mod guide;
 mod handoff;
 mod hook;
 mod integration;
@@ -24,12 +25,14 @@ mod integration_identity;
 mod integration_scope;
 mod lease;
 mod output;
+mod prompt;
 mod readiness;
 mod recovery;
 mod rules;
 mod scope;
 mod setup;
 mod spec_check;
+mod starter;
 mod summary;
 mod tasks;
 mod timeline;
@@ -58,9 +61,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Set up this clone: the task ledger, the ignore rule for lease files, and an empty first
-    /// commit if there is none. Safe to repeat.
+    /// Set up this project and clone: a repository and first commit if there are none, the task
+    /// ledger, the checks that reviews run and the commit hook. Asks first. Safe to repeat.
     Init(setup::InitArgs),
+    /// Print what an agent needs to know to work here. Tell your agents to run it (read-only).
+    Guide,
     /// Show the configuration in force and where each setting comes from (read-only).
     Config(rules::ConfigArgs),
     /// Review the commands that `workctl.toml` asks verification to run, and approve them.
@@ -132,6 +137,7 @@ fn run() -> Result<ExitCode> {
             setup::run(&args)?;
             update::run_automatic();
         }
+        Command::Guide => guide::run()?,
         Command::Config(args) => rules::run(&args)?,
         Command::Trust(args) => trust::run(&args)?,
         Command::Add(args) => tasks::run_add(args)?,

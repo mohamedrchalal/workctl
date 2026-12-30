@@ -285,3 +285,175 @@ fn a_repository_is_not_requested_inside_another_one_by_accident() -> Result<()> 
     place.ok(&["init", "--create-repo"])?;
     Ok(())
 }
+
+impl Place {
+    /// A repository on `main` with these files in its only commit.
+    fn with_project(files: &[(&str, &str)]) -> Result<Self> {
+        let place = Self::new(true)?;
+        place.git(&["init", "-q", "-b", "main"])?;
+        for (name, content) in files {
+            fs::write(place.dir.join(name), content)?;
+        }
+        place.git(&["add", "."])?;
+        place.git(&["commit", "-q", "--allow-empty", "-m", "base"])?;
+        Ok(place)
+    }
+
+    fn trusted(&self) -> Result<bool> {
+        Ok(self.ok(&["trust"])?.contains("\nTrusted."))
+    }
+}
+
+// @spec WCTL-SETUP-009, WCTL-SETUP-011
+#[test]
+fn a_named_check_is_committed_alone_and_approved() -> Result<()> {
+    let place = Place::with_project(&[("a.txt", "a\n")])?;
+    let base = place.git(&["rev-parse", "HEAD"])?;
+    // Work of the user in every state, and a hook that refuses every commit.
+    fs::write(place.dir.join("a.txt"), "changed\n")?;
+    fs::write(place.dir.join("staged.txt"), "staged\n")?;
+    fs::write(place.dir.join("new.txt"), "new\n")?;
+    place.git(&["add", "staged.txt"])?;
+    fs::create_dir_all(place.dir.join(".git/hooks"))?;
+    fs::write(
+        place.dir.join(".git/hooks/pre-commit"),
+        "#!/bin/sh\nexit 1\n",
+    )?;
+    let before = place.git(&["status", "--porcelain"])?;
+
+    let shown = place.ok(&[
+        "init",
+        "--check",
+        "git --version && git status",
+        "--check",
+        "git log",
+    ])?;
+    for part in [
+        "Committed `workctl.toml` to `main`",
+        "git --version && git status && git log",
+        "run `workctl guide` and follow it",
+    ] {
+        ensure!(shown.contains(part), "`{part}` missing: {shown}");
+    }
+    ensure!(place.git(&["rev-parse", "HEAD^"])? == base);
+    ensure!(place.git(&["diff", "--name-only", "HEAD^", "HEAD"])? == "workctl.toml");
+    ensure!(place.git(&["status", "--porcelain"])? == before);
+    ensure!(place.git(&["symbolic-ref", "HEAD"])? == "refs/heads/main");
+    ensure!(place.trusted()?);
+    let config = place.ok(&["config"])?;
+    ensure!(config.contains("profile          generic"), "{config}");
+
+    // The same answer again changes nothing, and another one is not taken for it.
+    let head = place.git(&["rev-parse", "HEAD"])?;
+    place.ok(&["trust", "--revoke"])?;
+    let again = ["init", "--check", "git --version && git status && git log"];
+    place.ok(&again)?;
+    ensure!(place.trusted()?);
+    place.refused(&["init", "--check", "git log"], "already has settings")?;
+    ensure!(place.git(&["rev-parse", "HEAD"])? == head);
+    Ok(())
+}
+
+// @spec WCTL-SETUP-009
+#[test]
+fn a_check_that_cannot_be_recorded_changes_nothing() -> Result<()> {
+    let place = Place::new(true)?;
+    let typed = ["init", "--create-repo", "--check", "npm test | cat"];
+    place.refused(&typed, "needs a shell")?;
+    ensure!(fs::read_dir(&place.dir)?.next().is_none());
+
+    let place = Place::with_project(&[("Cargo.toml", "")])?;
+    let base = place.git(&["rev-parse", "HEAD"])?;
+    let check = ["init", "--check", "git log"];
+    fs::write(place.dir.join("workctl.toml"), "mine\n")?;
+    place.refused(&check, "not committed on `main`")?;
+    ensure!(fs::read_to_string(place.dir.join("workctl.toml"))? == "mine\n");
+    fs::remove_file(place.dir.join("workctl.toml"))?;
+
+    place.git(&["switch", "-q", "-c", "topic"])?;
+    place.refused(&check, "`git switch main`")?;
+    place.git(&["switch", "-q", "main"])?;
+    fs::write(place.dir.join(".git/MERGE_HEAD"), format!("{base}\n"))?;
+    place.refused(&check, "in the middle of something")?;
+    fs::remove_file(place.dir.join(".git/MERGE_HEAD"))?;
+    place.refused(&["init", "--check", "../tool"], "cannot be used")?;
+    ensure!(place.git(&["rev-parse", "main"])? == base);
+    ensure!(place.git(&["status", "--porcelain"])?.is_empty());
+
+    place.ok(&check)?;
+    let config = place.ok(&["config"])?;
+    ensure!(config.contains("profile          rust"), "{config}");
+    Ok(())
+}
+
+// @spec WCTL-SETUP-010
+#[test]
+fn without_a_terminal_init_says_what_to_ask_the_user() -> Result<()> {
+    let tested = "{\"scripts\": {\"test\": \"node --test\"}}";
+    let packages = "{\"scripts\": {\"test\": \"jest\"}, \"devDependencies\": {\"jest\": \"1\"}}";
+    let untested = "{\"scripts\": {\"test\": \"echo \\\"Error: no test specified\\\" && exit 1\"}}";
+    let cases: [(&[(&str, &str)], &str); 8] = [
+        (&[("package.json", tested)], "npm test"),
+        (
+            &[("package.json", packages), ("package-lock.json", "{}")],
+            "npm ci && npm test",
+        ),
+        (
+            &[("package.json", packages), ("pnpm-lock.yaml", "")],
+            "pnpm install --frozen-lockfile && pnpm test",
+        ),
+        (&[("package.json", untested)], "<COMMAND>"),
+        (&[("package.json", "not JSON")], "<COMMAND>"),
+        (&[("Cargo.toml", "")], "cargo test"),
+        (&[("Makefile", "all:\n\ntest: all\n")], "make test"),
+        (&[], "<COMMAND>"),
+    ];
+    for (files, wanted) in cases {
+        let place = Place::with_project(files)?;
+        let base = place.git(&["rev-parse", "HEAD"])?;
+        let shown = place.ok(&["init"])?;
+        let advice = format!(
+            "Ask the user which command proves that it works, then run `workctl init --check \"{wanted}\"`"
+        );
+        ensure!(shown.contains(&advice), "`{advice}` missing: {shown}");
+        ensure!(place.git(&["rev-parse", "HEAD"])? == base);
+        ensure!(!place.dir.join("workctl.toml").exists());
+    }
+    let place = Place::with_project(&[("justfile", "check:\n    a\ntest:\n    b\n")])?;
+    let shown = place.ok(&["init"])?;
+    ensure!(!shown.contains("note:"), "{shown}");
+
+    // Checks that arrive with a project run only after somebody has agreed.
+    let settings = "schema_version = 1\nprofile = \"generic\"\nchecks = [[\"git\", \"log\"]]\n";
+    let place = Place::with_project(&[("workctl.toml", settings)])?;
+    let shown = place.ok(&["init"])?;
+    ensure!(shown.contains("`workctl trust`"), "{shown}");
+    ensure!(!place.trusted()?);
+    Ok(())
+}
+
+// @spec WCTL-GUIDE-001
+#[test]
+fn the_guide_names_the_settings_of_the_project() -> Result<()> {
+    let settings = "schema_version = 1\nprofile = \"generic\"\nlease_minutes = 50\nchecks = [[\"git\", \"log\", \"-1\"]]\n";
+    let place = Place::with_project(&[("workctl.toml", settings)])?;
+    place.refused(&["guide"], "workctl init")?;
+    place.git(&["branch", "-m", "main", "trunk"])?;
+    place.ok(&["init", "--target", "trunk"])?;
+    let shown = place.ok(&["guide"])?;
+    for part in [
+        "publishes finished work to `trunk`",
+        "after 50 minutes",
+        "every 25 minutes",
+        "\n- `git log -1`\n\n",
+        "git merge trunk",
+    ] {
+        ensure!(shown.contains(part), "`{part}` missing: {shown}");
+    }
+    ensure!(!shown.contains(['{', '}']), "{shown}");
+    let by_hand = "Run `workctl verify-write` before each commit";
+    ensure!(shown.contains(by_hand), "{shown}");
+    place.ok(&["init", "--hook"])?;
+    ensure!(!place.ok(&["guide"])?.contains(by_hand));
+    Ok(())
+}

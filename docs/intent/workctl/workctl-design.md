@@ -52,17 +52,22 @@ Format 1 is the format of this work. Its columns:
 
 ## First-time setup
 
-`setup.rs` does what used to be manual. It never stages, commits or edits a file that belongs to the user.
+`setup.rs` does what used to be manual. It never stages, commits or edits a file that belongs to the user. The aim is one command for a person, `workctl init`, and one sentence for each agent.
 
 - **Repository.** `init` asks before it runs `git init`. Agents usually have no terminal, so they get an error that tells them to ask the user and names `--create-repo`. Only Git's own "not a git repository (or any of the parent directories)" counts as missing. A broken `.git` file or a repository with an untrusted owner stays an error, because a new repository would hide the real one.
 - **First commit.** Worktrees need a commit to start from. It is built with `commit-tree` from the empty tree instead of `git commit`, so staged files are not swept in and hooks do not run. Committing the user's files is their decision: they may include secrets.
 - **Lease files.** The ignore rule is in `<git-common-dir>/info/exclude`, which all worktrees of a clone share and nobody has to commit. `claim` and `recover --resume` add it too, for clones that an older version set up.
+- **Checks.** Without a `workctl.toml`, a review runs `just check` and `just test`, which few projects have. So `init` asks which command proves that the project works, and `starter.rs` commits the answer. Three choices behind that:
+  - *The answer is the approval.* Whoever types the command has read it, so there is no digest to copy. A command that `init` finds is only a suggestion until somebody accepts it, and one that arrives with a clone is shown and needs a yes. Agents have no terminal. They are told to ask the user, and `--check` carries the answer. As with `trust --accept`, workctl cannot tell who gave it.
+  - *It is committed.* Only the copy on the target branch counts, so a file that waits for a commit would be one more step. The commit is built from the tree of the tip plus this one file, with `mktree` and `commit-tree`. Nothing staged is swept in, and no hook or signature applies. If the branch is not checked out, or something is unfinished, `init` says so and leaves it to the user.
+  - *Commands are read without a shell.* `&&` separates two checks. Everything else that only a shell understands is refused, because it would reach the program as plain text.
+- **Guide.** `workctl guide` prints what an agent has to know. It is part of the binary and not a file that `init` writes, so it always describes the copy that runs, and nobody has to update it.
 - **Commit hook.** See the next section.
 - **Which copy runs.** The installers name every other `workctl` on `PATH`. On Windows the installer's directory goes to the front of the user's `PATH`. The system's `PATH` still comes first, which only a message can help with.
 
 ## Commit hook
 
-`verify-write` protects nothing if nobody runs it. `init --hook` installs a `pre-commit` hook that does. It is a choice, because hooks also affect the person who works in the clone.
+`verify-write` protects nothing if nobody runs it. `init --hook` installs a `pre-commit` hook that does. It is a choice, because hooks also affect the person who works in the clone. At a terminal, `init` asks.
 
 **Where it applies.** In hook mode a checkout that belongs to no task passes, so the commits of people go on as before. A checkout belongs to a task if the ledger recorded its path or its branch for one, or if it has a lease file.
 
@@ -498,6 +503,9 @@ The installers put the binary in a directory of its own with an `update.json`. T
 - `integration_scope.rs`: What a candidate or a landed submission changed, compared with what its task may change.
 - `dashboard.rs` and `dashboard/`: Embedded supervisor application, consistent ledger projections, HTTP server and tests.
 - `setup.rs`: What `init` adds to a new project: the repository, its first commit and the ignore rule for lease files.
+- `starter.rs`: The first `workctl.toml`: which checks `init` suggests, how it reads the answer and how it commits it.
+- `prompt.rs`: Questions to the person at the terminal.
+- `guide.rs` and `guide.md`: `workctl guide`, the text that tells an agent how to work here.
 - `update.rs`: The `update` commands, pins, interrupted changes and automatic updates for copies that the installer made.
 - `update/install.rs`: The directory that the installer made: `update.json`, the lock, the swap and its repair.
 - `update/release.rs`: Versions, checksums, signatures and the download of a release.
