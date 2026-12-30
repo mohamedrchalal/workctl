@@ -234,7 +234,7 @@ pub fn is_active_task_claim(task: &TaskRecord, now: i64) -> bool {
 
 /// Loads open integration leases without mutating the database, whether or not they have expired.
 /// Returns an empty list if `integration_leases` does not exist yet.
-// @spec WCTL-READY-001, WCTL-READY-002
+// @spec WCTL-READY-001, WCTL-READY-002, WCTL-READY-003
 pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegrationLease>> {
     if !table_exists(conn, "integration_leases")? {
         return Ok(Vec::new());
@@ -244,21 +244,19 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
          FROM integration_leases
          ORDER BY task_id ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(OpenIntegrationLease {
-            task_id: row.get(0)?,
-            agent: row.get(1)?,
-            fence: row.get(2)?,
-            task_fence: row.get(3)?,
-            phase: row.get(4)?,
-            expires_at: row.get(5)?,
-        })
-    })?;
+    let mut rows = stmt.query([])?;
     let mut open = Vec::new();
-    for row in rows {
-        let review = row?;
-        if is_open(&review.phase) {
-            open.push(review);
+    while let Some(row) = rows.next()? {
+        // Nothing else of a closed review is read, so damage in it stops nobody.
+        if row.get_ref(4)?.as_str().is_ok_and(is_open) {
+            open.push(OpenIntegrationLease {
+                task_id: row.get(0)?,
+                agent: row.get(1)?,
+                fence: row.get(2)?,
+                task_fence: row.get(3)?,
+                phase: row.get(4)?,
+                expires_at: row.get(5)?,
+            });
         }
     }
     Ok(open)

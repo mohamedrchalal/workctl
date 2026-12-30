@@ -357,6 +357,54 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
     })
 }
 
+/// workctl writes no such value itself. A damaged ledger can hold one.
+// @spec WCTL-READY-003
+#[test]
+fn a_damaged_review_stops_the_others_only_while_it_is_open() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-REV", "rev.txt", "", false)?;
+        add_task(repo, "T-NEXT", "next.txt", "", false)?;
+        ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
+        let wt = repo.with_file_name("wt-t-rev");
+        fs::write(wt.join("rev.txt"), "review commit\n")?;
+        ok(&wt, "git", &["add", "rev.txt"])?;
+        ok(&wt, "git", &["commit", "-m", "rev change"])?;
+        let claim = identity::of(repo, "T-REV")?;
+        let finish = ["finish", "T-REV", "--agent", "author", "--summary", "done"];
+        ok(repo, WORKCTL, &[&finish[..], &["--claim", &claim]].concat())?;
+        let review = ["integrate", "claim", "T-REV", "--agent", "rita"];
+        ok(repo, WORKCTL, &review)?;
+
+        let ledger = Connection::open(repo.join(".git").join("workctl.db"))?;
+        ledger.execute("UPDATE integration_leases SET expires_at = 'damaged'", [])?;
+        let look: [&[&str]; 5] = [
+            &["summary"],
+            &["ready", "--all"],
+            &["explain", "T-NEXT"],
+            &["doctor"],
+            &["gc-worktrees"],
+        ];
+        let claim_next = ["claim", "T-NEXT", "--agent", "bob"];
+        // Nobody can tell whether the review still blocks the others.
+        for phase in ["claimed", "checking", "verified"] {
+            ledger.execute("UPDATE integration_leases SET phase = ?1", [phase])?;
+            for args in look.into_iter().chain([&claim_next[..]]) {
+                let error = fail(repo, WORKCTL, args)?;
+                ensure!(error.contains("expires_at"), "{phase} {args:?}: {error}");
+            }
+        }
+        ensure!(!repo.with_file_name("wt-t-next").exists());
+        for phase in ["released", "published"] {
+            ledger.execute("UPDATE integration_leases SET phase = ?1", [phase])?;
+            for args in look {
+                ok(repo, WORKCTL, args).with_context(|| phase)?;
+            }
+        }
+        ok(repo, WORKCTL, &claim_next)?;
+        Ok(())
+    })
+}
+
 // @spec WCTL-READY-002, WCTL-SUM-001
 #[test]
 fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<()> {
