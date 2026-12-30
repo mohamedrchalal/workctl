@@ -626,6 +626,49 @@ fn an_integrator_can_commit_a_candidate_before_and_during_the_review() -> Result
     Ok(())
 }
 
+/// The review of `APP-1` can still be a live one. workctl writes no such phase itself,
+/// so only damage explains it.
+// @spec WCTL-READY-003, WCTL-INT-008
+#[test]
+fn a_review_with_a_damaged_phase_still_keeps_everybody_else_out() -> Result<()> {
+    let (shop, tree, _) = Shop::submitted()?;
+    let add = ["add", "APP-2", "--segment", "a", "--title", "T"];
+    shop.ok(&[&add[..], &["--scope", "a/x.txt"]].concat())?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    shop.passes(&tree, PERSON, &[])?;
+    let candidate = shop.head(&tree)?;
+    let claim = ["integrate", "claim", "APP-1", "--agent", "rita"];
+    shop.ok(&[&claim[..], &["--candidate", &candidate]].concat())?;
+    shop.stage(&tree, "a/x.txt", "by somebody else\n")?;
+
+    let ledger = shop.ledger()?;
+    ledger.pragma_update(None, "ignore_check_constraints", true)?;
+    let unclear = "not known whether the review of `APP-1` is still open";
+    for (phase, claim_says, commit_says) in [
+        ("phase", "scope conflict", "is being reviewed by `rita`"),
+        ("CAST(phase AS BLOB)", unclear, unclear),
+        ("'claiXed'", unclear, unclear),
+    ] {
+        let set = format!("UPDATE integration_leases SET phase = {phase}");
+        ledger.execute(&set, [])?;
+        let mut other = shop.command(&shop.repo, WORKCTL)?;
+        let out = other.args(["claim", "APP-2", "--agent", "bob"]).output()?;
+        let text = shown(&out);
+        ensure!(
+            !out.status.success() && text.contains(claim_says),
+            "{phase}: {text}"
+        );
+        let stored = "SELECT state, fence_token FROM tasks WHERE id = 'APP-2'";
+        let stored: (String, i64) =
+            ledger.query_row(stored, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        ensure!(stored == ("ready".to_owned(), 0), "{phase}: {stored:?}");
+        ensure!(!shop.root.join("wt-app-2").exists(), "{phase}");
+        shop.refused(&tree, PERSON, &[], &["commit refused: ", commit_says])?;
+    }
+    Ok(())
+}
+
 /// The hook does not compare such a commit with the scope, so the review has to.
 // @spec WCTL-HOOK-002, WCTL-INT-005
 #[test]

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::Serialize;
 
@@ -14,7 +14,7 @@ use crate::checkout::{
 };
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
 use crate::git::{repo_root, show_path};
-use crate::integration::is_open;
+use crate::integration::{is_closed, is_open};
 use crate::output;
 use crate::scope::find_all_scope_overlaps;
 
@@ -247,17 +247,29 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
     let mut rows = stmt.query([])?;
     let mut open = Vec::new();
     while let Some(row) = rows.next()? {
+        // A review can still be live if nobody can tell its phase, so it is not left out.
+        let unclear = || {
+            let task = row.get::<_, String>(0).unwrap_or_default();
+            format!(
+                "the ledger is damaged: it is not known whether the review of `{task}` is still open"
+            )
+        };
+        let phase: String = row.get(4).with_context(unclear)?;
         // Nothing else of a closed review is read, so damage in it stops nobody.
-        if row.get_ref(4)?.as_str().is_ok_and(is_open) {
-            open.push(OpenIntegrationLease {
-                task_id: row.get(0)?,
-                agent: row.get(1)?,
-                fence: row.get(2)?,
-                task_fence: row.get(3)?,
-                phase: row.get(4)?,
-                expires_at: row.get(5)?,
-            });
+        if is_closed(&phase) {
+            continue;
         }
+        if !is_open(&phase) {
+            bail!("{}: there is no phase `{phase}`", unclear());
+        }
+        open.push(OpenIntegrationLease {
+            task_id: row.get(0)?,
+            agent: row.get(1)?,
+            fence: row.get(2)?,
+            task_fence: row.get(3)?,
+            phase,
+            expires_at: row.get(5)?,
+        });
     }
     Ok(open)
 }

@@ -357,10 +357,10 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
     })
 }
 
-/// workctl writes no such value itself. A damaged ledger can hold one.
+/// workctl writes no such values itself. A damaged ledger can hold them.
 // @spec WCTL-READY-003
 #[test]
-fn a_damaged_review_stops_the_others_only_while_it_is_open() -> Result<()> {
+fn a_damaged_review_stops_the_others_unless_it_is_closed() -> Result<()> {
     temp_repo(true, |repo| {
         add_task(repo, "T-REV", "rev.txt", "", false)?;
         add_task(repo, "T-NEXT", "next.txt", "", false)?;
@@ -376,7 +376,12 @@ fn a_damaged_review_stops_the_others_only_while_it_is_open() -> Result<()> {
         ok(repo, WORKCTL, &review)?;
 
         let ledger = Connection::open(repo.join(".git").join("workctl.db"))?;
+        ledger.pragma_update(None, "ignore_check_constraints", true)?;
         ledger.execute("UPDATE integration_leases SET expires_at = 'damaged'", [])?;
+        let enter = |phase: &str| {
+            let set = format!("UPDATE integration_leases SET phase = {phase}");
+            ledger.execute(&set, [])
+        };
         let look: [&[&str]; 5] = [
             &["summary"],
             &["ready", "--all"],
@@ -386,16 +391,23 @@ fn a_damaged_review_stops_the_others_only_while_it_is_open() -> Result<()> {
         ];
         let claim_next = ["claim", "T-NEXT", "--agent", "bob"];
         // Nobody can tell whether the review still blocks the others.
-        for phase in ["claimed", "checking", "verified"] {
-            ledger.execute("UPDATE integration_leases SET phase = ?1", [phase])?;
+        let unclear = "not known whether the review of `T-REV` is still open";
+        for (phase, says) in [
+            ("'claimed'", "expires_at"),
+            ("'checking'", "expires_at"),
+            ("'verified'", "expires_at"),
+            ("'claiXed'", unclear),
+            ("CAST('released' AS BLOB)", unclear),
+        ] {
+            enter(phase)?;
             for args in look.into_iter().chain([&claim_next[..]]) {
                 let error = fail(repo, WORKCTL, args)?;
-                ensure!(error.contains("expires_at"), "{phase} {args:?}: {error}");
+                ensure!(error.contains(says), "{phase} {args:?}: {error}");
             }
         }
         ensure!(!repo.with_file_name("wt-t-next").exists());
-        for phase in ["released", "published"] {
-            ledger.execute("UPDATE integration_leases SET phase = ?1", [phase])?;
+        for phase in ["'released'", "'published'"] {
+            enter(phase)?;
             for args in look {
                 ok(repo, WORKCTL, args).with_context(|| phase)?;
             }

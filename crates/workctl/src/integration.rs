@@ -62,6 +62,13 @@ pub fn is_open(phase: &str) -> bool {
     matches!(phase, "claimed" | "checking" | "verified")
 }
 
+/// Returns `true` for the phases of a review that has ended. There are no others than these and
+/// those of [`is_open`], so any other word in the ledger is damage.
+#[must_use]
+pub fn is_closed(phase: &str) -> bool {
+    matches!(phase, "released" | "published")
+}
+
 /// The caller of a command that acts on a claimed review.
 #[derive(Debug, Clone, Copy)]
 pub struct Reviewer<'a> {
