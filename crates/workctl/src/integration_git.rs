@@ -147,6 +147,9 @@ fn ensure_clean(root: &Path) -> Result<()> {
     let status = complete_git_output(
         root,
         &[
+            // Shows `ü` as it is.
+            "-c",
+            "core.quotePath=false",
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
@@ -199,10 +202,14 @@ fn ensure_untouched(root: &Path, candidate: &str, check: &str) -> Result<()> {
     })
 }
 
+fn is_at(root: &Path, commit: &str) -> Result<bool> {
+    Ok(run_git(Some(root), &["rev-parse", "--verify", "HEAD"])? == commit)
+}
+
 fn ensure_candidate(root: &Path, candidate: &str) -> Result<()> {
     ensure!(
-        run_git(Some(root), &["rev-parse", "--verify", "HEAD"])? == candidate,
-        "checkout is not the pinned candidate {candidate}; run this in the folder of the task, or in another checkout of that commit"
+        is_at(root, candidate)?,
+        "checkout is not the pinned candidate {candidate}"
     );
     ensure_clean(root)
 }
@@ -218,6 +225,10 @@ pub fn check_candidate(
     target_dir: Option<&Path>,
     disposable: &[String],
 ) -> Result<usize> {
+    ensure!(
+        is_at(root, oid)?,
+        "checkout is not the pinned candidate {oid}; run this in the folder of the task, or in another checkout of that commit"
+    );
     ensure_candidate(root, oid)?;
     let ignored = count_ignored(root, disposable)?;
     if ignored > 0 {

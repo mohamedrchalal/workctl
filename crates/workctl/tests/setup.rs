@@ -598,6 +598,27 @@ fn a_project_without_a_check_is_told_how_to_name_one() -> Result<()> {
     place.ok(&["init"])?;
     let guide = place.ok(&["guide"])?;
     ensure!(guide.contains("\n- `just check`\n- `just test`\n"));
+    // Only `just` knows what an imported file defines.
+    let place = Place::with_project(&[("justfile", "import 'ci.just'\n")])?;
+    ensure!(!place.ok(&["init"])?.contains("no check"));
+    ensure!(place.ok(&["guide"])?.contains("\n- `just check`\n"));
+
+    // Without the target branch nothing can be checked either.
+    let place = Place::with_project(&[])?;
+    place.git(&["branch", "-m", "main", "master"])?;
+    place.ok(&["init"])?;
+    ensure!(place.ok(&["guide"])?.contains(hint));
+
+    // The target branch is held by a folder that somebody deleted.
+    let place = Place::with_project(&[])?;
+    place.ok(&["init"])?;
+    place.git(&["switch", "-q", "-c", "topic"])?;
+    place.git(&["worktree", "add", "-q", "../gone", "main"])?;
+    fs::remove_dir_all(place.root.join("gone"))?;
+    place.refused(&["init", "--check", "git log"], "git worktree prune")?;
+    place.git(&["worktree", "prune"])?;
+    place.git(&["switch", "-q", "main"])?;
+    place.ok(&["init", "--check", "git log"])?;
     Ok(())
 }
 
@@ -605,10 +626,19 @@ fn a_project_without_a_check_is_told_how_to_name_one() -> Result<()> {
 #[test]
 fn a_check_that_leaves_files_behind_is_named_with_them() -> Result<()> {
     let place = Place::with_project(&[])?;
-    place.ok(&["init", "--check", "git archive -o left.tar HEAD"])?;
+    place.ok(&["init", "--check", "git archive -o übrig.tar HEAD"])?;
     let error = place.verify_a_task()?;
-    for part in ["`git archive -o left.tar HEAD` passed, but", ": left.tar"] {
+    for part in ["` passed, but", ": übrig.tar"] {
         ensure!(error.contains(part), "`{part}` missing: {error}");
     }
+    // One that commits moves the checkout.
+    let place = Place::with_project(&[])?;
+    let check = "git commit -q --allow-empty -m moved";
+    place.ok(&["init", "--check", check])?;
+    let error = place.verify_a_task()?;
+    ensure!(
+        error.contains("moved` passed, but") && !error.contains("folder of the task"),
+        "{error}"
+    );
     Ok(())
 }

@@ -171,7 +171,9 @@ impl<'a> Project<'a> {
     /// the file `justfile`, so other spellings do not count.
     fn has_builtin_checks(&self) -> bool {
         let recipes = self.text(&["justfile"]);
-        has_recipe(&recipes, "check") && has_recipe(&recipes, "test")
+        // The recipes of an imported file count too, and only `just` can list those.
+        let imports = recipes.lines().any(|line| line.starts_with("import"));
+        imports || (has_recipe(&recipes, "check") && has_recipe(&recipes, "test"))
     }
 
     fn profile(&self) -> Profile {
@@ -341,14 +343,16 @@ fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     if current != target.branch {
         // Git lets only one checkout have the branch, so switching would fail in the others.
-        let elsewhere = target_checkouts(root, &target.branch)?
-            .into_iter()
-            .find(|path| path.is_dir());
-        if let Some(path) = elsewhere {
+        if let Some(path) = target_checkouts(root, &target.branch)?.first() {
+            let advice = if path.is_dir() {
+                "Run `workctl init` there"
+            } else {
+                "That folder is gone. Run `git worktree prune`, switch to the branch here, then run `workctl init` again"
+            };
             return Ok(Some(format!(
-                "`{}` is checked out in {}. Run `workctl init` there",
+                "`{}` is checked out in {}. {advice}",
                 target.branch,
-                show_path(&path)
+                show_path(path)
             )));
         }
         return Ok(Some(format!(
@@ -431,13 +435,18 @@ pub fn run(
     }
 }
 
-/// Whether reviews have nothing to run: nobody named a check, and the built-in ones do not exist here.
+/// Whether reviews have nothing to run: nobody named a check, and there is no file for the built-in
+/// ones. What is in that file is for `just` to say.
 // @spec WCTL-GUIDE-001
 pub fn has_no_check(root: &Path, rules: &Rules) -> Result<bool> {
     Ok(match (&rules.config.checks, rules.commit.as_deref()) {
-        (Checks::Missing, _) => true,
-        (Checks::BuiltIn, Some(tip)) => !Project::read(root, tip)?.has_builtin_checks(),
-        _ => false,
+        // Without the target branch there is no file either.
+        (Checks::Missing, _) | (Checks::BuiltIn, None) => true,
+        (Checks::BuiltIn, Some(tip)) => !Project::read(root, tip)?
+            .names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("justfile")),
+        (Checks::Repository(_), _) => false,
     })
 }
 
