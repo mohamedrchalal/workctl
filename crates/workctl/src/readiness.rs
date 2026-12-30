@@ -5,15 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::checkout::{
-    BEING_CLAIMED, ChangeCounts, Checkout, CheckoutStatus, Observations, observe,
+    BEING_CLAIMED, ChangeCounts, Checkout, CheckoutStatus, Observations, observe, observe_some,
 };
 use crate::db::{TaskRecord, list_tasks, now_epoch_secs, read_ledger, table_exists};
 use crate::git::{repo_root, show_path};
+use crate::integration::{is_closed, is_open};
 use crate::output;
 use crate::scope::find_all_scope_overlaps;
 
@@ -231,9 +232,9 @@ pub fn is_active_task_claim(task: &TaskRecord, now: i64) -> bool {
     task.state == "claimed" && task.lease_expires_at.is_some_and(|exp| exp > now)
 }
 
-/// Loads open integration leases (`claimed`, `checking`, `verified`) without mutating the database.
+/// Loads open integration leases without mutating the database, whether or not they have expired.
 /// Returns an empty list if `integration_leases` does not exist yet.
-// @spec WCTL-READY-001, WCTL-READY-002
+// @spec WCTL-READY-001, WCTL-READY-002, WCTL-READY-003
 pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegrationLease>> {
     if !table_exists(conn, "integration_leases")? {
         return Ok(Vec::new());
@@ -241,22 +242,34 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
     let mut stmt = conn.prepare(
         "SELECT task_id, agent, fence, task_fence, phase, expires_at
          FROM integration_leases
-         WHERE phase IN ('claimed', 'checking', 'verified')
          ORDER BY task_id ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok(OpenIntegrationLease {
+    let mut rows = stmt.query([])?;
+    let mut open = Vec::new();
+    while let Some(row) = rows.next()? {
+        // A review can still be live if nobody can tell its phase, so it is not left out.
+        let unclear = || {
+            let task = row.get::<_, String>(0).unwrap_or_default();
+            format!(
+                "the ledger is damaged: it is not known whether the review of `{task}` is still open"
+            )
+        };
+        let phase: String = row.get(4).with_context(unclear)?;
+        // Nothing else of a closed review is read, so damage in it stops nobody.
+        if is_closed(&phase) {
+            continue;
+        }
+        if !is_open(&phase) {
+            bail!("{}: there is no phase `{phase}`", unclear());
+        }
+        open.push(OpenIntegrationLease {
             task_id: row.get(0)?,
             agent: row.get(1)?,
             fence: row.get(2)?,
             task_fence: row.get(3)?,
-            phase: row.get(4)?,
+            phase,
             expires_at: row.get(5)?,
-        })
-    })?;
-    let mut open = Vec::new();
-    for row in rows {
-        open.push(row?);
+        });
     }
     Ok(open)
 }
@@ -265,11 +278,16 @@ pub fn load_open_integration_leases(conn: &Connection) -> Result<Vec<OpenIntegra
 // @spec WCTL-READY-001, WCTL-READY-002, WCTL-REC-002
 pub fn evaluate_queue(conn: &Connection, cwd: &Path) -> Result<(i64, Vec<TaskReadiness>)> {
     let now = now_epoch_secs()?;
-    let (tasks, integrations) = in_read_snapshot(conn, || {
-        Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
-    })?;
+    let (tasks, integrations) = read_queue(conn)?;
     let checkouts = observe(cwd, conn, &tasks, now);
     Ok((now, evaluate_all(&tasks, &integrations, &checkouts, now)))
+}
+
+/// Reads all tasks and open reviews as they were at one moment.
+fn read_queue(conn: &Connection) -> Result<(Vec<TaskRecord>, Vec<OpenIntegrationLease>)> {
+    in_read_snapshot(conn, || {
+        Ok((list_tasks(conn)?, load_open_integration_leases(conn)?))
+    })
 }
 
 /// Evaluates ledger rows at `now` inside one consistent read snapshot, without any checkout.
@@ -288,14 +306,18 @@ pub fn evaluate_queue_at(conn: &Connection, now: i64) -> Result<Vec<TaskReadines
     })
 }
 
-/// Evaluates readiness for one task by ID at the current epoch second, including its checkout.
-// @spec WCTL-READY-001, WCTL-READY-002
+/// Evaluates readiness for one task by ID at the current epoch second, including its checkout. The
+/// checkouts of the others say nothing about it, so nobody waits for a look at them.
+// @spec WCTL-READY-001, WCTL-READY-002, WCTL-READY-006
 pub fn explain_task(conn: &Connection, cwd: &Path, id: &str) -> Result<TaskReadiness> {
-    evaluate_queue(conn, cwd)?
-        .1
-        .into_iter()
-        .find(|eval| eval.id == id)
-        .with_context(|| format!("task `{id}` not found"))
+    let now = now_epoch_secs()?;
+    let (tasks, integrations) = read_queue(conn)?;
+    let task = tasks
+        .iter()
+        .find(|task| task.id == id)
+        .with_context(|| format!("task `{id}` not found"))?;
+    let checkouts = observe_some(cwd, conn, std::slice::from_ref(task), &tasks, now);
+    Ok(evaluate_task(task, &tasks, &integrations, &checkouts, now))
 }
 
 /// Evaluates one ledger row by ID at `now`, without its checkout.
@@ -418,6 +440,7 @@ pub fn find_live_review(
     Ok(live_integration_for_task(task, &by_task, now).cloned())
 }
 
+/// Picks the review of `task` that is live at `now`. One of an earlier submission does not count.
 pub(crate) fn live_integration_for_task<'a>(
     task: &TaskRecord,
     open_by_task: &BTreeMap<&'a str, &'a OpenIntegrationLease>,
@@ -426,13 +449,10 @@ pub(crate) fn live_integration_for_task<'a>(
     if task.state != "in_review" {
         return None;
     }
-    let il = open_by_task.get(task.id.as_str()).copied()?;
-    let open_phase = matches!(il.phase.as_str(), "claimed" | "checking" | "verified");
-    if open_phase && il.task_fence == task.fence_token && il.expires_at > now {
-        Some(il)
-    } else {
-        None
-    }
+    open_by_task
+        .get(task.id.as_str())
+        .copied()
+        .filter(|il| il.task_fence == task.fence_token && il.expires_at > now)
 }
 
 fn evaluate_one(

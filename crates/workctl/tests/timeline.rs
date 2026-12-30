@@ -2,73 +2,39 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
+#[path = "support/review.rs"]
+mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
-use std::process::Output;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+use runner::{ok, run};
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
-
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
-}
 
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "workctl-timeline-{}-{stamp}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir(&root)?;
+    let root = folder::create("workctl-timeline")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Timeline test"),
-        ("user.email", "timeline-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
-    write_file(&repo, "base.txt", "base\n")?;
+    repository::create(&repo, "main", "")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;
     if init_db {
         ok(&repo, WORKCTL, &["init"])?;
     }
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 fn add_task(repo: &Path, id: &str, scope: &str) -> Result<()> {
@@ -91,7 +57,7 @@ fn add_task(repo: &Path, id: &str, scope: &str) -> Result<()> {
 
 fn commit_task_file(tree: &Path, id: &str, body: &str) -> Result<()> {
     let file_name = format!("{}.txt", id.to_lowercase());
-    write_file(tree, &file_name, body)?;
+    fs::write(tree.join(&file_name), body)?;
     ok(tree, "git", &["add", &file_name])?;
     ok(tree, "git", &["commit", "-m", &format!("work for {id}")])?;
     Ok(())

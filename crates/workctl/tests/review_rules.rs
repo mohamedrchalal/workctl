@@ -6,10 +6,14 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
 
 use std::fs;
 use std::io::{Write, pipe};
@@ -21,20 +25,17 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use folder::Folder;
+use repository::git;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 /// The one check leaves a trace, so a test can tell whether anything ran.
 const CONFIG: &str = "schema_version = 1\nprofile = \"generic\"\nprotected_files = [\"guarded/**\"]\nchecks = [[\"git\", \"config\", \"ran.check\", \"yes\"]]\n";
 
 /// A disposable repository on `main` with trusted checks.
 struct Desk {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn succeeded(out: &Output, what: &str) -> Result<String> {
@@ -45,11 +46,6 @@ fn succeeded(out: &Output, what: &str) -> Result<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    Ok(succeeded(&out, &format!("git {args:?}"))?.trim().to_owned())
 }
 
 /// Runs Git with `input` on its standard input.
@@ -134,16 +130,7 @@ impl Desk {
             root,
         };
         let repo = &desk.repo;
-        fs::create_dir(repo)?;
-        git(repo, &["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Review test"),
-            ("user.email", "review@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("core.autocrlf", "false"),
-        ] {
-            git(repo, &["config", "--local", key, value])?;
-        }
+        repository::create(repo, "main", "[core]\nautocrlf = false\n")?;
         write(&repo.join("workctl.toml"), config)?;
         write(&repo.join("docs/a.txt"), "docs\n")?;
         write(&repo.join("other/a.txt"), "a file that moves as a whole\n")?;
@@ -1276,19 +1263,12 @@ fn a_renewal_waits_for_a_slow_publication_and_succeeds() -> Result<()> {
     let started = desk.root.join("started");
     let mark = started.to_string_lossy().replace('\\', "/");
     let hook = desk.repo.join(".git/hooks/reference-transaction");
-    let draft = desk.root.join("draft");
-    write(
-        &draft,
-        &format!(
+    executable::write(
+        &hook,
+        format!(
             "#!/bin/sh\nif test \"$1\" = prepared && ! test -e '{mark}'; then\n  : > '{mark}'\n  sleep {HOOK_SECONDS}\nfi\n"
         ),
     )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-    }
-    program::copy(&draft, &hook)?;
     let publisher = review
         .command(&desk.repo, "publish")
         .stdout(Stdio::piped())

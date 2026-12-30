@@ -7,12 +7,13 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -64,11 +65,6 @@ fn ok_with_env(
     Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
-}
-
 fn canonical_plain(path: &Path) -> Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
     #[cfg(windows)]
@@ -88,19 +84,10 @@ fn canonical_plain(path: &Path) -> Result<PathBuf> {
 fn with_repo(test: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-target-iso")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Target Isolation Test"),
-        ("user.email", "tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
-    write_file(&repo, ".gitignore", ".worktree-lease.json\n/target\n")?;
-    write_file(
-        &repo,
-        "justfile",
+    repository::create(&repo, "main", "")?;
+    fs::write(repo.join(".gitignore"), ".worktree-lease.json\n/target\n")?;
+    fs::write(
+        repo.join("justfile"),
         concat!(
             "set windows-shell := [\"C:/Program Files/Git/bin/bash.exe\", \"-c\"]\n",
             "check:\n",
@@ -109,7 +96,7 @@ fn with_repo(test: impl FnOnce(&Path, &Path) -> Result<()>) -> Result<()> {
             "    @printf 'test-target=%s\\n' \"$CARGO_TARGET_DIR\"\n",
         ),
     )?;
-    write_file(&repo, "base.txt", "base\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "base"])?;
     let result = test(&root, &repo);
@@ -135,7 +122,7 @@ fn submit_task(repo: &Path, id: &str) -> Result<PathBuf> {
     )?;
     ok(repo, WORKCTL, &["claim", id, "--agent", "author"])?;
     let tree = repo.with_file_name(format!("wt-{}", id.to_lowercase()));
-    write_file(&tree, &file, id)?;
+    fs::write(tree.join(&file), id)?;
     ok(&tree, "git", &["add", &file])?;
     ok(&tree, "git", &["commit", "-m", id])?;
     ok(

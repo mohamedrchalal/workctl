@@ -4,6 +4,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 
@@ -15,46 +17,25 @@ use std::process::{Output, Stdio};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
+use folder::Folder;
+use repository::git;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
 /// A disposable repository with two branches and one task, `APP-1`.
 struct Desk {
-    root: PathBuf,
     repo: PathBuf,
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(())
+    _folder: Folder,
 }
 
 impl Desk {
     fn new() -> Result<Self> {
-        let root = folder::create("workctl output")?;
+        let folder = folder::create("workctl output")?;
         let desk = Self {
-            repo: root.join("repo"),
-            root,
+            repo: folder.join("repo"),
+            _folder: folder,
         };
-        fs::create_dir(&desk.repo)?;
-        git(&desk.repo, &["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Output test"),
-            ("user.email", "output@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            git(&desk.repo, &["config", "--local", key, value])?;
-        }
+        repository::create(&desk.repo, "main", "")?;
         fs::write(desk.repo.join(".gitignore"), ".worktree-lease.json\n")?;
         git(&desk.repo, &["add", "."])?;
         git(&desk.repo, &["commit", "-qm", "base"])?;

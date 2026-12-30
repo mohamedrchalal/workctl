@@ -6,65 +6,35 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 use std::sync::Barrier;
 
 use anyhow::{Context, Result, ensure};
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    let mut command = command::at(Some(dir), bin);
-    review::lend(&mut command, dir, args)?;
-    command
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?}: {} {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
-}
-
-fn write(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
+fn ok(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
+    Ok(runner::ok(dir, program, args)?.trim().to_owned())
 }
 
 fn repository(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl review")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Local integration test"),
-        ("user.email", "tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-        ("review.check", "ok"),
-        ("review.test", "ok"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
-    write(&repo, ".gitignore", ".worktree-lease.json\n")?;
-    write(
-        &repo,
-        "justfile",
+    repository::create(&repo, "main", "[review]\ncheck = ok\ntest = ok\n")?;
+    fs::write(repo.join(".gitignore"), ".worktree-lease.json\n")?;
+    fs::write(
+        repo.join("justfile"),
         "set windows-shell := [\"C:/Program Files/Git/bin/bash.exe\", \"-c\"]\ncheck:\n    @git config --get review.check\ntest:\n    @git config --get review.test\n",
     )?;
-    write(&repo, "base.txt", "base\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "base"])?;
     let result = test(&repo);
@@ -90,7 +60,7 @@ fn submit(repo: &Path, id: &str) -> Result<PathBuf> {
     )?;
     ok(repo, WORKCTL, &["claim", id, "--agent", "author"])?;
     let tree = repo.with_file_name(format!("wt-{}", id.to_lowercase()));
-    write(&tree, &name, id)?;
+    fs::write(tree.join(&name), id)?;
     ok(&tree, "git", &["add", &name])?;
     ok(&tree, "git", &["commit", "-m", id])?;
     ok(
@@ -158,10 +128,12 @@ const BOB: Reviewer = Reviewer {
 #[test]
 fn wrapper_common_dir_does_not_override_a_verification_recipes_nested_repository() -> Result<()> {
     repository(|repo| {
-        write(repo, ".gitignore", ".worktree-lease.json\nindependent/\n")?;
-        write(
-            repo,
-            "justfile",
+        fs::write(
+            repo.join(".gitignore"),
+            ".worktree-lease.json\nindependent/\n",
+        )?;
+        fs::write(
+            repo.join("justfile"),
             concat!(
                 "set windows-shell := [\"C:/Program Files/Git/bin/bash.exe\", \"-c\"]\n",
                 "check:\n    @git -C independent config --local --get review.identity\n",
@@ -360,7 +332,7 @@ fn review_fences_failed_reverification_and_recovery_preserve_task_state() -> Res
         ensure!(new_owner.action(repo, "publish").is_err());
         ok(repo, "git", &["config", "review.test", "ok"])?;
         new_owner.action(&tree, "verify")?;
-        write(repo, "base.txt", "operator edit\n")?;
+        fs::write(repo.join("base.txt"), "operator edit\n")?;
         ensure!(new_owner.action(repo, "publish").is_err());
         ensure!(fs::read(repo.join("base.txt"))? == b"operator edit\n");
         ok(repo, "git", &["restore", "base.txt"])?;

@@ -3,43 +3,29 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/fingerprint.rs"]
+mod fingerprint;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use std::process::Output;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
+use runner::{ok, run};
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    let mut command = command::at(Some(dir), bin);
-    review::lend(&mut command, dir, args)?;
-    command
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
 
 fn fail(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
     let out = run(dir, bin, args)?;
@@ -51,33 +37,18 @@ fn fail(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stderr)?)
 }
 
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
-}
-
 fn temp_repo(init_db: bool, test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-readiness")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Readiness test"),
-        ("user.email", "readiness-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
-    write_file(&repo, ".gitignore", ".worktree-lease.json\n")?;
-    write_file(&repo, "base.txt", "base\n")?;
+    repository::create(&repo, "main", "")?;
+    fs::write(repo.join(".gitignore"), ".worktree-lease.json\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;
     if init_db {
         ok(&repo, WORKCTL, &["init"])?;
     }
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 fn add_task(repo: &Path, id: &str, scope: &str, depends: &str, hotspot: bool) -> Result<()> {
@@ -99,29 +70,6 @@ fn add_task(repo: &Path, id: &str, scope: &str, depends: &str, hotspot: bool) ->
     }
     ok(repo, WORKCTL, &args)?;
     Ok(())
-}
-
-fn db_fingerprint(repo: &Path) -> Result<String> {
-    let conn = Connection::open(repo.join(".git").join("workctl.db"))?;
-    let mut task_stmt = conn.prepare(
-        "SELECT id, state, COALESCE(agent, ''), fence_token, COALESCE(lease_expires_at, -1), updated_at
-         FROM tasks ORDER BY id",
-    )?;
-    let tasks: Vec<String> = task_stmt
-        .query_map([], |row| {
-            Ok(format!(
-                "{}:{}:{}:{}:{}:{}",
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let event_count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
-    Ok(format!("{}\nevents={event_count}", tasks.join("\n")))
 }
 
 // @spec WCTL-READY-001, WCTL-READY-002
@@ -264,14 +212,14 @@ fn ready_explain_and_claim_agree_on_ready_dependency_scope_and_hotspot_blockers(
         add_task(repo, "T-HOTSPOT-BLOCKED", "Cargo.toml", "", true)?;
 
         ok(repo, WORKCTL, &["claim", "T-HOLDER", "--agent", "alpha"])?;
-        let before = db_fingerprint(repo)?;
+        let before = fingerprint::of(repo)?;
 
         verify_ready_and_summary_parity(repo)?;
         verify_individual_blocker_explanations(repo)?;
         verify_deterministic_all_output(repo)?;
 
         ensure!(
-            db_fingerprint(repo)? == before,
+            fingerprint::of(repo)? == before,
             "read-only commands mutated workctl.db"
         );
         ensure!(
@@ -310,7 +258,7 @@ fn expired_conflicting_lease_is_not_reported_as_blocked_and_matches_claim() -> R
         )?;
         drop(conn);
 
-        let before = db_fingerprint(repo)?;
+        let before = fingerprint::of(repo)?;
 
         // T-NEW must NOT be falsely blocked by T-OLD's expired scope/hotspot lease.
         let new_json: Value =
@@ -326,7 +274,7 @@ fn expired_conflicting_lease_is_not_reported_as_blocked_and_matches_claim() -> R
         ensure!(old_json["status"] == "expired_reclaimable");
 
         // DB was not mutated (expired lease row stays untouched by read-only explain).
-        ensure!(db_fingerprint(repo)? == before);
+        ensure!(fingerprint::of(repo)? == before);
 
         // Matches `claim` 1-to-1: claiming T-NEW succeeds!
         ok(repo, WORKCTL, &["claim", "T-NEW", "--agent", "fresh-agent"])?;
@@ -343,7 +291,7 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
 
         ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
         let wt = repo.with_file_name("wt-t-rev");
-        write_file(&wt, "rev.txt", "review commit\n")?;
+        fs::write(wt.join("rev.txt"), "review commit\n")?;
         ok(&wt, "git", &["add", "rev.txt"])?;
         ok(&wt, "git", &["commit", "-m", "rev change"])?;
         ok(
@@ -409,6 +357,66 @@ fn open_integration_lease_blocks_overlapping_scope_until_released_matching_claim
     })
 }
 
+/// workctl writes no such values itself. A damaged ledger can hold them.
+// @spec WCTL-READY-003
+#[test]
+fn a_damaged_review_stops_the_others_unless_it_is_closed() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-REV", "rev.txt", "", false)?;
+        add_task(repo, "T-NEXT", "next.txt", "", false)?;
+        ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
+        let wt = repo.with_file_name("wt-t-rev");
+        fs::write(wt.join("rev.txt"), "review commit\n")?;
+        ok(&wt, "git", &["add", "rev.txt"])?;
+        ok(&wt, "git", &["commit", "-m", "rev change"])?;
+        let claim = identity::of(repo, "T-REV")?;
+        let finish = ["finish", "T-REV", "--agent", "author", "--summary", "done"];
+        ok(repo, WORKCTL, &[&finish[..], &["--claim", &claim]].concat())?;
+        let review = ["integrate", "claim", "T-REV", "--agent", "rita"];
+        ok(repo, WORKCTL, &review)?;
+
+        let ledger = Connection::open(repo.join(".git").join("workctl.db"))?;
+        ledger.pragma_update(None, "ignore_check_constraints", true)?;
+        ledger.execute("UPDATE integration_leases SET expires_at = 'damaged'", [])?;
+        let enter = |phase: &str| {
+            let set = format!("UPDATE integration_leases SET phase = {phase}");
+            ledger.execute(&set, [])
+        };
+        let look: [&[&str]; 5] = [
+            &["summary"],
+            &["ready", "--all"],
+            &["explain", "T-NEXT"],
+            &["doctor"],
+            &["gc-worktrees"],
+        ];
+        let claim_next = ["claim", "T-NEXT", "--agent", "bob"];
+        // Nobody can tell whether the review still blocks the others.
+        let unclear = "not known whether the review of `T-REV` is still open";
+        for (phase, says) in [
+            ("'claimed'", "expires_at"),
+            ("'checking'", "expires_at"),
+            ("'verified'", "expires_at"),
+            ("'claiXed'", unclear),
+            ("CAST('released' AS BLOB)", unclear),
+        ] {
+            enter(phase)?;
+            for args in look.into_iter().chain([&claim_next[..]]) {
+                let error = fail(repo, WORKCTL, args)?;
+                ensure!(error.contains(says), "{phase} {args:?}: {error}");
+            }
+        }
+        ensure!(!repo.with_file_name("wt-t-next").exists());
+        for phase in ["'released'", "'published'"] {
+            enter(phase)?;
+            for args in look {
+                ok(repo, WORKCTL, args).with_context(|| phase)?;
+            }
+        }
+        ok(repo, WORKCTL, &claim_next)?;
+        Ok(())
+    })
+}
+
 // @spec WCTL-READY-002, WCTL-SUM-001
 #[test]
 fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<()> {
@@ -419,7 +427,7 @@ fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<(
         add_task(repo, "T-LAST", "last.txt", "T-NEXT", false)?;
         ok(repo, WORKCTL, &["claim", "T-REV", "--agent", "author"])?;
         let wt = repo.with_file_name("wt-t-rev");
-        write_file(&wt, "rev.txt", "review commit\n")?;
+        fs::write(wt.join("rev.txt"), "review commit\n")?;
         ok(&wt, "git", &["add", "rev.txt"])?;
         ok(&wt, "git", &["commit", "-m", "rev change"])?;
         let blocked = "2 tasks in state ready are blocked. `workctl ready --all` says why.";

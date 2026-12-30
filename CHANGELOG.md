@@ -107,6 +107,7 @@ Installing:
 - **A task that somebody was just claiming was shown as damaged.** `ready`, `explain`, `recover`, `status`, `summary`, `doctor` and the dashboard said that it needs recovery, because the files in its checkout were not all there yet, or because the new owner had begun to work. They now say that somebody is claiming it and to look again. `doctor` also reported the lease file of a task that was changing hands, and the target branch's checkout during a publication.
 - `recover` gives advice about the branch, not the checkout, if Git cannot read a task's branch.
 - One unreadable worktree no longer stops `doctor` and `gc-worktrees` from reporting the others.
+- Commands start fewer Git processes than earlier builds of this version. Counted in a small repository: 6 instead of 12 for `verify-write --hook` in a task checkout, 24 instead of 30 for `claim`, 9 instead of 12 for `summary`. `explain <ID>` inspects only the checkout of that task, which makes 10 instead of 69 with 30 expired claims.
 
 ### Compatibility
 

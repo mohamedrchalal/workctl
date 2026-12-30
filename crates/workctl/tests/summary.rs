@@ -4,59 +4,32 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
+#[path = "support/review.rs"]
+mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use std::process::Output;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+
+use runner::{ok, run};
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
-
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
-}
 
 fn temp_repo(test: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let root = folder::create("workctl-summary")?;
     let repo = root.join("repo");
-    fs::create_dir(&repo)?;
-    ok(&repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "Summary test"),
-        ("user.email", "summary-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(&repo, "git", &["config", "--local", key, val])?;
-    }
-    write_file(&repo, ".gitignore", ".worktree-lease.json\n")?;
-    write_file(&repo, "base.txt", "base\n")?;
+    repository::create(&repo, "main", "")?;
+    fs::write(repo.join(".gitignore"), ".worktree-lease.json\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(&repo, "git", &["add", "."])?;
     ok(&repo, "git", &["commit", "-m", "initial base"])?;
     ok(&repo, WORKCTL, &["init"])?;
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 // @spec WCTL-SUM-001
@@ -137,7 +110,7 @@ fn unapproved_checks_are_reported_without_running_or_writing_anything() -> Resul
     const CHECKS: &str = "checks = [[\"git\", \"config\", \"ran.check\", \"yes\"]]\n";
     temp_repo(|repo| {
         let reported = |config: &str| -> Result<Vec<String>> {
-            write_file(repo, "workctl.toml", config)?;
+            fs::write(repo.join("workctl.toml"), config)?;
             ok(repo, "git", &["add", "workctl.toml"])?;
             ok(repo, "git", &["commit", "-qm", "configure"])?;
             let out = ok(repo, WORKCTL, &["summary"])?;

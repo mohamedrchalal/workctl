@@ -4,25 +4,36 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/dashboard.rs"]
+mod dashboard;
+#[path = "support/folder.rs"]
+mod folder;
+#[path = "support/link.rs"]
+mod link;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
+#[path = "support/running.rs"]
+mod running;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::Output;
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use dashboard::Dashboard;
+use folder::Folder;
+use repository::git;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
@@ -32,17 +43,10 @@ const LATER: i64 = T0 + 30 * 60 + 1;
 const FAULT_EXIT: i32 = 86;
 const BINARY: &[u8] = b"\x00\x01\xfe\xffunfinished\x00binary\r\n\x80";
 
-static NEXT: AtomicU32 = AtomicU32::new(0);
-
 struct Lab {
     root: PathBuf,
+    _folder: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 /// One CLI call with an explicit clock, optional identity and optional fault point.
@@ -111,16 +115,6 @@ impl<'a> Call<'a> {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
-}
-
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -130,18 +124,11 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn init_repo(repo: &Path) -> Result<()> {
-    fs::create_dir_all(repo)?;
-    git(repo, &["init", "-q", "-b", "main"])?;
-    for (key, value) in [
-        ("user.name", "Recovery test"),
-        ("user.email", "recovery@example.invalid"),
-        ("commit.gpgsign", "false"),
-        ("core.autocrlf", "false"),
-        ("review.check", "ok"),
-        ("review.test", "ok"),
-    ] {
-        git(repo, &["config", "--local", key, value])?;
-    }
+    repository::create(
+        repo,
+        "main",
+        "[core]\nautocrlf = false\n[review]\ncheck = ok\ntest = ok\n",
+    )?;
     write(&repo.join(".gitignore"), b".worktree-lease.json\n")?;
     write(&repo.join("demo/greeting.txt"), b"hello\n")?;
     write(
@@ -184,20 +171,15 @@ fn files_under(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) ->
 
 impl Lab {
     fn new() -> Result<Self> {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let slot = NEXT.fetch_add(1, Ordering::Relaxed);
         // The space keeps quoting mistakes visible.
-        let root = std::env::temp_dir().join(format!(
-            "workctl recovery {}-{slot}-{stamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
+        let folder = folder::create("workctl recovery")?;
+        let root = folder.canonicalize()?;
         #[cfg(windows)]
         let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
         let lab = Self {
             repo: root.join("project"),
             root,
+            _folder: folder,
         };
         init_repo(&lab.repo)?;
         lab.at(T0).ok(&["init"])?;
@@ -1013,23 +995,6 @@ fn a_lease_file_held_open_stops_a_new_owner_until_it_is_closed() -> Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    Ok(std::os::unix::fs::symlink(target, link)?)
-}
-
-/// A junction needs no special privilege on Windows, unlike a symbolic link.
-#[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    let out = command::at(None, "cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()?;
-    ensure!(out.status.success(), "{out:?}");
-    Ok(())
-}
-
 fn snapshot(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut files = BTreeMap::new();
     if dir.is_dir() {
@@ -1083,13 +1048,13 @@ fn unsafe_checkouts() -> [(&'static str, Tamper); 12] {
         ("path_is_link", |lab, tree| {
             let moved = lab.root.join("elsewhere");
             fs::rename(tree, &moved)?;
-            link_dir(&moved, tree)
+            link::folder(&moved, tree)
         }),
         ("path_is_link", |lab, tree| {
             fs::remove_dir_all(tree)?;
             let other = lab.root.join("unrelated");
             init_repo(&other)?;
-            link_dir(&other, tree)
+            link::folder(&other, tree)
         }),
         ("unregistered_checkout", |lab, tree| {
             // A copied `.git` file claims to be a different, real worktree of this repository.
@@ -1717,21 +1682,9 @@ fn a_verified_candidate_is_refused_once_main_advances_until_verified_again() -> 
     Ok(())
 }
 
-struct Server(std::process::Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn get(address: &str, path: &str) -> Result<Value> {
-    let mut stream = TcpStream::connect(address)?;
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: {address}\r\n\r\n")?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw)?;
-    let body = raw.split_once("\r\n\r\n").context("no body")?.1;
+fn get(dashboard: &Dashboard, path: &str) -> Result<Value> {
+    let reply = dashboard.reply(path)?;
+    let body = reply.split_once("\r\n\r\n").context("no body")?.1;
     Ok(serde_json::from_str(body)?)
 }
 
@@ -1743,23 +1696,11 @@ fn the_dashboard_reports_recovery_with_the_same_verdict_and_changes_nothing() ->
     lab.add("DEMO-2", "other/**")?;
     let tree = lab.tree("DEMO-1");
     let before = lab.evidence(&tree)?;
-    let mut child = command::at(Some(&lab.repo), WORKCTL)
-        .args(["dashboard", "--bind", "127.0.0.1:0"])
-        .env("WORKCTL_FIXTURE_NOW", LATER.to_string())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().context("stdout")?;
-    let _server = Server(child);
-    let mut line = String::new();
-    BufReader::new(stdout).read_line(&mut line)?;
-    let address = line
-        .trim()
-        .rsplit("//")
-        .next()
-        .context("address")?
-        .to_owned();
+    let mut workctl = command::at(Some(&lab.repo), WORKCTL);
+    workctl.env("WORKCTL_FIXTURE_NOW", LATER.to_string());
+    let dashboard = Dashboard::start(workctl)?;
 
-    let state = get(&address, "/api/state")?;
+    let state = get(&dashboard, "/api/state")?;
     let explain = lab.at(LATER).json(&["explain", "DEMO-1", "--json"])?;
     let task = &state["tasks"][0];
     ensure!(task["id"] == "DEMO-1" && task["claimable"] == false && task["expired"] == true);
@@ -1768,7 +1709,7 @@ fn the_dashboard_reports_recovery_with_the_same_verdict_and_changes_nothing() ->
     ensure!(task["blockers"][0]["detail"] == explain["blockers"][0]["detail"]);
     ensure!(task["blockers"][0]["changes"]["untracked"] == 1);
     ensure!(state["tasks"][1]["status"] == "ready" && state["tasks"][1]["claimable"] == true);
-    let detail = get(&address, "/api/tasks/DEMO-1")?;
+    let detail = get(&dashboard, "/api/tasks/DEMO-1")?;
     ensure!(detail["task"]["blockers"] == task["blockers"]);
     ensure!(!state.to_string().contains(&identity[3..]));
     ensure!(!detail.to_string().contains(&identity[3..]));

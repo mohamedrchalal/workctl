@@ -10,6 +10,7 @@
 - `PRAGMA user_version` holds the ledger format. See *Ledger format*.
 - Lease transfers (`claim` and `recover --resume`), cleanup, `init --target`, the first commit of `init` and the installation of the hook serialize on `<git-common-dir>/workctl-lease.lock`. They wait up to 60 seconds for it. The operating system releases the lock if the process dies.
 - Every Git command runs with replacement objects and grafts switched off, so a clone cannot show workctl another history than the one that it publishes. Programs that workctl starts, such as checks, never get `WORKCTL_CLAIM` or `WORKCTL_REVIEW`.
+- Starting Git takes time, above all on Windows. An answer is used again only if it cannot change while the process runs: where the shared Git directory and the current checkout are, and the `workctl.toml` of one commit, which is kept under the full ID of that commit. Where a branch is gets looked up every time, because others publish meanwhile and the dashboard runs for days. Failures are not kept.
 - Build serialization locks `<git-common-dir>/workctl-build.lock` via `std::fs::File::lock`.
 - Under the `rust` profile, build and verification subprocesses run with a deterministic, checkout-isolated `CARGO_TARGET_DIR` so concurrent or sequential worktrees never reuse another checkout's Cargo artifacts.
 
@@ -503,6 +504,7 @@ The installers put the binary in a directory of its own with an `update.json`. T
 - `update/program.rs`: Starts other programs with a time limit and ends them with everything that they started.
 - `doctor.rs`: Read-only DAG integrity, worktree hygiene, and lease/review health diagnostics (`workctl doctor`).
 - `timeline.rs`: Read-only append-only event timeline query and deterministic per-agent throughput statistics (`workctl timeline`).
+- `worktrees.rs`: What `git worktree list` says: the only reader of it, with the retries for a checkout that Git is just creating.
 - `gc.rs`: `gc-worktrees`: which worktrees are eligible, and the report.
 - `gc/ownership.rs`: Whether a folder is the worktree that Git has registered there.
 - `gc/contents.rs`: What else is in a checkout: ignored files, other repositories, links and mount points.

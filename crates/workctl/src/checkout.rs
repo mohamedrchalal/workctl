@@ -13,19 +13,25 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::command;
+use crate::config::printable;
 use crate::db::{TaskRecord, fetch_task, open_db_readonly};
-use crate::gc::{WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, same_path};
 use crate::git::{
-    checked_git_output, complete_git_output, git_output, hash_bytes, run_git, show_path,
+    checked_git_output, complete_git_output, current_branch, find_revision, git_output, hash_bytes,
+    run_git, show_path,
 };
 use crate::lease::{LeaseLock, WorktreeLease};
 use crate::readiness::is_active_task_claim;
 use crate::rules::{self, Rules};
+use crate::worktrees::{
+    WorktreeEntry, WorktreeHead, WorktreeRole, list_worktrees, primary, same_path,
+};
 
 /// Lease file at the root of a claimed worktree.
 pub const LEASE_FILE: &str = ".worktree-lease.json";
 /// Partially written lease, renamed over [`LEASE_FILE`] once complete.
 pub const LEASE_TEMP_FILE: &str = ".worktree-lease.json.tmp";
+/// Everything that workctl itself puts into a checkout. It is never work, and goes with the checkout.
+pub const OWN_FILES: [&str; 2] = [LEASE_FILE, LEASE_TEMP_FILE];
 
 /// Code of the problem that several branches of a task are one to the disk.
 pub const AMBIGUOUS_BRANCH: &str = "ambiguous_branch";
@@ -33,6 +39,10 @@ pub const AMBIGUOUS_BRANCH: &str = "ambiguous_branch";
 pub const UNREADABLE_BRANCH: &str = "unreadable_branch";
 /// Code for a checkout that nobody can judge, because the task is changing hands at this moment.
 pub const BEING_CLAIMED: &str = "being_claimed";
+/// Code for a checkout that Git has registered, but that is not there.
+const MISSING_CHECKOUT: &str = "missing_checkout";
+/// Code for a checkout that is on no branch.
+const DETACHED_HEAD: &str = "detached_head";
 
 /// Longest accepted task ID. Keeps worktree paths usable on Windows.
 const MAX_ID_LEN: usize = 100;
@@ -152,6 +162,59 @@ pub struct ChangedFile {
     pub changes: Vec<ChangeKind>,
 }
 
+/// What Git is in the middle of in a checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Am,
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl Operation {
+    /// Returns `true` if it detaches HEAD and notes the branch that it started on.
+    #[must_use]
+    pub const fn detaches_head(self) -> bool {
+        matches!(self, Self::Rebase | Self::Bisect)
+    }
+
+    /// The command that ends it and goes back to where it began.
+    #[must_use]
+    pub const fn abort_command(self) -> &'static str {
+        match self {
+            Self::Am => "git am --abort",
+            Self::Rebase => "git rebase --abort",
+            Self::Merge => "git merge --abort",
+            Self::CherryPick => "git cherry-pick --abort",
+            Self::Revert => "git revert --abort",
+            Self::Bisect => "git bisect reset",
+        }
+    }
+}
+
+/// The name in messages, JSON, the event history and the state digest. That of `git am` has two words
+/// because messages say "a git am in progress".
+impl std::fmt::Display for Operation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Am => "git am",
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Bisect => "bisect",
+        })
+    }
+}
+
+impl Serialize for Operation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
 /// Contents of the lease file, as far as they could be read safely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaseFile {
@@ -212,7 +275,7 @@ pub struct Checkout {
     /// Commits that nobody has accepted, if the ledger never recorded the branch.
     pub unrecorded: Option<UnrecordedCommits>,
     pub changes: ChangeCounts,
-    pub operation: Option<&'static str>,
+    pub operation: Option<Operation>,
     pub lease_file: LeaseFile,
     entries: Vec<u8>,
     raw: Vec<RawChange>,
@@ -283,6 +346,60 @@ impl Checkout {
             .context("a verified checkout has no path")
     }
 
+    fn has_problem(&self, code: &str) -> bool {
+        self.problem
+            .as_ref()
+            .is_some_and(|problem| problem.code == code)
+    }
+
+    /// Tells a deleted checkout that Git still has registered from one that is out of reach. A
+    /// missing parent folder can be a drive that is not connected.
+    // @spec WCTL-HAND-001
+    #[must_use]
+    pub fn is_missing(&self) -> bool {
+        let parent = self.expected_path.as_deref().and_then(Path::parent);
+        self.has_problem(MISSING_CHECKOUT) && parent.is_some_and(Path::is_dir)
+    }
+
+    /// Returns `true` if the caller stands in this checkout of the task `id`, although `here` is not
+    /// where it belongs.
+    ///
+    /// The branch alone does not show that, because a rebase detaches HEAD. Git's registration names
+    /// the old place until `git worktree repair` runs, and the lease file moves with the folder.
+    // @spec WCTL-HAND-001
+    pub fn is_moved_to(&self, here: &Path, id: &str) -> Result<bool> {
+        if current_branch()? == self.expected_branch || lease_names(here, id) {
+            return Ok(true);
+        }
+        let git_dir = git_dir_at(here)?;
+        // The primary checkout has no such file.
+        let Ok(Some(registered)) = read_note(&git_dir.join("gitdir")) else {
+            return Ok(false);
+        };
+        let registered = git_dir.join(registered.trim());
+        let (Some(registered), Some(expected)) =
+            (registered.parent(), self.expected_path.as_deref())
+        else {
+            return Ok(false);
+        };
+        // The folder itself does not exist, so only its parent can be compared as a path.
+        Ok(registered.file_name() == expected.file_name()
+            && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
+    }
+
+    /// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
+    /// branch, this is still the task's checkout, with an operation in progress.
+    // @spec WCTL-HAND-001
+    pub fn is_detached_for_now(&self) -> Result<bool> {
+        let paused = self.operation.is_some_and(Operation::detaches_head);
+        match &self.observed_path {
+            Some(root) if paused && self.has_problem(DETACHED_HEAD) => {
+                paused_on(root, &self.expected_branch)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Lists changed files in Git's order.
     #[must_use]
     pub fn files(&self) -> Vec<ChangedFile> {
@@ -318,7 +435,8 @@ impl Checkout {
             "workctl-state-1\0{}\0{}\0{}\0",
             self.head.as_deref().unwrap_or("-"),
             self.observed_branch.as_deref().unwrap_or("-"),
-            self.operation.unwrap_or("-")
+            self.operation
+                .map_or_else(|| "-".to_owned(), |operation| operation.to_string())
         )
         .into_bytes();
         manifest.extend_from_slice(&self.entries);
@@ -416,13 +534,10 @@ impl RepoLayout {
             Some(cwd),
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?;
-        let worktrees = list_worktrees(cwd)?;
-        let primary_root = worktrees
-            .iter()
-            .find(|entry| entry.role == WorktreeRole::Primary)
+        let worktrees = list_worktrees(cwd, &[])?;
+        let primary_root = primary(&worktrees)
             .context("Git reported no primary worktree")?
-            .path
-            .clone();
+            .to_path_buf();
         Ok(Self {
             common_dir: PathBuf::from(common),
             primary_root,
@@ -436,7 +551,7 @@ impl RepoLayout {
     /// Reads the worktree registrations and branches again under the same rules.
     pub fn refreshed(self, cwd: &Path) -> Result<Self> {
         Ok(Self {
-            worktrees: list_worktrees(cwd)?,
+            worktrees: list_worktrees(cwd, &[])?,
             task_branches: list_task_branches(cwd)?,
             ..self
         })
@@ -538,10 +653,8 @@ impl RepoLayout {
     /// rebase or bisect notes the branch that it started on.
     // @spec WCTL-HAND-001
     pub fn detached_elsewhere(&self, task: &TaskRecord, branch: &str) -> Option<&Path> {
-        let belongs = |root: &Path| {
-            matches!(peek_lease_file(root), LeaseFile::Present(lease) if lease.task_id == task.id)
-                || paused_branch_at(root).is_ok_and(|paused| paused.as_deref() == Some(branch))
-        };
+        let belongs =
+            |root: &Path| lease_names(root, &task.id) || paused_on(root, branch).unwrap_or(false);
         self.worktrees
             .iter()
             .filter(|entry| entry.role == WorktreeRole::Linked)
@@ -575,10 +688,7 @@ impl RepoLayout {
     #[must_use]
     pub fn inspect(&self, task: &TaskRecord, all: &[TaskRecord]) -> Checkout {
         let slug = task.id.to_lowercase();
-        let branch = task
-            .branch
-            .clone()
-            .unwrap_or_else(|| format!("task/{slug}"));
+        let branch = task.branch_name();
         if let Err(problem) = check_id(&task.id, all) {
             return Checkout::new(None, branch).refuse(problem);
         }
@@ -680,7 +790,7 @@ impl RepoLayout {
     /// creates its branch beside one from the list, and may be interrupted then.
     // @spec WCTL-LEASE-007
     fn find_in_any_case(&self, full: &str, base: &str) -> Result<Option<(String, String)>> {
-        let opened = find_commit(&self.common_dir, full)?;
+        let opened = find_revision(&self.common_dir, full)?;
         if !branch_files_ignore_case(&self.common_dir)? {
             return Ok(opened.map(|tip| (full.to_owned(), tip)));
         }
@@ -762,12 +872,7 @@ impl RepoLayout {
     /// Looks where the task's checkout is known to be before looking where a new one would go.
     // @spec WCTL-CFG-005
     fn locate(&self, task: &TaskRecord, slug: &str, branch: &str) -> Checkout {
-        let recorded = task
-            .worktree_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty())
-            .map(|path| self.primary_root.join(path));
+        let recorded = task.recorded_checkout(&self.primary_root);
         // A note matters only for a checkout that the ledger never heard of.
         let present = recorded
             .clone()
@@ -832,7 +937,7 @@ impl RepoLayout {
                     .map_or_else(String::new, |name| format!(" during a {name}"));
                 let detail =
                     format!("`{shown}` has a detached HEAD{during}, expected branch `{expected}`");
-                return checkout.refuse(Problem::new("detached_head", detail));
+                return checkout.refuse(Problem::new(DETACHED_HEAD, detail));
             }
         }
         match read_lease_file(path) {
@@ -862,7 +967,7 @@ impl RepoLayout {
                 "Git has a worktree registered at `{}`, but the directory is missing; restore it or run `git worktree repair` if it moved, or `git worktree prune` if it is gone for good",
                 self.display(path)
             );
-            return checkout.refuse(Problem::new("missing_checkout", detail));
+            return checkout.refuse(Problem::new(MISSING_CHECKOUT, detail));
         }
         for entry in &self.worktrees {
             let Some(held) = entry.branch_name() else {
@@ -1078,8 +1183,8 @@ pub fn same_branch(common_dir: &Path, left: &str, right: &str) -> Result<bool> {
         return Ok(false);
     }
     let [left, right] = names;
-    let tip = find_commit(common_dir, &left)?;
-    Ok(tip.is_some() && tip == find_commit(common_dir, &right)?)
+    let tip = find_revision(common_dir, &left)?;
+    Ok(tip.is_some() && tip == find_revision(common_dir, &right)?)
 }
 
 /// Returns `true` if two branch names that differ only in letter case share a file. A Git directory
@@ -1096,26 +1201,10 @@ fn branch_files_ignore_case(common_dir: &Path) -> Result<bool> {
         .context("Git's folder of branches cannot be read")
 }
 
-/// Returns the commit that Git opens for the full name of a branch, or `None` if there is none.
-fn find_commit(cwd: &Path, full: &str) -> Result<Option<String>> {
-    let args = ["rev-parse", "--verify", "--quiet", full];
-    let output = git_output(Some(cwd), &args)?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    checked_git_output(&output, &args).map(Some)
-}
-
 /// Cuts a line short and escapes what could control a terminal. Quotes and backslashes are harmless.
 fn shorten(line: &str) -> String {
-    let mut shown = String::new();
-    for c in line.chars().take(MAX_SUBJECT_CHARS) {
-        if matches!(c, '"' | '\'' | '\\') {
-            shown.push(c);
-        } else {
-            shown.extend(c.escape_debug());
-        }
-    }
+    let start: String = line.chars().take(MAX_SUBJECT_CHARS).collect();
+    let mut shown = printable(&start);
     if line.chars().nth(MAX_SUBJECT_CHARS).is_some() {
         shown.push_str("...");
     }
@@ -1126,7 +1215,21 @@ fn shorten(line: &str) -> String {
 // @spec WCTL-REC-002
 #[must_use]
 pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) -> Observations {
-    let candidates: Vec<&TaskRecord> = tasks
+    observe_some(cwd, ledger, tasks, tasks, now)
+}
+
+/// Observes like [`observe`], but only the tasks that are `wanted`. `all` are the tasks in the ledger,
+/// because two IDs must not differ only by case.
+// @spec WCTL-REC-002, WCTL-READY-006
+#[must_use]
+pub fn observe_some(
+    cwd: &Path,
+    ledger: &Connection,
+    wanted: &[TaskRecord],
+    all: &[TaskRecord],
+    now: i64,
+) -> Observations {
+    let candidates: Vec<&TaskRecord> = wanted
         .iter()
         .filter(|task| {
             task.state == "ready" || (task.state == "claimed" && !is_active_task_claim(task, now))
@@ -1138,7 +1241,7 @@ pub fn observe(cwd: &Path, ledger: &Connection, tasks: &[TaskRecord], now: i64) 
     match RepoLayout::discover(cwd, ledger) {
         Ok(layout) => candidates
             .into_iter()
-            .map(|task| (task.id.clone(), layout.inspect_unlocked(task, tasks)))
+            .map(|task| (task.id.clone(), layout.inspect_unlocked(task, all)))
             .collect(),
         Err(error) => candidates
             .into_iter()
@@ -1209,10 +1312,21 @@ fn read_lease_file(root: &Path) -> Result<LeaseFile, Problem> {
     }
 }
 
+/// Returns `true` for one of [`OWN_FILES`], given as Git prints a path below the checkout.
+#[must_use]
+pub fn is_own_file(path: &[u8]) -> bool {
+    OWN_FILES.iter().any(|name| name.as_bytes() == path)
+}
+
 /// Reads a live task's lease file for diagnostics, without judging the rest of the checkout.
 #[must_use]
 pub fn peek_lease_file(root: &Path) -> LeaseFile {
     read_lease_file(root).unwrap_or(LeaseFile::Unreadable)
+}
+
+/// Returns `true` if the lease file in `root` is that of the task `id`.
+fn lease_names(root: &Path, id: &str) -> bool {
+    matches!(peek_lease_file(root), LeaseFile::Present(lease) if lease.task_id == id)
 }
 
 /// Runs `git status` without refreshing the index and without repository-supplied helpers. Fails
@@ -1232,19 +1346,45 @@ pub fn status_output(root: &Path, format: &[&str]) -> Result<Vec<u8>> {
     complete_git_output(root, &args)
 }
 
+/// Returns `true` if nothing but workctl's own files is new or changed.
+pub fn is_worktree_clean_except_lease(wt_path: &Path) -> Result<bool> {
+    let output = status_output(wt_path, &["--porcelain=v1"])?;
+    Ok(!has_non_lease_changes(&output))
+}
+
+fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
+    let mut iter = porcelain_z.split(|byte| *byte == 0);
+    while let Some(entry) = iter.next() {
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.len() < 4 {
+            return true;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            let _orig = iter.next();
+            return true;
+        }
+        let path = &entry[3..];
+        if !is_own_file(path) {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_status(checkout: &mut Checkout, root: &Path, git_dir: &Path) -> Result<()> {
     checkout.operation = operation_in_progress(git_dir);
     let output = status_output(root, &["--porcelain=v2", "--branch", "--no-renames"])?;
-    let mut own = BTreeSet::new();
-    own.insert(LEASE_FILE.as_bytes());
-    own.insert(LEASE_TEMP_FILE.as_bytes());
     for record in output.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
         if let Some(header) = record.strip_prefix(b"# ") {
             read_header(checkout, &String::from_utf8_lossy(header));
             continue;
         }
         let (change, path) = parse_record(record)?;
-        if own.contains(path) {
+        if is_own_file(path) {
             continue;
         }
         for kind in &change.kinds {
@@ -1325,27 +1465,29 @@ fn bytes_to_path(bytes: &[u8]) -> Result<PathBuf> {
 /// Returns the merge, rebase, `git am`, cherry-pick, revert or bisect that the checkout at `root` is
 /// in.
 // @spec WCTL-HOOK-002
-pub fn operation_at(root: &Path) -> Result<Option<&'static str>> {
-    let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
-    Ok(operation_in_progress(Path::new(&git_dir)))
+pub fn operation_at(root: &Path) -> Result<Option<Operation>> {
+    Ok(operation_in_progress(&git_dir_at(root)?))
 }
 
-/// `git am` uses the same folder as `git rebase --apply`, and only a file in it tells them apart. The
-/// name has two words because messages say "a git am in progress".
+fn git_dir_at(root: &Path) -> Result<PathBuf> {
+    run_git(Some(root), &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
+}
+
+/// `git am` uses the same folder as `git rebase --apply`, and only a file in it tells them apart.
 // @spec WCTL-REC-001
-fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
+fn operation_in_progress(git_dir: &Path) -> Option<Operation> {
     [
-        ("rebase-apply/applying", "git am"),
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("BISECT_LOG", "bisect"),
+        ("rebase-apply/applying", Operation::Am),
+        ("rebase-merge", Operation::Rebase),
+        ("rebase-apply", Operation::Rebase),
+        ("MERGE_HEAD", Operation::Merge),
+        ("CHERRY_PICK_HEAD", Operation::CherryPick),
+        ("REVERT_HEAD", Operation::Revert),
+        ("BISECT_LOG", Operation::Bisect),
     ]
     .into_iter()
     .find(|(marker, _)| git_dir.join(marker).exists())
-    .map(|(_, name)| name)
+    .map(|(_, operation)| operation)
     .or_else(|| paused_sequence(git_dir))
 }
 
@@ -1353,19 +1495,23 @@ fn operation_in_progress(git_dir: &Path) -> Option<&'static str> {
 /// that conflict is committed. The commits that are still to come are on Git's list. One that cannot
 /// be read is still a list.
 // @spec WCTL-REC-001, WCTL-HAND-001
-fn paused_sequence(git_dir: &Path) -> Option<&'static str> {
+fn paused_sequence(git_dir: &Path) -> Option<Operation> {
     match fs::read_to_string(git_dir.join("sequencer/todo")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Ok(todo) if todo.trim_start().starts_with("revert") => Some("revert"),
-        Ok(_) | Err(_) => Some("cherry-pick"),
+        Ok(todo) if todo.trim_start().starts_with("revert") => Some(Operation::Revert),
+        Ok(_) | Err(_) => Some(Operation::CherryPick),
     }
 }
 
 /// Returns the branch that a rebase or bisect in the checkout at `root` detached HEAD from.
 // @spec WCTL-HAND-001
 pub fn paused_branch_at(root: &Path) -> Result<Option<String>> {
-    let git_dir = run_git(Some(root), &["rev-parse", "--absolute-git-dir"])?;
-    paused_branch(Path::new(&git_dir))
+    paused_branch(&git_dir_at(root)?)
+}
+
+/// Returns `true` if a rebase or bisect in the checkout at `root` started on `branch`.
+fn paused_on(root: &Path, branch: &str) -> Result<bool> {
+    Ok(paused_branch_at(root)?.as_deref() == Some(branch))
 }
 
 fn paused_branch(git_dir: &Path) -> Result<Option<String>> {
@@ -1432,31 +1578,17 @@ fn read_note(path: &Path) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task, init_schema, list_tasks, open_db};
-    use crate::git::{provision_worktree, write_text_file};
+    use crate::git::{in_temp_dir, make_repo, provision_worktree, write_text_file};
 
     /// The changes of a new owner are no unfinished work of the task that was read before.
     // @spec WCTL-READY-005
     #[test]
     fn work_that_began_after_the_ledger_was_read_needs_no_recovery() -> Result<()> {
-        let stamp = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-late-{}-{stamp}", std::process::id()));
-        let result = look_too_late(&base);
-        fs::remove_dir_all(&base)?;
-        result
+        in_temp_dir("late", look_too_late)
     }
 
     fn look_too_late(base: &Path) -> Result<()> {
-        let repo = base.join("repo");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        run_git(Some(&repo), &["init", "-q", "-b", "main"])?;
-        run_git(Some(&repo), &["config", "user.name", "t"])?;
-        run_git(Some(&repo), &["config", "user.email", "t@example.invalid"])?;
-        run_git(Some(&repo), &["config", "commit.gpgsign", "false"])?;
-        run_git(Some(&repo), &["add", "."])?;
-        run_git(Some(&repo), &["commit", "-qm", "base"])?;
+        let repo = make_repo(base)?;
         let mut conn = open_db(&repo.join(".git"))?;
         init_schema(&conn)?;
         let spec = NewTaskSpec {
@@ -1517,6 +1649,18 @@ mod tests {
         Ok(())
     }
 
+    // @spec WCTL-GC-002
+    #[test]
+    fn porcelain_clean_check_ignores_only_worktree_lease_file() {
+        assert!(!has_non_lease_changes(b""));
+        assert!(!has_non_lease_changes(b"?? .worktree-lease.json\0"));
+        assert!(has_non_lease_changes(
+            b"?? .worktree-lease.json\0 M src/lib.rs\0"
+        ));
+        assert!(has_non_lease_changes(b"?? scratch.txt\0"));
+        assert!(has_non_lease_changes(b"R  new.rs\0old.rs\0"));
+    }
+
     // @spec WCTL-REC-001
     #[test]
     fn describes_only_the_changes_that_exist() {
@@ -1547,19 +1691,16 @@ mod tests {
     // @spec WCTL-LEASE-007
     #[test]
     fn only_branches_in_files_of_their_own_can_be_mixed_up_by_the_disk() -> Result<()> {
-        let stamp = std::time::UNIX_EPOCH.elapsed()?.as_nanos();
-        let name = format!("workctl-branch-files-{}-{stamp}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        fs::create_dir_all(dir.join("refs/heads"))?;
-        fs::write(dir.join("probe"), "")?;
-        let ignores = dir.join("PROBE").exists();
-        let files = branch_files_ignore_case(&dir);
-        fs::remove_dir(dir.join("refs/heads"))?;
-        fs::write(dir.join("refs/heads"), "this repository uses reftable\n")?;
-        let list = branch_files_ignore_case(&dir);
-        fs::remove_dir_all(&dir)?;
-        assert_eq!((files?, list?), (ignores, false));
-        Ok(())
+        in_temp_dir("branch-files", |dir| {
+            fs::create_dir_all(dir.join("refs/heads"))?;
+            fs::write(dir.join("probe"), "")?;
+            let ignores = dir.join("PROBE").exists();
+            assert_eq!(branch_files_ignore_case(dir)?, ignores);
+            fs::remove_dir(dir.join("refs/heads"))?;
+            fs::write(dir.join("refs/heads"), "this repository uses reftable\n")?;
+            assert!(!branch_files_ignore_case(dir)?);
+            Ok(())
+        })
     }
 
     // @spec WCTL-LEASE-006

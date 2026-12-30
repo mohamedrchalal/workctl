@@ -4,18 +4,24 @@
 //! So no test shows that this repository itself builds in a temporary folder, that the real program
 //! migrates a ledger there, or how long that takes.
 
+#[path = "support/repository.rs"]
+mod repository;
+#[path = "support/running.rs"]
+mod running;
 #[path = "../examples/self_install.rs"]
 mod self_install;
 
 use std::env::consts::EXE_SUFFIX;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
+use running::Running;
 use rusqlite::Connection;
-use self_install::{command, folder};
+use self_install::command;
+use self_install::folder::{self, Folder};
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 /// Names the folder of the test for the copy of this suite that plays the command.
@@ -66,15 +72,9 @@ fn one_run() -> Result<()> {
 
 /// A repository with the stand-in on `main`, and a folder for temporary files.
 struct Bench {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
     temp: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn shown(out: &Output) -> String {
@@ -101,14 +101,7 @@ impl Bench {
         };
         fs::create_dir_all(bench.repo.join("src"))?;
         fs::create_dir(&bench.temp)?;
-        bench.git(&["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Self install test"),
-            ("user.email", "self@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            bench.git(&["config", "--local", key, value])?;
-        }
+        repository::create(&bench.repo, "main", "")?;
         fs::write(bench.repo.join("Cargo.toml"), MANIFEST)?;
         fs::write(bench.repo.join("Cargo.lock"), LOCK)?;
         bench.commit(&program("one", 1))?;
@@ -116,9 +109,7 @@ impl Bench {
     }
 
     fn git(&self, args: &[&str]) -> Result<String> {
-        let out = command::at(Some(&self.repo), "git").args(args).output()?;
-        ensure!(out.status.success(), "git {args:?}: {}", shown(&out));
-        Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+        repository::git(&self.repo, args)
     }
 
     /// Commits another version of the program on the current branch.
@@ -143,7 +134,7 @@ impl Bench {
         }
         Ok(run
             .args(["--exact", "one_run", "--nocapture"])
-            .env(PLACE, &self.root)
+            .env(PLACE, &*self.root)
             .env(ARGUMENTS, arguments)
             // Settings that would change where Cargo puts the result.
             .env("CARGO_TARGET_DIR", self.root.join("elsewhere"))
@@ -259,18 +250,9 @@ impl Bench {
     }
 }
 
-struct Running(Child);
-
 impl Running {
     fn is_alive(&mut self) -> Result<bool> {
         Ok(self.0.try_wait()?.is_none())
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 

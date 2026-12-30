@@ -2,48 +2,38 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/link.rs"]
+mod link;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
+#[path = "support/review.rs"]
+mod review;
+#[path = "support/runner.rs"]
+mod runner;
 #[path = "support/unreadable.rs"]
 mod unreadable;
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 
+use runner::run;
 use unreadable::Unreadable;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 
-fn run(dir: &Path, bin: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), bin)
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {bin} {args:?}"))
-}
-
-fn ok(dir: &Path, bin: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, bin, args)?;
-    ensure!(
-        out.status.success(),
-        "{bin} {args:?} failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
-}
-
-fn write_file(dir: &Path, name: &str, contents: &str) -> Result<()> {
-    File::create(dir.join(name))?.write_all(contents.as_bytes())?;
-    Ok(())
+fn ok(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
+    Ok(runner::ok(dir, program, args)?.trim().to_owned())
 }
 
 fn branch_exists(repo: &Path, branch: &str) -> Result<bool> {
@@ -64,25 +54,15 @@ fn temp_repo(ignore_lease_file: bool, test: impl FnOnce(&Path) -> Result<()>) ->
     let root = folder::create("workctl-gc")?;
     let repo = root.join("repo");
     create_repo(&repo, ignore_lease_file)?;
-    let result = test(&repo);
-    let _cleanup = fs::remove_dir_all(&root);
-    result
+    test(&repo)
 }
 
 fn create_repo(repo: &Path, ignore_lease_file: bool) -> Result<()> {
-    fs::create_dir(repo)?;
-    ok(repo, "git", &["init", "-b", "main"])?;
-    for (key, val) in [
-        ("user.name", "GC test"),
-        ("user.email", "gc-tests@example.invalid"),
-        ("commit.gpgsign", "false"),
-    ] {
-        ok(repo, "git", &["config", "--local", key, val])?;
-    }
+    repository::create(repo, "main", "")?;
     if ignore_lease_file {
-        write_file(repo, ".gitignore", ".worktree-lease.json\n")?;
+        fs::write(repo.join(".gitignore"), ".worktree-lease.json\n")?;
     }
-    write_file(repo, "base.txt", "base\n")?;
+    fs::write(repo.join("base.txt"), "base\n")?;
     ok(repo, "git", &["add", "."])?;
     ok(repo, "git", &["commit", "-m", "initial base"])?;
     ok(repo, WORKCTL, &["init"])?;
@@ -111,7 +91,7 @@ fn add_and_claim(repo: &Path, id: &str) -> Result<PathBuf> {
 
 fn commit_task_file(tree: &Path, id: &str, body: &str) -> Result<()> {
     let file_name = format!("{}.txt", id.to_lowercase());
-    write_file(tree, &file_name, body)?;
+    fs::write(tree.join(&file_name), body)?;
     ok(tree, "git", &["add", &file_name])?;
     ok(tree, "git", &["commit", "-m", &format!("work for {id}")])?;
     Ok(())
@@ -273,17 +253,17 @@ fn setup_safety_fixture(repo: &Path) -> Result<SafetyFixture> {
     let dirty_edit = add_and_claim(repo, "T-DIRTY-EDIT")?;
     commit_task_file(&dirty_edit, "T-DIRTY-EDIT", "clean commit\n")?;
     finish_merge_and_mark_done(repo, "T-DIRTY-EDIT")?;
-    write_file(&dirty_edit, "t-dirty-edit.txt", "unsaved local edit\n")?;
+    fs::write(dirty_edit.join("t-dirty-edit.txt"), "unsaved local edit\n")?;
 
     let dirty_untracked = add_and_claim(repo, "T-DIRTY-NEW")?;
     commit_task_file(&dirty_untracked, "T-DIRTY-NEW", "clean commit\n")?;
     finish_merge_and_mark_done(repo, "T-DIRTY-NEW")?;
-    write_file(&dirty_untracked, "scratch.tmp", "untracked notes\n")?;
+    fs::write(dirty_untracked.join("scratch.tmp"), "untracked notes\n")?;
 
     let unmerged = add_and_claim(repo, "T-UNMERGED")?;
     commit_task_file(&unmerged, "T-UNMERGED", "merged part\n")?;
     finish_merge_and_mark_done(repo, "T-UNMERGED")?;
-    write_file(&unmerged, "t-unmerged.txt", "extra unmerged commit\n")?;
+    fs::write(unmerged.join("t-unmerged.txt"), "extra unmerged commit\n")?;
     ok(&unmerged, "git", &["add", "t-unmerged.txt"])?;
     ok(&unmerged, "git", &["commit", "-m", "unmerged follow-up"])?;
 
@@ -488,7 +468,7 @@ fn put(tree: &Path, name: &str, contents: &str) -> Result<PathBuf> {
 
 /// Replaces `workctl.toml` on the target branch.
 fn land_rules(repo: &Path, text: &str) -> Result<()> {
-    write_file(repo, "workctl.toml", text)?;
+    fs::write(repo.join("workctl.toml"), text)?;
     ok(repo, "git", &["add", "workctl.toml"])?;
     ok(repo, "git", &["commit", "-m", "change the rules"])?;
     Ok(())
@@ -759,23 +739,6 @@ fn repositories_inside_a_checkout_are_found_in_disposable_folders_too() -> Resul
     })
 }
 
-/// Links a folder the way that needs no rights: a junction on Windows, a symbolic link elsewhere.
-#[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    let out = command::at(None, "cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target)
-        .output()?;
-    ensure!(out.status.success(), "{out:?}");
-    Ok(())
-}
-
-#[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> Result<()> {
-    Ok(std::os::unix::fs::symlink(target, link)?)
-}
-
 /// Removes the link itself and nothing behind it.
 fn unlink_dir(link: &Path) -> Result<()> {
     if cfg!(windows) {
@@ -796,7 +759,7 @@ fn a_link_at_the_recorded_path_is_not_the_recorded_checkout() -> Result<()> {
         let moved = repo.with_file_name("moved");
         let paths = [&tree, &moved].map(|path| path.to_str().unwrap_or_default());
         ok(repo, "git", &["worktree", "move", paths[0], paths[1]])?;
-        link_dir(&moved, &tree)?;
+        link::folder(&moved, &tree)?;
         ensure!(tree.join("t-1.txt").is_file(), "the link leads nowhere");
         for args in [
             &["gc-worktrees"][..],
@@ -825,7 +788,7 @@ fn a_junction_keeps_the_checkout_and_is_not_followed() -> Result<()> {
         let file = put(&elsewhere, "inner/.git/precious.txt", "precious\n")?;
         fs::create_dir(tree.join("target"))?;
         let link = tree.join("target").join("shared");
-        link_dir(&elsewhere, &link)?;
+        link::folder(&elsewhere, &link)?;
         for args in [
             &["gc-worktrees"][..],
             &["gc-worktrees", "--include-ignored"],
@@ -874,7 +837,7 @@ fn a_change_that_git_was_told_to_overlook_keeps_the_checkout() -> Result<()> {
         for (id, flag) in [("T-1", "--assume-unchanged"), ("T-2", "--skip-worktree")] {
             let tree = finished(repo, id)?;
             ok(&tree, "git", &["update-index", flag, "base.txt"])?;
-            write_file(&tree, "base.txt", "local change\n")?;
+            fs::write(tree.join("base.txt"), "local change\n")?;
             ensure!(ok(&tree, "git", &["status", "--porcelain"])?.is_empty());
         }
         let out = ok(
@@ -899,18 +862,18 @@ fn a_change_that_git_was_told_to_overlook_keeps_the_checkout() -> Result<()> {
 #[test]
 fn names_that_differ_only_in_letter_case_are_not_mixed_up() -> Result<()> {
     temp_repo(true, |repo| {
-        write_file(repo, "Notes.txt", "one\n")?;
-        write_file(repo, "notes.txt", "two\n")?;
+        fs::write(repo.join("Notes.txt"), "one\n")?;
+        fs::write(repo.join("notes.txt"), "two\n")?;
         if fs::read(repo.join("Notes.txt"))? != b"one\n" {
             return Ok(());
         }
-        write_file(repo, "readme.md", "tracked\n")?;
+        fs::write(repo.join("readme.md"), "tracked\n")?;
         ok(repo, "git", &["add", "."])?;
         ok(repo, "git", &["commit", "-m", "similar names"])?;
         for (id, name) in [("T-1", "Notes.txt"), ("T-2", "notes.txt")] {
             let tree = finished(repo, id)?;
             ok(&tree, "git", &["update-index", "--assume-unchanged", name])?;
-            write_file(&tree, name, "local change\n")?;
+            fs::write(tree.join(name), "local change\n")?;
         }
         // These two come before the setting below. With it, Git for Windows can report the change
         // itself, which is just as safe but another reason.
@@ -921,7 +884,7 @@ fn names_that_differ_only_in_letter_case_are_not_mixed_up() -> Result<()> {
         // With this setting Git takes the second file for the tracked one.
         ok(repo, "git", &["config", "core.ignorecase", "true"])?;
         let extra = finished(repo, "T-3")?;
-        write_file(&extra, "README.md", "not tracked\n")?;
+        fs::write(extra.join("README.md"), "not tracked\n")?;
         ensure!(ok(&extra, "git", &["status", "--porcelain"])?.is_empty());
 
         let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
@@ -1119,7 +1082,7 @@ fn a_branch_that_a_paused_rebase_or_bisect_needs_is_kept() -> Result<()> {
                 }
                 _ => {
                     ok(&by_hand, "git", &["switch", "-c", "above"])?;
-                    write_file(&by_hand, "above.txt", "above\n")?;
+                    fs::write(by_hand.join("above.txt"), "above\n")?;
                     ok(&by_hand, "git", &["add", "above.txt"])?;
                     ok(&by_hand, "git", &["commit", "-m", "above"])?;
                     ok(&tree, "git", &["checkout", "--detach"])?;
@@ -1235,13 +1198,7 @@ fn the_lease_lock_is_held_until_the_checkout_and_its_branch_are_gone() -> Result
             shown(&reached),
             shown(&go)
         );
-        let draft = put(&hooks, "draft", &script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-        }
-        program::copy(&draft, &hooks.join("reference-transaction"))?;
+        executable::write(&hooks.join("reference-transaction"), &script)?;
         ok(repo, "git", &["config", "core.hooksPath", &shown(&hooks)])?;
 
         let child = command::at(Some(repo), WORKCTL)

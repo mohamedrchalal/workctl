@@ -10,12 +10,13 @@ use serde_json::json;
 
 use super::{
     Cleanup, EligibleWorktree, EvalContext, FailedWorktree, GcReport, RemovedWorktree, Skip,
-    SkippedWorktree, classify_worktree, list_worktrees,
+    SkippedWorktree, classify_worktree,
 };
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE, paused_user, same_branch};
+use crate::checkout::{OWN_FILES, paused_user, same_branch};
 use crate::db::{append_event, begin, check_format, now_epoch_secs};
 use crate::git::run_git;
 use crate::lease::LeaseLock;
+use crate::worktrees::list_worktrees;
 
 /// Removes every eligible worktree of `report` and moves it to where it belongs in the report. One
 /// that fails does not stop the others.
@@ -137,7 +138,7 @@ fn remove_checkout(
     };
     let missing =
         fs::symlink_metadata(&item.path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
-    let listed = list_worktrees(git_cwd)
+    let listed = list_worktrees(git_cwd, &[])
         .map(|worktrees| worktrees.iter().any(|entry| entry.path == item.path));
     let (extent, finding) = what_is_left(missing, listed, lease_deleted);
     (extent, vec![format!("{finding}: {error:#}")])
@@ -175,7 +176,7 @@ fn what_is_left(missing: bool, listed: Result<bool>, lease_deleted: bool) -> (Ex
 /// Deletes the files that `git worktree remove` would refuse as untracked. `deleted` also says so
 /// if the first one is gone and the second one cannot be deleted.
 fn delete_lease_files(checkout: &Path, deleted: &mut bool) -> Result<()> {
-    for name in [LEASE_FILE, LEASE_TEMP_FILE] {
+    for name in OWN_FILES {
         let lease_path = checkout.join(name);
         match fs::remove_file(&lease_path) {
             Ok(()) => *deleted = true,
@@ -204,7 +205,7 @@ fn delete_files(git_cwd: &Path, item: &EligibleWorktree) -> Result<()> {
 /// rebase or bisect. The worktrees are looked at again, because deleting the files can take minutes.
 // @spec WCTL-GC-003
 fn delete_branch(ctx: &EvalContext<'_>, item: &EligibleWorktree) -> Result<()> {
-    for entry in list_worktrees(&ctx.git_cwd)? {
+    for entry in list_worktrees(&ctx.git_cwd, &[])? {
         if let Some(held) = entry.branch_name()
             && entry.path != item.path
             && same_branch(&ctx.cleanup.common_dir, held, &item.branch)?
@@ -276,6 +277,7 @@ mod tests {
 
     use super::super::evaluate_worktrees;
     use super::*;
+    use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
     use crate::db::{NewTaskSpec, add_task, get_task_context, init_schema, open_db};
 
     struct Fixture {
@@ -385,9 +387,11 @@ mod tests {
         };
         fs::write(tree.join("draft.txt"), "draft\n")?;
         refused(false)?;
+        // Named here and not taken from `OWN_FILES`, so that a name missing there is noticed.
         for name in [LEASE_FILE, LEASE_TEMP_FILE] {
             fs::write(tree.join(name), "{}")?;
             refused(true)?;
+            assert!(!tree.join(name).exists(), "{name} is still there");
         }
         // The first one is deleted before the second one fails.
         fs::write(tree.join(LEASE_FILE), "{}")?;
@@ -431,10 +435,10 @@ mod tests {
 
     /// Something happens to every checkout but one after the evaluation. They stay, the report says
     /// why, and the last one is removed all the same.
-    // @spec WCTL-GC-007
+    // @spec WCTL-GC-007, WCTL-GIT-001
     #[test]
     fn whatever_changes_after_the_evaluation_keeps_the_checkout() -> Result<()> {
-        let changes: [(&str, &str, Change); 7] = [
+        let changes: [(&str, &str, Change); 8] = [
             // Also with `--include-ignored`: nobody has been shown this file.
             ("t-env", "changed while cleanup was running", |_, tree| {
                 Ok(fs::write(tree.join(".env"), "KEY=1\n")?)
@@ -464,10 +468,23 @@ mod tests {
                 let to = to.to_str().context("UTF-8 fixture path")?;
                 run_git(Some(&fixture.repo), &["worktree", "move", path, to]).map(|_| ())
             }),
+            // The folder `target` was disposable, so nobody has been shown what is in it.
+            (
+                "t-rules",
+                "changed while cleanup was running",
+                |fixture, _| {
+                    let rules = "schema_version = 1\nprofile = \"generic\"\n";
+                    fs::write(fixture.repo.join("workctl.toml"), rules)?;
+                    run_git(Some(&fixture.repo), &["add", "workctl.toml"])?;
+                    run_git(Some(&fixture.repo), &["commit", "-m", "rules"]).map(|_| ())
+                },
+            ),
         ];
         let mut ids: Vec<&str> = changes.iter().map(|(id, ..)| *id).collect();
         ids.push("t-unchanged");
         let mut fixture = Fixture::new(&ids)?;
+        fs::create_dir(fixture.base.join("t-rules/target"))?;
+        fs::write(fixture.base.join("t-rules/target/built"), "")?;
         let mut report = evaluate_worktrees(&fixture.cleanup.observe(Some(&fixture.conn))?);
         assert_eq!(report.eligible.len(), ids.len(), "{report:#?}");
         for (id, _, change) in &changes {

@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::config::ClaimRules;
 use crate::db::TaskRecord;
 use crate::integration_git::{base_before_merge, changed_between, is_ancestor, merge_base};
-use crate::rules::{self, Rules, Target};
-use crate::scope::{Violation, violations};
+use crate::rules::{self, Rules};
+use crate::scope::{Violation, list_violations, violations};
 
 /// Paths outside the scope that a reviewer accepted, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,12 @@ impl Change {
     /// Reads the rules at the base as well, for a caller that has not done so.
     // @spec WCTL-INT-005
     pub fn pinned(root: &Path, target: &str, base: &str, candidate: &str) -> Result<Self> {
-        Self::between(root, &rules_at(root, target, base)?, base, candidate)
+        Self::between(
+            root,
+            &rules::on_target(root, target, base)?,
+            base,
+            candidate,
+        )
     }
 
     /// Returns `true` if this is the change from `base` to `candidate`.
@@ -128,21 +133,8 @@ fn refuse(task: &TaskRecord, found: &[Violation]) -> Result<()> {
     bail!(
         "the candidate changes files that `{}` may not change:{}{advice}",
         task.id,
-        list(task, found)
+        list_violations(task, found)
     );
-}
-
-fn list(task: &TaskRecord, found: &[Violation]) -> String {
-    let lines: Vec<String> = found.iter().map(|one| one.describe(task)).collect();
-    format!("\n  - {}", lines.join("\n  - "))
-}
-
-fn rules_at(root: &Path, target: &str, commit: &str) -> Result<Rules> {
-    let target = Target {
-        branch: target.to_owned(),
-        recorded: true,
-    };
-    rules::at_commit(root, target, commit.to_owned())
 }
 
 /// A submission that the target already contains.
@@ -159,11 +151,8 @@ pub struct Landing<'a> {
 /// Result of comparing work that has already landed. Nothing can be refused any more.
 #[derive(Debug)]
 pub enum Landed {
-    Compared {
-        found: Vec<Violation>,
-        /// What a person reads about `found`. Empty if there is nothing to report.
-        report: String,
-    },
+    /// What it changed although the task may not. Often nothing.
+    Compared(Vec<Violation>),
     /// Why there was nothing to compare with.
     Unknown(String),
 }
@@ -187,24 +176,16 @@ impl Landed {
         let fork = merge_base(root, &base, landing.source)?;
         let paths = changed_between(root, &fork, landing.source)?;
         // The rules from before the landing count, because the submission can have changed them.
-        let rules = rules_at(root, landing.target, &base)?.config.claim_rules();
-        let found = violations(task, &rules, &paths);
-        let report = if found.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "warning: the submission changed files that `{}` may not change:{}",
-                task.id,
-                list(task, &found)
-            )
-        };
-        Ok(Self::Compared { found, report })
+        let rules = rules::on_target(root, landing.target, &base)?
+            .config
+            .claim_rules();
+        Ok(Self::Compared(violations(task, &rules, &paths)))
     }
 
     /// Fields that `task_done` records.
     // @spec WCTL-INT-007
     pub fn evidence(&self) -> Value {
-        let Self::Compared { found, .. } = self else {
+        let Self::Compared(found) = self else {
             return json!({"scope_check": "unknown"});
         };
         let mut protected = Vec::new();
@@ -223,9 +204,14 @@ impl Landed {
 
     /// What to tell the caller, if anything.
     #[must_use]
-    pub fn message(&self) -> Option<String> {
+    pub fn message(&self, task: &TaskRecord) -> Option<String> {
         match self {
-            Self::Compared { report, .. } => Some(report.clone()).filter(|text| !text.is_empty()),
+            Self::Compared(found) if found.is_empty() => None,
+            Self::Compared(found) => Some(format!(
+                "warning: the submission changed files that `{}` may not change:{}",
+                task.id,
+                list_violations(task, found)
+            )),
             Self::Unknown(why) => Some(format!(
                 "note: the changes could not be compared with the scope of the task: {why}"
             )),

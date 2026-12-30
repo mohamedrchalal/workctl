@@ -15,16 +15,15 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::Connection;
 
 use crate::checkout::{
-    LEASE_FILE, LeaseFile, operation_at, paused_branch_at, peek_lease_file, same_branch,
+    LEASE_FILE, LeaseFile, Operation, operation_at, paused_branch_at, peek_lease_file, same_branch,
 };
 use crate::db::{
-    TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger, table_exists,
-    verify_write,
+    TaskRecord, fetch_task, next_step, now_epoch_secs, open_db_readonly, read_ledger,
+    recorded_checkout, verify_write,
 };
-use crate::gc::same_path;
 use crate::git::{
-    git_common_dir, git_output, hash_bytes, merge_head, repo_root, run_git, show_path,
-    worktree_list,
+    git_common_dir, git_output, hash_bytes, make_executable, merge_head, repo_root, run_git,
+    show_path,
 };
 use crate::handoff::reviewed_source;
 use crate::integration_git::is_ancestor;
@@ -32,6 +31,7 @@ use crate::integration_identity::ReviewArg;
 use crate::lease::{IdentityArg, LeaseLock};
 use crate::output::say;
 use crate::readiness::find_live_review;
+use crate::worktrees::{ResolvedPath, list_worktrees, primary};
 
 /// First lines of a hook that workctl wrote. The digest of everything after them follows, so that a
 /// later version recognizes a hook that nobody has edited since, whatever it says.
@@ -58,25 +58,35 @@ pub struct VerifyWriteArgs {
 /// Runs `workctl verify-write`.
 pub fn run(args: &VerifyWriteArgs) -> Result<()> {
     if !args.hook {
-        return check(args);
+        let ledger = read_ledger()?;
+        return check(args, &ledger, checked_out_branch()?.as_deref());
     }
     match task_checkout()? {
         // The reason comes first, because that is what somebody has to act on.
-        Some(place) => check(args).map_err(|why| anyhow!("commit refused: {why:#}\n{place}")),
+        Some(found) => check(args, &found.ledger, found.branch.as_deref())
+            .map_err(|why| anyhow!("commit refused: {why:#}\n{}", found.note)),
         None => Ok(()),
     }
 }
 
+/// A checkout that belongs to a task, and what the hook had to read to find that out.
+struct TaskCheckout {
+    ledger: Connection,
+    /// `None` for a detached HEAD.
+    branch: Option<String>,
+    /// Names the task, for a refusal.
+    note: String,
+}
+
 // @spec WCTL-VER-003
-fn check(args: &VerifyWriteArgs) -> Result<()> {
-    let conn = read_ledger()?;
-    if checked_out_branch()?.is_none() {
-        let task = check_candidate(&conn, &args.review)?;
+fn check(args: &VerifyWriteArgs, conn: &Connection, branch: Option<&str>) -> Result<()> {
+    if branch.is_none() {
+        let task = check_candidate(conn, &args.review)?;
         return say!(
             "verify-write passed for a merge candidate of `{task}`; `workctl integrate verify` and `workctl integrate publish` compare it with the scope"
         );
     }
-    let count = verify_write(&conn, args.identity.claim.as_deref())?;
+    let count = verify_write(conn, args.identity.claim.as_deref())?;
     say!("verify-write passed ({count} file(s) validated)")
 }
 
@@ -92,7 +102,7 @@ fn check(args: &VerifyWriteArgs) -> Result<()> {
 fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
     let root = repo_root()?;
     let common_dir = git_common_dir()?;
-    let id = find_task(conn, &common_dir, &root, peek_lease_file(&root))?
+    let id = find_task(conn, &common_dir, &root, None, peek_lease_file(&root))?
         .context("HEAD is detached, and this checkout belongs to no task; claim one first")?;
     let task = fetch_task(conn, &id)?.with_context(|| format!("task `{id}` not found"))?;
     if task.state != "in_review" {
@@ -107,7 +117,7 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
         );
     }
     check_reviewer(conn, &task, caller)?;
-    let submission = reviewed_source(conn, &task).map_err(|why| explain_unpinned(why, &id))?;
+    let submission = reviewed_source(conn, &task)?;
     let contained = is_ancestor(&submission, "HEAD")?
         || match merge_head()? {
             Some(merged) => is_ancestor(&submission, &merged)?,
@@ -116,28 +126,17 @@ fn check_candidate(conn: &Connection, caller: &ReviewArg) -> Result<String> {
     if !contained {
         // `git switch` would refuse in the middle of one.
         let start = match operation_at(&root)? {
-            Some(name) if name != "bisect" => {
-                format!("end the {name} with {}, start again", abort(name))
-            }
-            _ => "start".to_owned(),
+            None | Some(Operation::Bisect) => "start".to_owned(),
+            Some(operation) => format!(
+                "end the {operation} with `{}`, start again",
+                operation.abort_command()
+            ),
         };
         bail!(
             "HEAD is detached, and this commit does not contain {submission}, which was submitted for `{id}`; {start} with `git switch --detach {submission}` and merge the target branch into it"
         );
     }
     Ok(id)
-}
-
-/// Adds the way out for a submission from an older version, which did not record the commit. Claiming
-/// a review does that first, also if the claim is then refused because there is no candidate yet.
-// @spec WCTL-INT-001
-fn explain_unpinned(why: anyhow::Error, id: &str) -> anyhow::Error {
-    if !why.to_string().starts_with("no submission pin") {
-        return why;
-    }
-    anyhow!(
-        "the commit that was submitted for `{id}` is not recorded, because an older version finished the task\nRun `workctl integrate claim {id} --agent <NAME>` once. That records it, even if the claim is refused because the target branch has moved on. Then commit again."
-    )
 }
 
 /// Says why a detached HEAD is no place for work on a task that is not in review.
@@ -150,12 +149,12 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
     let id = &task.id;
     let branch = task.branch.as_deref().unwrap_or("<BRANCH>");
     let back = match operation_at(root)? {
-        Some("rebase" | "bisect") => {
+        Some(operation) if operation.detaches_head() => {
             "finish the rebase or bisect in progress, or end it with `git rebase --abort` or `git bisect reset`".to_owned()
         }
-        Some(name) => format!(
-            "keep a copy of the files that you resolved, end the {name} with {}, go back with `git switch {branch}` and repeat the {name} there",
-            abort(name)
+        Some(operation) => format!(
+            "keep a copy of the files that you resolved, end the {operation} with `{}`, go back with `git switch {branch}` and repeat the {operation} there",
+            operation.abort_command()
         ),
         None => format!("go back with `git switch {branch}`, which keeps your staged changes"),
     };
@@ -171,12 +170,6 @@ fn explain_detached(task: &TaskRecord, root: &Path) -> Result<String> {
             next_step(task)
         )
     })
-}
-
-/// The command that ends an operation. The name of `git am` starts with `git` already.
-fn abort(operation: &str) -> String {
-    let command = operation.strip_prefix("git ").unwrap_or(operation);
-    format!("`git {command} --abort`")
 }
 
 /// Keeps everybody else out of a review while it is live. Before that, a candidate can be prepared
@@ -205,7 +198,7 @@ fn check_reviewer(conn: &Connection, task: &TaskRecord, caller: &ReviewArg) -> R
 /// Git runs a hook with variables such as `GIT_DIR` that select the repository, so they stay in
 /// force here.
 // @spec WCTL-HOOK-002
-fn task_checkout() -> Result<Option<String>> {
+fn task_checkout() -> Result<Option<TaskCheckout>> {
     let common_dir = git_common_dir()?;
     let root = repo_root()?;
     let lease = peek_lease_file(&root);
@@ -220,14 +213,21 @@ fn task_checkout() -> Result<Option<String>> {
         );
     };
     let unreadable = lease == LeaseFile::Unreadable;
-    let task = find_task(&ledger, &common_dir, &root, lease).with_context(undecided)?;
-    Ok(match task {
-        Some(id) => Some(format!(
+    let branch = checked_out_branch().with_context(undecided)?;
+    let task =
+        find_task(&ledger, &common_dir, &root, branch.as_deref(), lease).with_context(undecided)?;
+    let note = match task {
+        Some(id) => format!(
             "This is the checkout of task `{id}`. `workctl recover {id}` shows who holds it and changes nothing."
-        )),
-        None if unreadable => Some(format!("This checkout has a lease file (`{LEASE_FILE}`).")),
-        None => None,
-    })
+        ),
+        None if unreadable => format!("This checkout has a lease file (`{LEASE_FILE}`)."),
+        None => return Ok(None),
+    };
+    Ok(Some(TaskCheckout {
+        ledger,
+        branch,
+        note,
+    }))
 }
 
 fn undecided() -> &'static str {
@@ -235,43 +235,67 @@ fn undecided() -> &'static str {
 }
 
 /// Finds the task that a checkout belongs to. What the ledger says counts more than the lease file,
-/// which everybody can edit.
+/// which everybody can edit. `branch` is the one that is checked out, or `None` for a detached HEAD.
 fn find_task(
     ledger: &Connection,
     common_dir: &Path,
     root: &Path,
+    branch: Option<&str>,
     lease: LeaseFile,
 ) -> Result<Option<String>> {
-    let recorded = recorded_task(ledger, common_dir, root)?;
+    let recorded = recorded_task(ledger, common_dir, root, branch)?;
     Ok(recorded.or(match lease {
         LeaseFile::Present(lease) => Some(lease.task_id),
         LeaseFile::Missing | LeaseFile::Unreadable => None,
     }))
 }
 
-/// Finds the task whose recorded checkout or branch is the current one.
-fn recorded_task(ledger: &Connection, common_dir: &Path, root: &Path) -> Result<Option<String>> {
-    if !table_exists(ledger, "tasks")? {
-        return Ok(None);
-    }
-    let branch = checked_out_branch()?;
-    let primary = primary_root(common_dir)?;
+/// Finds the task whose recorded checkout or branch is the current one. It reads nothing else, so
+/// that a damaged entry in another column stops no commit.
+fn recorded_task(
+    ledger: &Connection,
+    common_dir: &Path,
+    root: &Path,
+    branch: Option<&str>,
+) -> Result<Option<String>> {
+    let here = ResolvedPath::of(root);
+    let mut primary = None;
     let mut stmt = ledger.prepare("SELECT id, branch, worktree_path FROM tasks ORDER BY id")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
-        let on_branch = match (row.get::<_, Option<String>>(1)?, &branch) {
+        let on_branch = match (row.get::<_, Option<String>>(1)?, branch) {
             (Some(recorded), Some(current)) => same_branch(common_dir, &recorded, current)?,
             _ => false,
         };
-        let at_path = row
-            .get::<_, Option<String>>(2)?
-            .filter(|path| !path.trim().is_empty())
-            .is_some_and(|path| same_path(&primary.join(path.trim()), root));
-        if on_branch || at_path {
+        if on_branch {
+            return Ok(Some(row.get(0)?));
+        }
+        let path: Option<String> = row.get(2)?;
+        let recorded = recorded_place(path.as_deref(), common_dir, &mut primary)?;
+        if recorded.is_some_and(|path| here.is(&path)) {
             return Ok(Some(row.get(0)?));
         }
     }
     Ok(None)
+}
+
+/// Returns the full path that a recorded one stands for. Only older ledgers have relative ones, so
+/// Git is asked for the primary checkout when the first of these comes up, and never otherwise.
+// @spec WCTL-HOOK-004
+fn recorded_place(
+    path: Option<&str>,
+    common_dir: &Path,
+    primary: &mut Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let as_written = recorded_checkout(path, Path::new(""));
+    if as_written.as_deref().is_none_or(Path::is_absolute) {
+        return Ok(as_written);
+    }
+    let primary = match primary {
+        Some(known) => known,
+        None => primary.insert(primary_root(common_dir)?),
+    };
+    Ok(recorded_checkout(path, primary))
 }
 
 /// Branch that a commit would go to, also if it has no commit yet. `None` for a detached HEAD.
@@ -284,10 +308,9 @@ fn checked_out_branch() -> Result<Option<String>> {
 /// the files that it commits. It is named here too: Git can be told not to look for one itself.
 fn primary_root(common_dir: &Path) -> Result<PathBuf> {
     let git_dir = format!("--git-dir={}", common_dir.display());
-    let listed = worktree_list(common_dir, &[&git_dir])?;
-    let first = listed.split('\0').next().unwrap_or_default();
-    let path = first.strip_prefix("worktree ");
-    Ok(path.context("Git reported no primary worktree")?.into())
+    let worktrees = list_worktrees(common_dir, &[&git_dir])?;
+    let primary = primary(&worktrees).context("Git reported no primary worktree")?;
+    Ok(primary.to_path_buf())
 }
 
 /// The place where Git looks for this clone's `pre-commit` hook.
@@ -469,16 +492,12 @@ exec "$program" verify-write --hook
 /// Path of the running copy, quoted for `sh`.
 fn quoted_program() -> Result<String> {
     let exe = std::env::current_exe().context("the path of this program is unknown")?;
-    let exe = exe
-        .to_str()
-        .context("the path of this copy of workctl is not valid UTF-8, so a hook cannot name it")?;
+    ensure!(
+        exe.to_str().is_some(),
+        "the path of this copy of workctl is not valid UTF-8, so a hook cannot name it"
+    );
     // The `sh` of Git for Windows accepts drive letters with either slash.
-    let exe = if cfg!(windows) {
-        exe.replace('\\', "/")
-    } else {
-        exe.to_owned()
-    };
-    Ok(format!("'{}'", exe.replace('\'', r"'\''")))
+    Ok(format!("'{}'", show_path(&exe).replace('\'', r"'\''")))
 }
 
 /// Installs or updates the `pre-commit` hook, or says which line to add to one that is not ours.
@@ -606,21 +625,6 @@ fn write_hook(path: &Path, text: &str) -> Result<()> {
         let _ = fs::remove_file(&temp);
     }
     written.with_context(|| format!("failed to write {}", show_path(path)))
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "keeps one signature for all systems"
-)]
-const fn make_executable(_path: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Git skips a hook that is not executable. Windows has no such permission.

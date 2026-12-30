@@ -7,15 +7,16 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::build_target::CARGO_TARGET_DIR_ENV;
-use crate::checkout::{LEASE_FILE, LEASE_TEMP_FILE};
+use crate::checkout::is_own_file;
 use crate::checks;
 use crate::config::{Checks, DEFAULT_TARGET, show_command};
 use crate::git::{
-    checked_git_output, complete_git_output, git_output, repo_root, run_git, run_git_input,
-    spawn_inherited_with_env, worktree_list,
+    complete_git_output, git_bytes, git_output, repo_root, run_git, run_git_input,
+    spawn_inherited_with_env,
 };
 use crate::output::say;
 use crate::scope::is_in_scope;
+use crate::worktrees::list_worktrees;
 
 /// Everything below this prefix marks a publication whose checkout may not be updated yet.
 const PENDING: &str = "refs/workctl/pending";
@@ -64,6 +65,11 @@ pub fn is_ancestor(older: &str, newer: &str) -> Result<bool> {
 }
 
 fn ancestor_at(root: Option<&Path>, older: &str, newer: &str) -> Result<bool> {
+    // A commit contains itself. Every caller has just resolved one of the two to its ID, so the
+    // commit is there. A name has to be resolved, even if both are the same.
+    if older == newer && is_object_id(older) {
+        return Ok(true);
+    }
     let args = ["merge-base", "--is-ancestor", "--", older, newer];
     let output = git_output(root, &args)?;
     match output.status.code() {
@@ -96,10 +102,7 @@ pub fn changed_between(root: &Path, old: &str, new: &str) -> Result<Vec<String>>
         new,
         "--",
     ];
-    let output = git_output(Some(root), &args)?;
-    checked_git_output(&output, &args)?;
-    output
-        .stdout
+    git_bytes(Some(root), &args)?
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| {
@@ -233,13 +236,10 @@ fn count_ignored(root: &Path, disposable: &[String]) -> Result<usize> {
         "--exclude-standard",
         "-z",
     ];
-    let output = git_output(Some(root), &args)?;
-    checked_git_output(&output, &args)?;
-    Ok(output
-        .stdout
+    Ok(git_bytes(Some(root), &args)?
         .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty() && !is_own_file(path))
         .map(String::from_utf8_lossy)
-        .filter(|path| !matches!(path.as_ref(), "" | LEASE_FILE | LEASE_TEMP_FILE))
         .filter(|path| !is_in_scope(path.trim_end_matches('/'), disposable))
         .count())
 }
@@ -304,21 +304,11 @@ fn publish_at(
 }
 
 fn target_checkouts(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
-    let wanted = format!("branch {}", full_ref(target));
-    let listed = worktree_list(root, &[])?;
-    let records = listed.split("\0\0");
-    let mut trees = Vec::new();
-    for record in records {
-        if record.split('\0').any(|field| field == wanted) {
-            let path = record
-                .split('\0')
-                .next()
-                .and_then(|field| field.strip_prefix("worktree "))
-                .context("missing path of a target checkout")?;
-            trees.push(PathBuf::from(path));
-        }
-    }
-    Ok(trees)
+    Ok(list_worktrees(root, &[])?
+        .into_iter()
+        .filter(|entry| entry.branch_name() == Some(target))
+        .map(|entry| entry.path)
+        .collect())
 }
 
 // A two-tree read-tree can overwrite ignored files. Check the exact added
@@ -334,9 +324,8 @@ fn protect_untracked(root: &Path, old: &str, new: &str) -> Result<()> {
         new,
         "--",
     ];
-    let out = git_output(Some(root), &args)?;
-    checked_git_output(&out, &args)?;
-    for name in std::str::from_utf8(&out.stdout)?.split_terminator('\0') {
+    let added = git_bytes(Some(root), &args)?;
+    for name in std::str::from_utf8(&added)?.split_terminator('\0') {
         let mut prefix = PathBuf::new();
         for part in Path::new(name).components() {
             prefix.push(part);
@@ -437,7 +426,9 @@ fn land_refs(
     )
 }
 
-fn is_object_id(oid: &str) -> bool {
+/// Returns `true` for the full ID of an object. Everything else that Git takes for a revision can name
+/// another one tomorrow.
+pub fn is_object_id(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -517,19 +508,12 @@ fn materialize(tree: &Path, target: &str, base: &str, candidate: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::write_text_file;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::git::{in_temp_dir, write_text_file};
 
     // @spec WCTL-INT-003
     #[test]
     fn protects_checkout_through_hook_rejection_and_interrupted_publication() -> Result<()> {
-        let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("workctl-receiver-{}-{nonce}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let result = receiver_fixture(&root);
-        std::fs::remove_dir_all(&root)?;
-        result
+        in_temp_dir("receiver", receiver_fixture)
     }
 
     fn receiver_fixture(root: &Path) -> Result<()> {

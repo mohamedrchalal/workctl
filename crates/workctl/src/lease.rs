@@ -536,41 +536,16 @@ pub fn print_outcome(kind: &str, verb: &str, outcome: &ClaimOutcome, json: bool)
 mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task, fetch_task, init_schema};
-    use crate::git::{run_git, write_text_file};
+    use crate::git::{in_temp_dir, make_repo, write_text_file};
 
     // @spec WCTL-REC-003, WCTL-REC-005
     #[test]
     fn a_change_between_inspection_and_commit_is_caught_inside_the_transaction() -> Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("workctl-lease-{}-{stamp}", std::process::id()));
-        let result = change_during_transfer(&base);
-        fs::remove_dir_all(&base)?;
-        result
+        in_temp_dir("lease", change_during_transfer)
     }
 
     fn change_during_transfer(base: &Path) -> Result<()> {
-        let repo = base.join("repo");
-        write_text_file(&repo.join("a.txt"), "base")?;
-        for args in [
-            &["init", "-q", "-b", "main"][..],
-            &["add", "."],
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "base",
-            ],
-        ] {
-            run_git(Some(&repo), args)?;
-        }
+        let repo = make_repo(base)?;
         let mut conn = Connection::open_in_memory()?;
         init_schema(&conn)?;
         add_task(

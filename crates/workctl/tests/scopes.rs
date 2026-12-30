@@ -6,33 +6,25 @@ mod command;
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/repository.rs"]
+mod repository;
+#[path = "support/review.rs"]
+mod review;
+#[path = "support/runner.rs"]
+mod runner;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
+use folder::Folder;
+use runner::{ok, run};
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
-
-fn run(dir: &Path, program: &str, args: &[&str]) -> Result<Output> {
-    command::at(Some(dir), program)
-        .args(args)
-        .output()
-        .with_context(|| format!("launch {program} {args:?}"))
-}
-
-fn ok(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
-    let out = run(dir, program, args)?;
-    ensure!(
-        out.status.success(),
-        "{program} {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?)
-}
 
 /// Runs workctl, requires it to fail and returns its message.
 fn refused(dir: &Path, args: &[&str]) -> Result<String> {
@@ -42,13 +34,7 @@ fn refused(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 struct Fixture {
-    root: PathBuf,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _cleanup = fs::remove_dir_all(&self.root);
-    }
+    root: Folder,
 }
 
 impl Fixture {
@@ -57,15 +43,7 @@ impl Fixture {
             root: folder::create("workctl-scopes")?,
         };
         let repo = fixture.repo();
-        fs::create_dir(&repo)?;
-        ok(&repo, "git", &["init", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Scope test"),
-            ("user.email", "scope-tests@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            ok(&repo, "git", &["config", "--local", key, value])?;
-        }
+        repository::create(&repo, "main", "")?;
         fs::write(repo.join("base.txt"), "base\n")?;
         ok(&repo, "git", &["add", "."])?;
         ok(&repo, "git", &["commit", "-m", "base"])?;

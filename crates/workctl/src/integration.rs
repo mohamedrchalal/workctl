@@ -1,6 +1,5 @@
 //! Fenced integration reviews pin a task submission, its candidate and the local target revision.
 
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
@@ -22,7 +21,7 @@ use crate::integration_git::{
 use crate::integration_identity::{ReviewArg, belongs_to, issue};
 use crate::integration_scope::{Accepted, Change, Landed, Landing, read_reason};
 use crate::output::say;
-use crate::rules::{self, Rules, Target};
+use crate::rules::{self, Rules};
 use crate::trust;
 
 /// Columns that reviews of older versions lack.
@@ -55,6 +54,19 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
         );"
     )?;
     add_missing_columns(conn, "integration_leases", &LATER_COLUMNS)
+}
+
+/// Returns `true` for the phases in which a review can still be used, until it expires.
+#[must_use]
+pub fn is_open(phase: &str) -> bool {
+    matches!(phase, "claimed" | "checking" | "verified")
+}
+
+/// Returns `true` for the phases of a review that has ended. There are no others than these and
+/// those of [`is_open`], so any other word in the ledger is damage.
+#[must_use]
+pub fn is_closed(phase: &str) -> bool {
+    matches!(phase, "released" | "published")
 }
 
 /// The caller of a command that acts on a claimed review.
@@ -156,11 +168,7 @@ impl Plan {
         lease: &Lease,
         reason: Option<&str>,
     ) -> Result<Self> {
-        let target = Target {
-            branch: lease.target.clone(),
-            recorded: true,
-        };
-        let rules = rules::at_commit(root, target, lease.base.clone())?;
+        let rules = rules::on_target(root, &lease.target, &lease.base)?;
         let accepted =
             Change::between(root, &rules, &lease.base, &lease.candidate)?.judge(task, reason)?;
         trust::require(conn, &rules)?;
@@ -253,11 +261,11 @@ impl Lease {
     }
 
     fn closed(&self) -> bool {
-        matches!(self.phase.as_str(), "released" | "published")
+        !is_open(&self.phase)
     }
 
     fn live(&self, now: i64) -> bool {
-        self.expires_at > now && matches!(self.phase.as_str(), "claimed" | "checking" | "verified")
+        self.expires_at > now && !self.closed()
     }
 
     fn matches_task(&self, task: &TaskRecord) -> bool {
@@ -268,17 +276,22 @@ impl Lease {
         self.phase == "checking" && self.fence == prior.fence && self.attempt == prior.attempt
     }
 
-    /// Says whether the review can still be used. Besides `live`, every answer is a reason why not.
-    fn availability(&self, task_state: &str, task_fence: i64, now: i64) -> &'static str {
+    /// Says why nobody works on the review any more, or nothing if somebody may. A review that
+    /// expired, or whose task was reopened or submitted again, keeps its phase.
+    fn ended(&self, task_state: &str, task_fence: i64, now: i64) -> Option<&'static str> {
         if self.closed() {
-            return "closed";
+            Some("closed")
+        } else if task_state != "in_review" || task_fence != self.task_fence {
+            Some("stale")
+        } else if self.expires_at <= now {
+            Some("expired")
+        } else {
+            None
         }
-        if task_state != "in_review" || task_fence != self.task_fence {
-            return "stale";
-        }
-        if self.expires_at <= now {
-            return "expired";
-        }
+    }
+
+    /// Says whether the branch still is what a review that has not ended is about.
+    fn source_state(&self) -> &'static str {
         match branch_tip(&self.branch) {
             Ok(oid) if oid == self.source => "live",
             Ok(_) => "stale",
@@ -934,7 +947,7 @@ pub fn mark_done(conn: &mut Connection, id: &str) -> Result<Option<String>> {
         "submission or {target} changed during mark-done"
     );
     tx.commit()?;
-    Ok(landed.message())
+    Ok(landed.message(&task))
 }
 
 /// Builds the query for [`status`]. An older ledger has no table of reviews or lacks some of its
@@ -948,40 +961,41 @@ fn status_query(conn: &Connection) -> Result<String> {
     let reviews = if table_exists(conn, "integration_leases")? {
         "integration_leases"
     } else {
-        "(SELECT NULL AS task_id, NULL AS phase, NULL AS task_fence, NULL AS expires_at)"
+        "(SELECT NULL AS task_id, NULL AS expires_at)"
     };
-    // First what somebody works on, then what waits for a reviewer, then what is over. A review that
-    // expired, or whose task was reopened or submitted again, keeps its phase, but nobody works on it.
     Ok(format!(
         "SELECT t.id AS id,t.state AS task_state,t.fence_token AS current_fence,l.*{absent},
-            strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch') AS ends,
-            ifnull(l.phase IN ('claimed','checking','verified') AND t.state='in_review'
-                AND l.task_fence=t.fence_token AND l.expires_at>?2,0) AS open
+            strftime('%Y-%m-%dT%H:%M:%SZ',l.expires_at,'unixepoch') AS ends
         FROM tasks t LEFT JOIN {reviews} l ON l.task_id=t.id
         WHERE (t.state='in_review' OR l.task_id IS NOT NULL) AND t.id=ifnull(?1,t.id)
-        ORDER BY CASE WHEN open THEN 0 WHEN t.state='in_review' THEN 1 ELSE 2 END, t.id"
+        ORDER BY t.id"
     ))
 }
 
-/// Lists all reviews, or only the one of `id`, one per line.
+/// Lists all reviews, or only the one of `id`, one per line. First comes what somebody works on,
+/// then what waits for a reviewer, then what is over.
 // @spec WCTL-INT-001, WCTL-INT-010, WCTL-VER-003
 pub fn status(conn: &Connection, id: Option<&str>) -> Result<String> {
-    let mut result = String::new();
+    let mut lines = Vec::new();
     let now = now_epoch_secs()?;
     let mut stmt = conn.prepare(&status_query(conn)?)?;
-    let mut rows = stmt.query(params![id, now])?;
+    let mut rows = stmt.query([id])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get("id")?;
         let task_state: String = row.get("task_state")?;
+        let waiting = if task_state == "in_review" { 1 } else { 2 };
         if row.get::<_, Option<String>>("task_id")?.is_none() {
-            writeln!(result, "{id} | task={task_state} | phase=unclaimed")?;
+            lines.push((
+                waiting,
+                format!("{id} | task={task_state} | phase=unclaimed\n"),
+            ));
             continue;
         }
         let lease = Lease::read(row)?;
-        let availability = lease.availability(&task_state, row.get("current_fence")?, now);
-        writeln!(
-            result,
-            "{id} | task={task_state} | phase={} | lease={availability} | agent={} | fence={} | task_fence={} | branch={} | source={} | base={} | candidate={} | expires_at={} | self_review={} | {}",
+        let ended = lease.ended(&task_state, row.get("current_fence")?, now);
+        let availability = ended.unwrap_or_else(|| lease.source_state());
+        let line = format!(
+            "{id} | task={task_state} | phase={} | lease={availability} | agent={} | fence={} | task_fence={} | branch={} | source={} | base={} | candidate={} | expires_at={} | self_review={} | {}\n",
             lease.phase,
             lease.agent,
             lease.fence,
@@ -998,13 +1012,16 @@ pub fn status(conn: &Connection, id: Option<&str>) -> Result<String> {
             },
             describe_end(
                 row.get::<_, Option<String>>("ends")?.as_deref(),
-                row.get("open")?,
+                ended.is_none(),
                 lease.expires_at.saturating_sub(now)
             )
-        )?;
+        );
+        lines.push((ended.map_or(0, |_| waiting), line));
     }
-    if !result.is_empty() {
-        return Ok(result);
+    if !lines.is_empty() {
+        // The query sorts by task, and this keeps that order among equals.
+        lines.sort_by_key(|(rank, _)| *rank);
+        return Ok(lines.into_iter().map(|(_, line)| line).collect());
     }
     let Some(id) = id else {
         return Ok("No integration reviews.\n".to_owned());
@@ -1027,33 +1044,6 @@ fn describe_end(ends: Option<&str>, open: bool, remaining: i64) -> String {
     } else {
         format!("ended={ends}")
     }
-}
-
-/// Returns tasks that currently have an open integration lease (`claimed`, `checking`, or `verified`).
-// @spec WCTL-GC-002
-pub fn open_leases_by_task(conn: &Connection) -> Result<BTreeMap<String, (String, String)>> {
-    if !table_exists(conn, "integration_leases")? {
-        return Ok(BTreeMap::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT task_id, agent, phase
-         FROM integration_leases
-         WHERE phase IN ('claimed', 'checking', 'verified')
-         ORDER BY task_id ASC",
-    )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    let mut active = BTreeMap::new();
-    for row in rows {
-        let (task_id, agent, phase) = row?;
-        active.insert(task_id, (agent, phase));
-    }
-    Ok(active)
 }
 
 #[cfg(test)]
@@ -1176,6 +1166,48 @@ mod tests {
         let current = submission(&tx, "T-A")?;
         assert_eq!(grant(&tx, &current, pins("a"), "bob", 8)?.0.fence, 2);
         tx.commit()?;
+        Ok(())
+    }
+
+    /// First what somebody works on, then what waits for a reviewer, then what is over.
+    // @spec WCTL-INT-010
+    #[test]
+    fn the_status_lists_live_reviews_first_and_ended_ones_last() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        crate::db::init_schema(&conn)?;
+        init_schema(&conn)?;
+        let future = i64::MAX;
+        for (id, state, fence, review) in [
+            ("T-1", "ready", 1, Some(("released", 1))),
+            ("T-2", "in_review", 1, None),
+            ("T-3", "in_review", 1, Some(("verified", future))),
+            ("T-4", "in_review", 1, Some(("claimed", 1))),
+            ("T-5", "in_review", 2, Some(("claimed", future))),
+            ("T-6", "done", 1, Some(("published", 1))),
+            ("T-7", "in_review", 1, Some(("checking", future))),
+            ("T-8", "ready", 1, Some(("claimed", future))),
+            ("T-9", "in_review", 1, Some(("released", 1))),
+        ] {
+            conn.execute(
+                "INSERT INTO tasks (id,segment,title,state,scope_paths,depends_on,fence_token,created_at,updated_at)
+                 VALUES (?1,'s','t',?2,'[]','[]',?3,1,1)",
+                params![id, state, fence],
+            )?;
+            if let Some((phase, expires_at)) = review {
+                conn.execute(
+                    "INSERT INTO integration_leases (task_id,agent,fence,task_fence,source_branch,
+                        source_oid,base_oid,candidate_oid,expires_at,phase,attempt)
+                     VALUES (?1,'rita',1,1,'task/none','s','b','c',?2,?3,0)",
+                    params![id, expires_at, phase],
+                )?;
+            }
+        }
+        let shown = status(&conn, None)?;
+        let order: Vec<&str> = shown.lines().filter_map(|line| line.get(..3)).collect();
+        let expected = [
+            "T-3", "T-7", "T-2", "T-4", "T-5", "T-9", "T-1", "T-6", "T-8",
+        ];
+        assert_eq!(order, expected, "{shown}");
         Ok(())
     }
 

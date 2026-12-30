@@ -2,13 +2,17 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/dashboard.rs"]
+mod dashboard;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
+#[path = "support/running.rs"]
+mod running;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Output, Stdio};
 use std::sync::Barrier;
 use std::time::{Duration, SystemTime};
@@ -17,6 +21,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use serde_json::Value;
+
+use dashboard::Dashboard;
+use folder::Folder;
 
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const IDENTITY: &str = "f1-00000000000000000000000000000000";
@@ -95,14 +102,8 @@ const COMMANDS: &[&[&str]] = &[
 ];
 
 struct Bench {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 impl Bench {
@@ -112,23 +113,12 @@ impl Bench {
             repo: root.join("project"),
             root,
         };
-        fs::create_dir(&bench.repo)?;
-        bench.git(&["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Ledger test"),
-            ("user.email", "ledger@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            bench.git(&["config", "--local", key, value])?;
-        }
-        bench.git(&["commit", "-q", "--allow-empty", "-m", "base"])?;
+        repository::create(&bench.repo, "main", "")?;
+        repository::git(
+            &bench.repo,
+            &["commit", "-q", "--allow-empty", "-m", "base"],
+        )?;
         Ok(bench)
-    }
-
-    fn git(&self, args: &[&str]) -> Result<()> {
-        let out = command::at(Some(&self.repo), "git").args(args).output()?;
-        ensure!(out.status.success(), "git {args:?}: {out:?}");
-        Ok(())
     }
 
     fn run(&self, args: &[&str]) -> Result<Output> {
@@ -527,53 +517,19 @@ fn the_journal_mode_of_a_newer_ledger_is_not_changed() -> Result<()> {
     Ok(())
 }
 
-/// Stops the dashboard when a test ends.
-struct Server(std::process::Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Returns everything that the dashboard sends: the status line, the headers and the body.
-fn reply(address: &str, path: &str) -> Result<String> {
-    let mut stream = TcpStream::connect(address)?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    Ok(reply)
-}
-
-fn start_dashboard(repo: &Path) -> Result<(Server, String)> {
-    let mut server = Server(
-        command::at(Some(repo), WORKCTL)
-            .args(["dashboard", "--bind", "127.0.0.1:0"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?,
-    );
-    let mut line = String::new();
-    BufReader::new(server.0.stdout.take().context("stdout")?).read_line(&mut line)?;
-    let address = line.trim().rsplit('/').next().context("address")?;
-    Ok((server, address.to_owned()))
-}
-
 // @spec WCTL-VER-002, WCTL-DASH-002
 #[test]
 fn a_running_dashboard_stops_reading_a_ledger_that_was_upgraded() -> Result<()> {
     let bench = Bench::new()?;
     bench.ok(&["init"])?;
-    let (_server, address) = start_dashboard(&bench.repo)?;
-    ensure!(reply(&address, "/api/state")?.starts_with("HTTP/1.1 200"));
+    let mut workctl = command::at(Some(&bench.repo), WORKCTL);
+    workctl.stderr(Stdio::null());
+    let dashboard = Dashboard::start(workctl)?;
+    ensure!(dashboard.reply("/api/state")?.starts_with("HTTP/1.1 200"));
     bench.db()?.pragma_update(None, "user_version", 2)?;
     let before = bench.bytes()?;
     for path in ["/api/state", "/api/tasks/T-1"] {
-        let reply = reply(&address, path)?;
+        let reply = dashboard.reply(path)?;
         ensure!(reply.starts_with("HTTP/1.1 503"), "{reply}");
         for part in ["format 2", "format 1", "`workctl update`"] {
             ensure!(reply.contains(part), "{reply}");

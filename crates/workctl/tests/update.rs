@@ -3,14 +3,20 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/running.rs"]
+mod running;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(debug_assertions)]
 use std::time::Instant;
 use std::time::{Duration, SystemTime};
@@ -22,32 +28,23 @@ use minisign::KeyPair;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use folder::Folder;
+use running::Running;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 /// A release build with the owner's key installs nothing that a test can make.
 const CAN_INSTALL: bool = cfg!(debug_assertions) || include_str!("../release-key.pub").is_empty();
 
+/// What `rustc` made of each program, or nothing yet. Many tests publish the same ones. They share
+/// the bytes and no file, because Windows does not delete a file that another test is running.
+static COMPILED: Mutex<BTreeMap<String, Arc<Mutex<Vec<u8>>>>> = Mutex::new(BTreeMap::new());
+
 struct Shelf {
-    root: PathBuf,
+    root: Folder,
     /// Signs what is published from now on, and is the key that the copies trust.
     key: Option<KeyPair>,
-}
-
-/// Stops a program that a test started, whatever happens.
-struct Running(Child);
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-impl Drop for Shelf {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 /// A version that automatic updates may install.
@@ -78,7 +75,9 @@ impl Shelf {
         // The path becomes part of a URL, so it has no spaces.
         let root = folder::create("workctl-update")?;
         let shelf = Self { root, key: None };
-        shelf.reset()?;
+        fs::create_dir(shelf.root.join("bin"))?;
+        program::copy(WORKCTL.as_ref(), &shelf.bin("workctl"))?;
+        shelf.set(&json!({}))?;
         Ok(shelf)
     }
 
@@ -92,14 +91,19 @@ impl Shelf {
         Ok(shelf)
     }
 
-    /// Makes the install directory as it is after the first installation.
+    /// Makes the install directory as it is after the first installation, once more.
+    ///
+    /// With a link to one copy for each shelf, because Windows scans every new copy for viruses when
+    /// it starts, which is most of the time that such a test takes. An update never writes into an
+    /// existing binary.
     fn reset(&self) -> Result<()> {
-        let bin = self.root.join("bin");
-        if bin.exists() {
-            fs::remove_dir_all(&bin)?;
+        let original = self.root.join("installed");
+        if !original.exists() {
+            program::copy(WORKCTL.as_ref(), &original)?;
         }
-        fs::create_dir(&bin)?;
-        program::copy(WORKCTL.as_ref(), &self.bin("workctl"))?;
+        fs::remove_dir_all(self.root.join("bin"))?;
+        fs::create_dir(self.root.join("bin"))?;
+        fs::hard_link(&original, self.bin("workctl"))?;
         self.set(&json!({}))
     }
 
@@ -125,9 +129,25 @@ impl Shelf {
         self.compile("println!(\"workctl 0.0.1\");", to)
     }
 
-    /// Compiles a program from the body of its `main`.
+    /// Puts a program in place, made from the body of its `main`.
     fn compile(&self, body: &str, to: &Path) -> Result<()> {
-        // Not beside the target: Windows compilers put a file for debuggers there too.
+        let known = Arc::clone(
+            COMPILED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(body.to_owned())
+                .or_default(),
+        );
+        // Whoever needs the same program waits here for the compiler.
+        let mut program = known.lock().unwrap_or_else(PoisonError::into_inner);
+        if program.is_empty() {
+            *program = self.build(body)?;
+        }
+        executable::write(to, &*program)
+    }
+
+    fn build(&self, body: &str) -> Result<Vec<u8>> {
+        // Windows compilers put a file for debuggers beside the program.
         let source = self.root.join("program.rs");
         let built = self.root.join(format!("program{EXE}"));
         fs::write(&source, format!("fn main() {{ {body} }}"))?;
@@ -140,7 +160,7 @@ impl Shelf {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        program::copy(&built, to)
+        Ok(fs::read(built)?)
     }
 
     /// Publishes a small program that calls itself `named` as release `version`, the latest one.
@@ -191,7 +211,7 @@ impl Shelf {
             .env("WORKCTL_RELEASE_URL", url)
             // Whatever key this was built with. Only debug builds listen to it.
             .env("WORKCTL_FIXTURE_RELEASE_KEY", key.unwrap_or_default())
-            .env("GIT_CEILING_DIRECTORIES", &self.root);
+            .env("GIT_CEILING_DIRECTORIES", &*self.root);
         command
     }
 
@@ -719,20 +739,14 @@ fn after_each_stop(
     seconds: &[&str],
     mut test: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let (installed, before) = (shelf.root.join("installed"), shelf.root.join("before"));
+    let before = shelf.root.join("before");
     if !before.exists() {
-        program::copy(WORKCTL.as_ref(), &installed)?;
         shelf.older(&before)?;
     }
     for point in STOPS {
         for second in seconds {
-            // Links, because Windows scans every new copy for viruses when it starts, which is most
-            // of the time that this takes. An update never writes into an existing binary.
-            fs::remove_dir_all(shelf.root.join("bin"))?;
-            fs::create_dir(shelf.root.join("bin"))?;
-            fs::hard_link(&installed, shelf.bin("workctl"))?;
+            shelf.reset()?;
             fs::hard_link(&before, shelf.bin("workctl-previous"))?;
-            shelf.set(&json!({}))?;
             ensure!(shelf.crash("workctl", args, point)?, "{point}");
             test(second).with_context(|| format!("{args:?}, {point}, then {second}"))?;
             shelf.holds(&["update.json", "update.lock", "workctl", "workctl-previous"])?;

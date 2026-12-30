@@ -4,10 +4,14 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/identity.rs"]
 mod identity;
+#[path = "support/link.rs"]
+mod link;
 #[path = "support/program.rs"]
 mod program;
 #[path = "support/resolved.rs"]
@@ -21,20 +25,16 @@ use std::process::{Command, Output};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 
+use folder::Folder;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const EXE: &str = std::env::consts::EXE_SUFFIX;
 const PERSON: Option<&str> = None;
 
 /// A repository with one task, `APP-1`, whose scope is `a/**`.
 struct Shop {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Shop {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
 }
 
 fn shown(out: &Output) -> String {
@@ -69,7 +69,7 @@ impl Shop {
         fs::create_dir(&shop.repo)?;
         fs::write(
             shop.root.join("gitconfig"),
-            "[user]\n\tname = Hook test\n\temail = hook@example.invalid\n",
+            "[user]\n\tname = Hook test\n\temail = hook@example.invalid\n[maintenance]\n\tauto = false\n",
         )?;
         shop.git(&["init", "-q", "-b", "main"])?;
         fs::create_dir(shop.repo.join("a"))?;
@@ -104,7 +104,7 @@ impl Shop {
         command
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CEILING_DIRECTORIES", &self.root)
+            .env("GIT_CEILING_DIRECTORIES", &*self.root)
             .env("GIT_EDITOR", "true")
             .env("PATH", plain_path()?);
         Ok(command)
@@ -211,23 +211,6 @@ impl Shop {
     fn stage(&self, dir: &Path, name: &str, text: &str) -> Result<()> {
         fs::write(dir.join(name), text)?;
         self.git_in(dir, &["add", name])?;
-        Ok(())
-    }
-
-    /// Writes a hook of somebody else, one that Git runs.
-    fn own_hook(path: &Path, text: &str) -> Result<()> {
-        if let Some(folder) = path.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        let draft = path.with_extension("draft");
-        fs::write(&draft, text)?;
-        program::copy(&draft, path)?;
-        fs::remove_file(&draft)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
-        }
         Ok(())
     }
 }
@@ -639,6 +622,49 @@ fn an_integrator_can_commit_a_candidate_before_and_during_the_review() -> Result
         ensure!(expired == 1);
         shop.stage(&tree, "a/x.txt", "after the review\n")?;
         shop.passes(&tree, PERSON, &[])?;
+    }
+    Ok(())
+}
+
+/// The review of `APP-1` can still be a live one. workctl writes no such phase itself,
+/// so only damage explains it.
+// @spec WCTL-READY-003, WCTL-INT-008
+#[test]
+fn a_review_with_a_damaged_phase_still_keeps_everybody_else_out() -> Result<()> {
+    let (shop, tree, _) = Shop::submitted()?;
+    let add = ["add", "APP-2", "--segment", "a", "--title", "T"];
+    shop.ok(&[&add[..], &["--scope", "a/x.txt"]].concat())?;
+    shop.git_in(&tree, &["switch", "-q", "--detach"])?;
+    shop.merge_by_hand(&tree, "main")?;
+    shop.passes(&tree, PERSON, &[])?;
+    let candidate = shop.head(&tree)?;
+    let claim = ["integrate", "claim", "APP-1", "--agent", "rita"];
+    shop.ok(&[&claim[..], &["--candidate", &candidate]].concat())?;
+    shop.stage(&tree, "a/x.txt", "by somebody else\n")?;
+
+    let ledger = shop.ledger()?;
+    ledger.pragma_update(None, "ignore_check_constraints", true)?;
+    let unclear = "not known whether the review of `APP-1` is still open";
+    for (phase, claim_says, commit_says) in [
+        ("phase", "scope conflict", "is being reviewed by `rita`"),
+        ("CAST(phase AS BLOB)", unclear, unclear),
+        ("'claiXed'", unclear, unclear),
+    ] {
+        let set = format!("UPDATE integration_leases SET phase = {phase}");
+        ledger.execute(&set, [])?;
+        let mut other = shop.command(&shop.repo, WORKCTL)?;
+        let out = other.args(["claim", "APP-2", "--agent", "bob"]).output()?;
+        let text = shown(&out);
+        ensure!(
+            !out.status.success() && text.contains(claim_says),
+            "{phase}: {text}"
+        );
+        let stored = "SELECT state, fence_token FROM tasks WHERE id = 'APP-2'";
+        let stored: (String, i64) =
+            ledger.query_row(stored, [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        ensure!(stored == ("ready".to_owned(), 0), "{phase}: {stored:?}");
+        ensure!(!shop.root.join("wt-app-2").exists(), "{phase}");
+        shop.refused(&tree, PERSON, &[], &["commit refused: ", commit_says])?;
     }
     Ok(())
 }
@@ -1088,17 +1114,14 @@ fn a_hook_of_an_earlier_version_is_updated_but_not_one_that_was_edited() -> Resu
     let shebang = lines.next().context("no first line")?;
     let marker = lines.next().context("no second line")?;
     let (words, _) = marker.rsplit_once(' ').context("no digest")?;
-    Shop::own_hook(
-        &shop.hook(),
-        &format!("{shebang}\n{words} {digest}\n{body}"),
-    )?;
+    executable::write(&shop.hook(), format!("{shebang}\n{words} {digest}\n{body}"))?;
     let shown = shop.ok(&["init", "--hook"])?;
     ensure!(shown.contains("Updated the commit hook"), "{shown}");
     ensure!(fs::read_to_string(shop.hook())? == current);
 
     let edited = current.replace("exec ", "echo checking\nexec ");
     ensure!(edited != current);
-    Shop::own_hook(&shop.hook(), &edited)?;
+    executable::write(&shop.hook(), &edited)?;
     let shown = shop.ok(&["init", "--hook"])?;
     ensure!(shown.contains("already calls workctl"), "{shown}");
     ensure!(fs::read_to_string(shop.hook())? == edited);
@@ -1111,16 +1134,16 @@ fn a_hook_of_an_earlier_version_is_updated_but_not_one_that_was_edited() -> Resu
 fn a_hook_of_somebody_else_stays_and_works_with_the_line_to_add() -> Result<()> {
     let shop = Shop::bare()?;
     let theirs = "#!/bin/sh\necho theirs\nexit 0\n";
-    Shop::own_hook(&shop.hook(), theirs)?;
+    executable::write(&shop.hook(), theirs)?;
     let shown = shop.ok(&["init", "--hook"])?;
     ensure!(shown.contains("was not installed"), "{shown}");
     ensure!(fs::read_to_string(shop.hook())? == theirs);
     ensure!(shop.ok(&["init"])?.contains("Commits are not checked"));
 
     let line = line_to_add(&shown)?;
-    Shop::own_hook(
+    executable::write(
         &shop.hook(),
-        &theirs.replacen('\n', &format!("\n{line}\n"), 1),
+        theirs.replacen('\n', &format!("\n{line}\n"), 1),
     )?;
     ensure!(
         shop.ok(&["init", "--hook"])?
@@ -1134,7 +1157,7 @@ fn a_hook_of_somebody_else_stays_and_works_with_the_line_to_add() -> Result<()> 
 #[test]
 fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
     let shop = Shop::bare()?;
-    Shop::own_hook(&shop.hook(), "#!/bin/sh\n")?;
+    executable::write(&shop.hook(), "#!/bin/sh\n")?;
     let place = shop.root.join("ada's copy");
     fs::create_dir(&place)?;
     let own = place.join(format!("workctl{EXE}"));
@@ -1142,7 +1165,7 @@ fn the_line_to_add_uses_the_copy_on_path_if_its_own_is_gone() -> Result<()> {
     let shown = shop.ok_with(&own.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
     // The hook of somebody else may go on after the line.
     let hook = format!("#!/bin/sh\n{}\necho went on\n", line_to_add(&shown)?);
-    Shop::own_hook(&shop.hook(), &hook)?;
+    executable::write(&shop.hook(), &hook)?;
     check_that_it_runs(&shop)?;
 
     let on_path = shop.root.join("tools");
@@ -1201,21 +1224,6 @@ fn check_that_it_runs(shop: &Shop) -> Result<()> {
     Ok(())
 }
 
-/// Makes `link` lead to a folder. Windows allows everybody to create junctions, but not links.
-fn link_folder(link: &Path, target: &Path) -> Result<()> {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, link)?;
-    #[cfg(windows)]
-    {
-        let out = command::at(None, "cmd.exe")
-            .args(["/d", "/c", "mklink", "/J"])
-            .args([link, target])
-            .output()?;
-        ensure!(out.status.success(), "{}", shown(&out));
-    }
-    Ok(())
-}
-
 // @spec WCTL-HOOK-001
 #[test]
 fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
@@ -1223,7 +1231,7 @@ fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
     let hooks = shop.repo.join(".git/hooks");
     let shared = shop.root.join("shared hooks");
     fs::rename(&hooks, &shared)?;
-    link_folder(&hooks, &shared)?;
+    link::folder(&shared, &hooks)?;
     let count = || -> Result<usize> { Ok(fs::read_dir(&shared)?.count()) };
     let before = count()?;
     let shown = shop.ok(&["init", "--hook"])?;
@@ -1236,7 +1244,7 @@ fn a_linked_hook_folder_is_not_written_to() -> Result<()> {
     other.ok(&["init", "--hook"])?;
     let text = fs::read_to_string(other.hook())?;
     let hook = shared.join("pre-commit");
-    Shop::own_hook(&hook, &text)?;
+    executable::write(&hook, &text)?;
     let program = shop.root.join(format!("another{EXE}"));
     copy_workctl(&program)?;
     let shown = shop.ok_with(&program.to_string_lossy(), &shop.repo, &["init", "--hook"])?;
@@ -1296,7 +1304,7 @@ fn a_hook_folder_that_others_share_is_not_written_to() -> Result<()> {
     ensure!(shown.contains("It needs workctl on PATH"), "{shown}");
     let line = line_to_add(&shown)?;
     let hook = shared.join("pre-commit");
-    Shop::own_hook(&hook, &format!("#!/bin/sh\n{line}\necho shared\n"))?;
+    executable::write(&hook, format!("#!/bin/sh\n{line}\necho shared\n"))?;
     ensure!(!shop.ok(&["init"])?.contains("not checked"));
 
     // People without workctl can commit, but nobody can in a task's checkout.

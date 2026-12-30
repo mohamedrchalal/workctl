@@ -5,6 +5,8 @@
 mod command;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/review.rs"]
 mod review;
 
@@ -16,29 +18,16 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
+use folder::Folder;
+use repository::git;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const CONFIG: &str = "schema_version = 1\nprofile = \"generic\"\nchecks = [[\"git\", \"config\", \"ran.check\", \"yes\"]]\n";
 
 /// A disposable repository with one configured check and one task.
 struct Bench {
-    root: PathBuf,
     repo: PathBuf,
-}
-
-impl Drop for Bench {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
+    _folder: Folder,
 }
 
 fn run(dir: &Path, claim: Option<&str>, args: &[&str]) -> Result<Output> {
@@ -74,22 +63,13 @@ fn refused(dir: &Path, claim: Option<&str>, args: &[&str], part: &str) -> Result
 
 impl Bench {
     fn new() -> Result<Self> {
-        let root = folder::create("workctl smoke")?;
+        let folder = folder::create("workctl smoke")?;
         let bench = Self {
-            repo: root.join("repo"),
-            root,
+            repo: folder.join("repo"),
+            _folder: folder,
         };
         let repo = &bench.repo;
-        fs::create_dir(repo)?;
-        git(repo, &["init", "-q", "-b", "main"])?;
-        for (key, value) in [
-            ("user.name", "Smoke test"),
-            ("user.email", "smoke@example.invalid"),
-            ("commit.gpgsign", "false"),
-            ("core.autocrlf", "false"),
-        ] {
-            git(repo, &["config", "--local", key, value])?;
-        }
+        repository::create(repo, "main", "[core]\nautocrlf = false\n")?;
         fs::write(repo.join(".gitignore"), ".worktree-lease.json\n")?;
         fs::write(repo.join("app.txt"), "one\n")?;
         fs::write(repo.join("workctl.toml"), CONFIG)?;

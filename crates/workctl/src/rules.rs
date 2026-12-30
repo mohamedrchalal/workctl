@@ -5,6 +5,7 @@
 //! none of them can supply a rule. The operator's choice of target lives in the local ledger.
 
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -12,14 +13,22 @@ use serde_json::{Value, json};
 
 use crate::config::{CONFIG_FILE, Config, DEFAULT_TARGET, check_branch_name, show_command};
 use crate::db::{begin, now_epoch_secs, open_db_readonly, table_exists};
-use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
-use crate::integration_git::pending_publication;
+use crate::git::{find_revision, git_bytes, git_common_dir, repo_root, run_git};
+use crate::integration_git::{is_object_id, pending_publication};
 use crate::lease::LeaseLock;
 use crate::output::{self, complain, say};
 use crate::readiness::load_open_integration_leases;
 use crate::trust;
 
 const TARGET_KEY: &str = "target_branch";
+
+/// Object ID and content of the file in one commit, or `None` if the commit has no such file.
+type CommittedFile = Option<(String, Vec<u8>)>;
+
+/// The commit that was read last, and its file. A command needs the rules of one commit several times.
+/// The key is an object ID, so what it names cannot change. Which commit the target branch is at is
+/// never kept: somebody can publish while a command runs, and the dashboard runs for days.
+static LAST_READ: Mutex<Option<(String, CommittedFile)>> = Mutex::new(None);
 
 #[derive(Debug, clap::Args)]
 pub struct ConfigArgs {
@@ -130,20 +139,22 @@ pub fn target_tip(cwd: &Path, target: &Target) -> Result<Option<String>> {
 }
 
 fn branch_tip(cwd: &Path, branch: &str) -> Result<Option<String>> {
-    let revision = format!("refs/heads/{branch}^{{commit}}");
-    let args = ["rev-parse", "--verify", "--quiet", &revision];
-    let output = git_output(Some(cwd), &args)?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    checked_git_output(&output, &args).map(Some)
+    find_revision(cwd, &format!("refs/heads/{branch}^{{commit}}"))
 }
 
 /// Loads the configuration in force.
 // @spec WCTL-CFG-001, WCTL-CFG-003
 pub fn load(conn: Option<&Connection>, cwd: &Path) -> Result<Rules> {
     let target = target(conn)?;
-    let Some(commit) = target_tip(cwd, &target)? else {
+    let tip = target_tip(cwd, &target)?;
+    at_tip(cwd, target, tip)
+}
+
+/// Loads the configuration in force for a caller that has just looked up the tip with
+/// [`target_tip`].
+// @spec WCTL-CFG-001, WCTL-CFG-003
+pub fn at_tip(cwd: &Path, target: Target, tip: Option<String>) -> Result<Rules> {
+    let Some(commit) = tip else {
         return Ok(Rules {
             target,
             commit: None,
@@ -185,6 +196,15 @@ pub fn at_commit(cwd: &Path, target: Target, commit: String) -> Result<Rules> {
     })
 }
 
+/// Loads the configuration of one commit on the branch that the operator chose as the target.
+pub fn on_target(cwd: &Path, branch: &str, commit: &str) -> Result<Rules> {
+    let target = Target {
+        branch: branch.to_owned(),
+        recorded: true,
+    };
+    at_commit(cwd, target, commit.to_owned())
+}
+
 /// Suggests a command that is safe to paste, whatever the file contained.
 fn init_command(branch: &str) -> String {
     let plain = show_command(&[branch.to_owned()]) == branch;
@@ -217,8 +237,36 @@ pub fn check_candidate_file(cwd: &Path, rules: &Rules, candidate: &str) -> Resul
     Ok(())
 }
 
-/// Reads the file from a commit, without filters, links or the working tree.
-fn read_committed(cwd: &Path, commit: &str) -> Result<Option<(String, Vec<u8>)>> {
+/// Reads the file from a commit, without filters, links or the working tree. Asks Git only for what
+/// [`LAST_READ`] does not have. A failure is not kept.
+// @spec WCTL-GIT-001
+fn read_committed(cwd: &Path, commit: &str) -> Result<CommittedFile> {
+    let last = LAST_READ.lock().ok().and_then(|last| last.clone());
+    let last_file = match last {
+        Some((known, file)) if known == commit => return Ok(file),
+        Some((_, file)) => file,
+        None => None,
+    };
+    let file = match find_committed(cwd, commit)? {
+        None => None,
+        Some(blob) => Some(match last_file {
+            Some(file) if file.0 == blob => file,
+            _ => {
+                let bytes = git_bytes(Some(cwd), &["cat-file", "blob", &blob])?;
+                (blob, bytes)
+            }
+        }),
+    };
+    if is_object_id(commit)
+        && let Ok(mut last) = LAST_READ.lock()
+    {
+        *last = Some((commit.to_owned(), file.clone()));
+    }
+    Ok(file)
+}
+
+/// Returns the object ID of the file in a commit, which must be a regular file.
+fn find_committed(cwd: &Path, commit: &str) -> Result<Option<String>> {
     let entry = run_git(
         Some(cwd),
         &["ls-tree", "-z", "--full-tree", commit, "--", CONFIG_FILE],
@@ -235,10 +283,7 @@ fn read_committed(cwd: &Path, commit: &str) -> Result<Option<(String, Vec<u8>)>>
         matches!(mode, "100644" | "100755"),
         "it is not a regular file"
     );
-    let args = ["cat-file", "blob", blob];
-    let output = git_output(Some(cwd), &args)?;
-    checked_git_output(&output, &args)?;
-    Ok(Some((blob.to_owned(), output.stdout)))
+    Ok(Some(blob.to_owned()))
 }
 
 /// Validates the copy in a working tree before it is committed. Returns `None` if there is none.
@@ -256,12 +301,15 @@ pub fn read_working_copy(root: &Path) -> Result<Option<Config>> {
         .map_err(|why| anyhow::anyhow!("`{CONFIG_FILE}` in this checkout: {why}"))
 }
 
+fn has_working_copy(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok()
+}
+
 /// Explains that a file in this checkout is ignored because the target has none.
 // @spec WCTL-CFG-008
 #[must_use]
 pub fn unlanded_note(rules: &Rules, root: &Path) -> Option<String> {
-    let present = std::fs::symlink_metadata(root.join(CONFIG_FILE)).is_ok();
-    (present && rules.blob.is_none()).then(|| {
+    (rules.blob.is_none() && has_working_copy(root)).then(|| {
         format!(
             "note: `{CONFIG_FILE}` in this checkout is not in effect; rules come from the tip of `{}`, which has no such file",
             rules.target.branch
@@ -282,11 +330,7 @@ pub fn set_target(
     let _lock = LeaseLock::acquire(common_dir)?;
     let commit = branch_tip(root, branch)?
         .with_context(|| format!("the local branch `{branch}` does not exist"))?;
-    let chosen = Target {
-        branch: branch.to_owned(),
-        recorded: true,
-    };
-    at_commit(root, chosen, commit)?;
+    on_target(root, branch, &commit)?;
     let tx = begin(conn)?;
     let current = target(Some(&tx))?;
     if current.branch != branch {
@@ -423,7 +467,9 @@ pub fn load_with_note(conn: Option<&Connection>, root: &Path) -> Result<Rules> {
 // @spec WCTL-CFG-008
 pub fn note_unlanded_file(conn: &Connection) -> Result<()> {
     let root = repo_root()?;
-    if let Ok(rules) = load(Some(conn), &root)
+    // Without a file there is nothing to point out, whatever the rules are.
+    if has_working_copy(&root)
+        && let Ok(rules) = load(Some(conn), &root)
         && let Some(note) = unlanded_note(&rules, &root)
     {
         complain!("{note}");
@@ -459,4 +505,66 @@ pub fn run(args: &ConfigArgs) -> Result<()> {
         output::report(&to_text(conn.as_ref(), &rules)?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::{in_temp_dir, make_repo, write_text_file};
+
+    fn land(repo: &Path, minutes: u32) -> Result<()> {
+        let text =
+            format!("schema_version = 1\nprofile = \"generic\"\nlease_minutes = {minutes}\n");
+        write_text_file(&repo.join(CONFIG_FILE), &text)?;
+        run_git(Some(repo), &["add", "."])?;
+        run_git(Some(repo), &["commit", "-qm", "rules"])?;
+        Ok(())
+    }
+
+    /// The commits stay the same, but the branch goes from one to another.
+    // @spec WCTL-CFG-003, WCTL-GIT-001
+    #[test]
+    fn one_process_follows_the_target_to_every_commit() -> Result<()> {
+        in_temp_dir("rules", |base| {
+            let repo = make_repo(base)?;
+            let minutes = || load(None, &repo).map(|rules| rules.config.lease_minutes);
+            let built_in = load(None, &repo)?;
+            assert_eq!(built_in.blob, None);
+            land(&repo, 41)?;
+            assert_eq!(minutes()?, 41);
+            assert_eq!(minutes()?, 41, "asked again");
+            land(&repo, 42)?;
+            assert_eq!(minutes()?, 42);
+            // The file stays the same, and the commit is another one.
+            run_git(Some(&repo), &["commit", "-qm", "x", "--allow-empty"])?;
+            assert_eq!(minutes()?, 42);
+            run_git(Some(&repo), &["reset", "-q", "--hard", "HEAD~2"])?;
+            assert_eq!(minutes()?, 41, "back to a commit from before");
+            run_git(Some(&repo), &["reset", "-q", "--hard", "HEAD~1"])?;
+            assert_eq!(load(None, &repo)?, built_in);
+            Ok(())
+        })
+    }
+
+    // @spec WCTL-CFG-002, WCTL-GIT-001
+    #[test]
+    fn a_file_that_could_not_be_read_is_read_again() -> Result<()> {
+        in_temp_dir("reread", |base| {
+            let repo = make_repo(base)?;
+            land(&repo, 43)?;
+            let blob = run_git(Some(&repo), &["rev-parse", "HEAD:workctl.toml"])?;
+            let (folder, name) = blob.split_at(2);
+            let object = repo.join(".git/objects").join(folder).join(name);
+            let aside = base.join("object");
+            std::fs::rename(&object, &aside)?;
+            assert!(load(None, &repo).is_err(), "Git found the object");
+            assert!(
+                load(None, &repo).is_err(),
+                "only the failure was there to keep"
+            );
+            std::fs::rename(&aside, &object)?;
+            assert_eq!(load(None, &repo)?.config.lease_minutes, 43);
+            Ok(())
+        })
+    }
 }

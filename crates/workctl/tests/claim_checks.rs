@@ -4,10 +4,14 @@
 
 #[path = "support/command.rs"]
 mod command;
+#[path = "support/executable.rs"]
+mod executable;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/program.rs"]
 mod program;
+#[path = "support/repository.rs"]
+mod repository;
 #[path = "support/resolved.rs"]
 mod resolved;
 #[path = "support/review.rs"]
@@ -21,6 +25,9 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
+use folder::Folder;
+use repository::git;
+
 const WORKCTL: &str = env!("CARGO_BIN_EXE_workctl");
 const NOW: i64 = 1_800_000_000;
 /// A moment when every lease granted at `NOW` has ended.
@@ -29,24 +36,8 @@ const FAULT_EXIT: i32 = 86;
 
 /// A disposable repository with one commit on `main` and an empty ledger.
 struct Desk {
-    root: PathBuf,
+    root: Folder,
     repo: PathBuf,
-}
-
-impl Drop for Desk {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = command::at(Some(dir), "git").args(args).output()?;
-    ensure!(
-        out.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(String::from_utf8(out.stdout)?.trim().to_owned())
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -69,15 +60,7 @@ impl Desk {
             repo: root.join("repo"),
             root,
         };
-        fs::create_dir(&desk.repo)?;
-        git(&desk.repo, &["init", "-q", "-b", branch])?;
-        for (key, value) in [
-            ("user.name", "Claim test"),
-            ("user.email", "claim@example.invalid"),
-            ("commit.gpgsign", "false"),
-        ] {
-            git(&desk.repo, &["config", "--local", key, value])?;
-        }
+        repository::create(&desk.repo, branch, "")?;
         fs::write(desk.repo.join("base.txt"), "base\n")?;
         git(&desk.repo, &["add", "."])?;
         git(&desk.repo, &["commit", "-qm", "base"])?;
@@ -154,16 +137,8 @@ impl Desk {
     /// locally, so one that the person running the tests has configured is not used.
     fn commit_on_checkout(&self, subject: &str) -> Result<()> {
         let hooks = self.root.join("fixture-hooks");
-        fs::create_dir(&hooks)?;
-        let draft = hooks.join("draft");
         let script = format!("#!/bin/sh\ngit commit -q --allow-empty -m '{subject}'\n");
-        fs::write(&draft, script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&draft, fs::Permissions::from_mode(0o755))?;
-        }
-        program::copy(&draft, &hooks.join("post-checkout"))?;
+        executable::write(&hooks.join("post-checkout"), &script)?;
         let place = hooks.to_string_lossy().into_owned();
         git(&self.repo, &["config", "--local", "core.hooksPath", &place])?;
         Ok(())
@@ -189,6 +164,14 @@ impl Desk {
             "--summary",
             "done",
         ])?;
+        Ok(())
+    }
+
+    /// Changes where the ledger says that the checkout of a finished task is.
+    fn record_place(&self, id: &str, path: &str) -> Result<()> {
+        let conn = Connection::open(self.repo.join(".git/workctl.db"))?;
+        let set = "UPDATE tasks SET worktree_path = ?2, state = 'done' WHERE id = ?1";
+        ensure!(conn.execute(set, [id, path])? == 1, "{id} is missing");
         Ok(())
     }
 
@@ -1353,16 +1336,17 @@ fn a_branch_that_git_cannot_read_is_not_blamed_on_the_checkout() -> Result<()> {
     Ok(())
 }
 
-/// Removes the folder once Git's own log says that it was asked for the worktrees, and had the time to
-/// fail.
+/// Removes the folder once Git's own log says that it was asked for the worktrees a second time, so
+/// the first try has failed. No fixed time would be long enough for that on a busy computer.
 fn remove_after_a_try(lock: &Path, trace: &Path) -> std::io::Result<()> {
     for _ in 0..500 {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        if fs::read_to_string(trace).is_ok_and(|log| log.contains("worktree list")) {
-            break;
+        let again =
+            fs::read_to_string(trace).is_ok_and(|log| log.matches("worktree list").count() > 1);
+        if again && fs::remove_dir(lock).is_ok() {
+            return Ok(());
         }
     }
-    std::thread::sleep(std::time::Duration::from_millis(60));
     fs::remove_dir(lock)
 }
 
@@ -1374,6 +1358,9 @@ fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
     let desk = Desk::new()?;
     desk.add("APP-1", "a/**", "")?;
     desk.add("APP-2", "b/**", "")?;
+    // An older version recorded this place. Only for such a path the hook needs the list.
+    desk.add("OLD-1", "c/**", "")?;
+    desk.record_place("OLD-1", "../wt-old-1")?;
     let place = desk.root.join("other").to_string_lossy().into_owned();
     git(&desk.repo, &["worktree", "add", "-q", "--detach", &place])?;
     let lock = desk.repo.join(".git/worktrees/other/locked");
@@ -1411,5 +1398,16 @@ fn a_lock_that_disappears_while_git_looks_stops_nobody() -> Result<()> {
     fs::create_dir(&lock)?;
     let shown = desk.ok(&["ready", "--all"])?;
     ensure!(shown.contains("worktrees cannot be read"), "{shown}");
+    let hook = ["verify-write", "--hook"];
+    let errors = refused(&desk.run(&hook)?)?;
+    ensure!(errors.contains("cannot tell whether"), "{errors}");
+
+    // The hook can judge a full path without the list, for this checkout and for another one.
+    let elsewhere = desk.root.join("wt-old-1").to_string_lossy().into_owned();
+    desk.record_place("OLD-1", &elsewhere)?;
+    ensure!(desk.ok(&hook)?.is_empty(), "the hook should say nothing");
+    desk.record_place("OLD-1", &desk.repo.to_string_lossy())?;
+    let errors = refused(&desk.run(&hook)?)?;
+    ensure!(errors.contains("the checkout of task `OLD-1`"), "{errors}");
     Ok(())
 }
