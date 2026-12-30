@@ -40,7 +40,7 @@ An upgrade is one transaction, and the number is set in the same one. The number
 
 A new ledger is an empty file at first. Then it is switched to WAL mode, and then it gets its tables and its number in one transaction. SQLite does not apply its busy timeout to all of the switch. It reads the ledger and then asks for the write lock while it still holds the read lock. If another connection has the write lock at that moment, both could wait for each other, so SQLite returns `SQLITE_BUSY` at once. `open_db` therefore repeats the switch with short pauses for as long as a command waits for the write lock. Until the tables exist, a command that only reads treats the ledger as missing.
 
-The number cannot protect a ledger from copies that are older than the number itself, which call themselves 0.1.0. They ignore it, and can open a new ledger and write claims without the fields above. That is why `update --to` and `--rollback` ask the other binary for `version --json` and say so when it reports no format.
+The number cannot protect a ledger from copies that do not look at it. Some builds from before the first release are like that, and call themselves 0.1.0 or 0.2.0. They ignore it, and can open a new ledger and write claims without the fields above. That is why `update --to` and `--rollback` ask the other binary for `version --json` and say so when it reports no format.
 
 Format 1 is the format of this work. Its columns:
 

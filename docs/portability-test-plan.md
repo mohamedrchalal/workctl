@@ -6,7 +6,7 @@ This page says what has run where, which gaps the first review found, and what h
 
 **Not ready for a portable release.** On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is none, because workctl has never been compiled there. The workflow that builds a release has never run.
 
-CI runs the tests on Linux, macOS and Windows for every pull request and every change to `main`. GitHub shows the state of the latest run. This page does not follow it.
+The tests are scheduled on Linux, macOS and Windows for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and then those on macOS do not run. GitHub shows the state of the latest run. This page does not follow it.
 
 | Platform | Evidence at `86bc171`, on 2026-12-29 |
 |---|---|

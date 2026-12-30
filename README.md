@@ -342,7 +342,7 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 
 The oldest version of Git tested is 2.39.5, and of Rust 1.100. `cargo install` puts `workctl` into `~/.cargo/bin`, which Rust adds to your `PATH`. The C compiler is for the bundled SQLite. From a checkout, use `cargo install --locked --path crates/workctl`.
 
-For every pull request and every change to `main`, GitHub runs the tests on Windows and Linux with x86_64 processors and on macOS with Apple silicon. **Linux on Arm and Intel Macs have never been tested.** The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+The tests are scheduled on GitHub for every pull request and every change to `main`: on Windows and Linux with x86_64 processors and on macOS with Apple silicon. Sometimes GitHub has no Mac free, and then those on macOS do not run. **Linux on Arm and Intel Macs have never been tested.** The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
 
 An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
 

@@ -6,7 +6,7 @@ This will be 0.2.0, the first release. Builds from before it call themselves 0.1
 
 ### Changed: action needed
 
-**Before you switch.** Let agents finish with the old copy first, or let their claims expire and recover them, because claims made by an older version have no identity. Then replace every copy from before the release, whatever version it names. See *The ledger* below for the reason.
+**Before you switch.** Let agents finish with the old copy first, or let their claims expire and recover them, because some of the older builds made claims without an identity. Then replace every copy from before the release, whatever version it names. See *The ledger* below for the reason.
 
 Finishing and handing back:
 
@@ -50,7 +50,7 @@ Output that programs read:
 The ledger:
 
 - **It has a format number now, 1.** A copy refuses a ledger with a higher number than it knows. The first command that writes upgrades an older ledger. Commands that only read never create or upgrade one, and that now includes `status`, `context` and `integrate status`.
-- **Copies from before that number do not know it.** They call themselves 0.1.0, as some later ones do too. They can still open an upgraded ledger and write to it, without identities, scope checks at review, `workctl.toml`, the target branch or trust. workctl cannot prevent that. Do not mix them with this version on one ledger.
+- **Some builds from before the release do not look at that number.** They call themselves 0.1.0 or 0.2.0, as those do that look at it. They can still open an upgraded ledger and write to it, some of them without identities, scope checks at review, `workctl.toml`, the target branch or trust. workctl cannot prevent that. Replace all copies from before the release, and do not mix them with this version on one ledger.
 
 Installing:
 
@@ -74,7 +74,7 @@ Installing:
 - `init` makes an empty first commit in a repository without any, and points out a missing `main`.
 - `workctl update` installs released binaries after checking their SHA-256, with `--check`, `--to`, `--rollback`, `--unpin` and `--auto on|off`. It works only for copies made by the new installers, `scripts/install.sh` and `scripts/install.ps1`. An interrupted update is repaired by the next `update` command.
 - Releases can be signed with a key that is kept off GitHub. **The project has no key yet.** Until it has one, `update` detects only damage, not a forged release, and automatic updates are refused. See [Releasing](docs/releasing.md#the-signing-key).
-- GitHub Actions workflows that test every pull request and every change to `main` on Linux, macOS and Windows, and draft a release for a version tag. **The one for releases has never run.**
+- GitHub Actions workflows that schedule the tests on Linux, macOS and Windows for every pull request and every change to `main`, and draft a release for a version tag. **The one for releases has never run.**
 - `workctl recover <ID>` inspects interrupted work without changing it. `--resume` hands it to a new owner in place.
 - `recovery_required` status in `ready --all`, `explain`, `status`, `summary`, `doctor` and the dashboard, all from one decision function.
 - `claim --json` and `recover --json`, both with `schema_version`.

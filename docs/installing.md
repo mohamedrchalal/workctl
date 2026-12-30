@@ -30,9 +30,9 @@ On macOS and Linux you need `curl`:
 curl -fsSL https://github.com/mohamedrchalal/workctl/releases/latest/download/install.sh | sh
 ```
 
-You can also download the binary for your system from the [releases](https://github.com/mohamedrchalal/workctl/releases) and put it on your `PATH` as `workctl`. On macOS and Linux, make it executable with `chmod +x`. Such a copy cannot use `workctl update`.
+You can also download the binary for your system from the [releases](https://github.com/mohamedrchalal/workctl/releases) and put it on your `PATH`, as `workctl.exe` on Windows and as `workctl` on macOS and Linux. There, make it executable with `chmod +x`. `workctl update` works only for a copy that the installer made.
 
-**If you have a copy that was built before the first release**, let the agents finish and then replace it. Its version number does not tell what it can do: such copies call themselves 0.1.0 or 0.2.0. If the installer put it there, delete `workctl` from `~/.workctl/bin` first, because an update to the same number changes nothing.
+**If you have a copy that was built before the first release**, let the agents finish and then replace it. Its version number does not tell what it can do: such copies call themselves 0.1.0 or 0.2.0. If the installer put it there, delete `workctl` from `~/.workctl/bin` first, or `workctl.exe` on Windows, because an update to the same number changes nothing.
 
 `workctl licenses` prints the licenses of workctl and of everything in it. The release has the same text as `LICENSES.txt`.
 
@@ -58,7 +58,7 @@ workctl update --auto on       # update by itself; off by default, and refused w
 
 A new binary replaces the old one only if its checksum matches, it starts, and it names the expected version. A copy that was built with a signing key also requires a valid signature. Otherwise nothing changes. The old one stays beside it as `workctl-previous`. If a new version does not even start, run `~/.workctl/bin/workctl-previous update --rollback`.
 
-**Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference: it can open a newer ledger and damage it. Only copies from before the first release do that. Do not use one in a clone where a newer one has worked.
+**Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference: it can open a newer ledger and damage it. Only some builds from before the first release do that. Do not use any of those builds in a clone where a newer one has worked.
 
 **Automatic updates do not work yet.** They need releases that are signed, and a copy that was built with the public key to check them. The project has no key so far: `crates/workctl/release-key.pub` is empty, every copy refuses `--auto on`, and a copy in which it was already on installs nothing and says so once a day. The owner has to [create a key and make a release with it](releasing.md#the-signing-key) first.
 
@@ -103,9 +103,9 @@ Only if a version from before these notes was interrupted, workctl may be unable
 **The installers never check a signature.** A shell has no means to do that without another program, so the first installation relies on GitHub and the checksum. Once releases are signed, you can check the first one yourself with [minisign](https://jedisct1.github.io/minisign/), before you run anything. Take `release-key.pub` from a place you trust, such as a checkout you already have, and not from the release:
 
 ```sh
-gh release download --repo mohamedrchalal/workctl --dir workctl-release
-cd workctl-release
-minisign -V -p <PATH TO>/release-key.pub -m SHA256SUMS -x SHA256SUMS.minisig
+gh release download v<VERSION> --repo mohamedrchalal/workctl --dir workctl-release &&
+cd workctl-release &&
+minisign -V -p <PATH TO>/release-key.pub -m SHA256SUMS -x SHA256SUMS.minisig &&
 sha256sum --check SHA256SUMS     # macOS: shasum -a 256 -c SHA256SUMS
 ```
 
