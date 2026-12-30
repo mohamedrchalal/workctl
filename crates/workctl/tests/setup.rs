@@ -603,6 +603,11 @@ fn a_project_without_a_check_is_told_how_to_name_one() -> Result<()> {
     ensure!(!place.ok(&["init"])?.contains("no check"));
     ensure!(place.ok(&["guide"])?.contains("\n- `just check`\n"));
 
+    // One recipe of the two is not enough, and this one imports data, not recipes.
+    let place = Place::with_project(&[("justfile", "test:\n    a\nimport-data:\n    b\n")])?;
+    ensure!(place.ok(&["init"])?.contains("no check"));
+    ensure!(place.ok(&["guide"])?.contains(hint));
+
     // Without the target branch nothing can be checked either.
     let place = Place::with_project(&[])?;
     place.git(&["branch", "-m", "main", "master"])?;

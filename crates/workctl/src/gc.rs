@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use crate::checkout::is_worktree_clean_except_lease;
 use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, task_on_branch};
 use crate::git::{git_common_dir, git_output, repo_root, run_git};
-use crate::output;
+use crate::output::{self, visible};
 use crate::readiness::{OpenIntegrationLease, load_open_integration_leases};
 use crate::rules::{self, Target};
 use crate::worktrees::{
@@ -270,19 +270,6 @@ fn list_ignored(out: &mut String, files: &[String]) {
     for file in files {
         let _ = writeln!(out, "  ignored | {}", visible(file));
     }
-}
-
-/// Escapes control characters. A line break in a name must not look like another line of the report.
-fn visible(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            shown.extend(c.escape_default());
-        } else {
-            shown.push(c);
-        }
-    }
-    shown
 }
 
 /// Puts a message, such as several lines from Git, on one line.

@@ -172,8 +172,8 @@ impl<'a> Project<'a> {
     fn has_builtin_checks(&self) -> bool {
         let recipes = self.text(&["justfile"]);
         // The recipes of an imported file count too, and only `just` can list those.
-        let imports = recipes.lines().any(|line| line.starts_with("import"));
-        imports || (has_recipe(&recipes, "check") && has_recipe(&recipes, "test"))
+        recipes.lines().any(is_import)
+            || (has_recipe(&recipes, "check") && has_recipe(&recipes, "test"))
     }
 
     fn profile(&self) -> Profile {
@@ -230,6 +230,14 @@ impl<'a> Project<'a> {
         };
         Some(if installs { with_install } else { alone })
     }
+}
+
+/// Whether a line of a `justfile` brings in the recipes of another file.
+fn is_import(line: &str) -> bool {
+    line.strip_prefix("import")
+        .map(|rest| rest.strip_prefix('?').unwrap_or(rest))
+        .filter(|rest| rest.starts_with([' ', '\t']))
+        .is_some_and(|rest| rest.trim_start().starts_with(['\'', '"']))
 }
 
 /// Whether a justfile or makefile has a recipe of this name.
@@ -435,17 +443,13 @@ pub fn run(
     }
 }
 
-/// Whether reviews have nothing to run: nobody named a check, and there is no file for the built-in
-/// ones. What is in that file is for `just` to say.
+/// Whether reviews have nothing to run: nobody named a check, and the built-in ones do not exist here.
 // @spec WCTL-GUIDE-001
 pub fn has_no_check(root: &Path, rules: &Rules) -> Result<bool> {
     Ok(match (&rules.config.checks, rules.commit.as_deref()) {
         // Without the target branch there is no file either.
         (Checks::Missing, _) | (Checks::BuiltIn, None) => true,
-        (Checks::BuiltIn, Some(tip)) => !Project::read(root, tip)?
-            .names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case("justfile")),
+        (Checks::BuiltIn, Some(tip)) => !Project::read(root, tip)?.has_builtin_checks(),
         (Checks::Repository(_), _) => false,
     })
 }
@@ -640,6 +644,23 @@ mod tests {
             read_answer(Some("make check"), offer),
             Answer::Use(commands(&[&["make", "check"]]))
         );
+    }
+
+    // @spec WCTL-SETUP-010
+    #[test]
+    fn an_import_is_a_word_and_a_path() {
+        for line in ["import 'ci.just'", "import? \"ci.just\"", "import\t'''a'''"] {
+            assert!(is_import(line), "{line}");
+        }
+        for line in [
+            "import-data: build",
+            "import_dir := 'x'",
+            "import := 'x'",
+            "import file:",
+            "    import 'x'",
+        ] {
+            assert!(!is_import(line), "{line}");
+        }
     }
 
     // @spec WCTL-SETUP-010

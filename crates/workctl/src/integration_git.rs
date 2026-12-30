@@ -14,7 +14,7 @@ use crate::git::{
     complete_git_output, git_bytes, git_output, repo_root, run_git, run_git_input,
     spawn_inherited_with_env,
 };
-use crate::output::say;
+use crate::output::{say, visible};
 use crate::scope::is_in_scope;
 use crate::worktrees::list_worktrees;
 
@@ -183,7 +183,7 @@ fn name_files(status: &str) -> String {
     let named = files
         .iter()
         .take(SHOWN)
-        .copied()
+        .map(|file| visible(file))
         .collect::<Vec<_>>()
         .join(", ");
     match files.len().saturating_sub(SHOWN) {
