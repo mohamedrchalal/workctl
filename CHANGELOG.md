@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (RELEASE-DATE)
 
-This will be 0.2.0, the first release. Builds from before it call themselves 0.1.0 or 0.2.0. **Nothing has been released yet.**
+The first release. Builds from before it call themselves 0.1.0 or 0.2.0.
+
+- Programs for Windows on x86_64, macOS on Apple silicon and Intel, and Linux on x86_64 and arm64. **On Intel Macs and on Linux on arm64, workctl had never run before this release.** For Windows and Linux on x86_64 and for macOS on Apple silicon, tests are scheduled for every change.
+- Updates happen only when you run `workctl update`, because the project has no signing key yet.
 
 ### Changed: action needed
 
@@ -74,7 +77,7 @@ Installing:
 - `init` makes an empty first commit in a repository without any, and points out a missing `main`.
 - `workctl update` installs released binaries after checking their SHA-256, with `--check`, `--to`, `--rollback`, `--unpin` and `--auto on|off`. It works only for copies made by the new installers, `scripts/install.sh` and `scripts/install.ps1`. An interrupted update is repaired by the next `update` command.
 - Releases can be signed with a key that is kept off GitHub. **The project has no key yet.** Until it has one, `update` detects only damage, not a forged release, and automatic updates are refused. See [Releasing](docs/releasing.md#the-signing-key).
-- GitHub Actions workflows that schedule the tests on Linux, macOS and Windows for every pull request and every change to `main`, and draft a release for a version tag. **The one for releases has never run.**
+- GitHub Actions workflows that schedule the tests on Linux, macOS and Windows for every pull request and every change to `main`, and draft a release for a version tag.
 - `workctl recover <ID>` inspects interrupted work without changing it. `--resume` hands it to a new owner in place.
 - `recovery_required` status in `ready --all`, `explain`, `status`, `summary`, `doctor` and the dashboard, all from one decision function.
 - `claim --json` and `recover --json`, both with `schema_version`.

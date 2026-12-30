@@ -10,17 +10,25 @@ Everything stays on your machine: one binary, one SQLite file inside your reposi
 
 **workctl coordinates agents that play along. It is not a sandbox.** [What you can rely on](#what-you-can-rely-on) says what it enforces, what depends on the agents and what it does not cover.
 
-> **Status:** early development, version 0.2.0. There is no release to download yet, so step 1 below builds it from source.
+> **Status:** early development. Version 0.2.0 is the first release.
 
 Designed and directed by Mohamed Chalal. Built with coding agents (Claude Code and Codex).
 
 ## Quickstart
 
-**1. Install workctl.** You need Git 2.36 or later. Until there is a release to download, you also need a recent [Rust](https://rustup.rs) and a C compiler:
+**1. Install workctl.** You need Git 2.36 or later. On Windows, run this in PowerShell:
+
+```powershell
+irm https://github.com/mohamedrchalal/workctl/releases/latest/download/install.ps1 | iex
+```
+
+On macOS and Linux:
 
 ```sh
-cargo install --locked --git https://github.com/mohamedrchalal/workctl
+curl -fsSL https://github.com/mohamedrchalal/workctl/releases/latest/download/install.sh | sh
 ```
+
+Then open a new terminal. [Installing and updating](docs/installing.md) says what this changes and what it checks. You can also [build workctl yourself](#installing).
 
 **2. Set up your project.** In its folder, run:
 
@@ -340,11 +348,17 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 
 ## Installing
 
-The oldest version of Git tested is 2.39.5, and of Rust 1.100. `cargo install` puts `workctl` into `~/.cargo/bin`, which Rust adds to your `PATH`. The C compiler is for the bundled SQLite. From a checkout, use `cargo install --locked --path crates/workctl`.
+The [Quickstart](#quickstart) installs a finished program. [Installing and updating](docs/installing.md) describes its options, the checks, updates, pinning and rollback. Updates happen only when you run `workctl update`.
 
-The tests are scheduled on GitHub for every pull request and every change to `main`: on Windows and Linux with x86_64 processors and on macOS with Apple silicon. Sometimes GitHub has no Mac free, and then those on macOS do not run. **Linux on Arm and Intel Macs have never been tested.** The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+To build workctl yourself, you need a recent [Rust](https://rustup.rs) and a C compiler, which is for the bundled SQLite:
 
-An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
+```sh
+cargo install --locked --git https://github.com/mohamedrchalal/workctl --tag v0.2.0
+```
+
+This puts `workctl` into `~/.cargo/bin`, which Rust adds to your `PATH`. `workctl update` does not change such a copy. From a checkout, use `cargo install --locked --path crates/workctl`. The oldest version of Git tested is 2.39.5, and of Rust 1.100.
+
+The tests are scheduled on GitHub for every pull request and every change to `main`: on Windows and Linux with x86_64 processors and on macOS with Apple silicon. Sometimes GitHub has no Mac free, and then those on macOS do not run. **On Linux on Arm and on Intel Macs, workctl had never run before 0.2.0.** The workflow that builds a release is the first to run the tests there. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
 
 ## Development
 

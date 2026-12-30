@@ -2,17 +2,19 @@
 
 `.github/workflows/release.yml` turns a version tag into a draft release. The installers and `workctl update` do not find it until a person publishes the draft. The tag and its source can be seen as soon as the tag is pushed, and so can the files of the build, by anyone with a GitHub login. If there is a signing key, that person signs the draft first, on their own computer.
 
-## Before the first release
+## What a release relies on
+
+The first release was 0.2.0. Look at these points again before each one:
 
 1. **Read the licenses** that `workctl licenses` prints. Every copy and every release has them, as described [below](#the-licenses).
-2. **Get CI green on Linux, macOS and Windows**, for the commit that you are going to tag. It is scheduled for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and cancels the job for `macos-15` after 15 minutes without a single step. That says nothing about workctl, but such a commit is not tested. Open the run and choose **Re-run jobs**, **Re-run failed jobs**. If that leaves the cancelled job out, choose **Re-run all jobs**. Both test the same commit again. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
+2. **Get CI green on Linux, macOS and Windows**, for the commit that you are going to tag. It is scheduled for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and cancels the job for `macos-15` after 15 minutes without a single step. That says nothing about workctl, but such a commit is not tested. Open the run and choose **Re-run jobs**, **Re-run failed jobs**. If that leaves the cancelled job out, choose **Re-run all jobs**. Both test the same commit again. The release workflow is another one. It alone tests workctl on Linux on arm64 and on Intel Macs.
 3. **Protect what people download.** In the settings of the repository:
    - Under **Rulesets**, a branch ruleset for `main` that restricts deletions, blocks force pushes and requires a pull request with **0** approvals. With one or more, somebody who works alone cannot merge.
    - A tag ruleset for `v*` that restricts creations, updates and deletions, with **Repository admin** in the bypass list. Click **Add bypass**, tick **Repository admin** and click **Add Selected**. Before you click **Create**, look that the list shows *Repository admin* with *Always allow*. Without that entry nobody can push a version tag, not even the owner.
    - Under **General**, in the section *Releases*, **Enable release immutability**, so that nobody can replace a published file or move its tag. It applies to releases that are published afterwards.
 4. **Decide about a signing key**, described in the next section. You can publish without one. Then nobody can have automatic updates, and a manual update shows only that the download is not damaged, not who made it.
 
-The first release is 0.2.0. Builds from before it call themselves 0.1.0 or 0.2.0, and the number does not say what they can do. Some of them do not look at the number of the ledger format and can write to a ledger that 0.2.0 has upgraded. So ask people to replace all of them.
+Builds from before 0.2.0 call themselves 0.1.0 or 0.2.0, and the number does not say what they can do. Some of them do not look at the number of the ledger format and can write to a ledger that 0.2.0 has upgraded. So ask people to replace all of them.
 
 ## The signing key
 
@@ -96,11 +98,9 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
 
 Your signature says that you approve these files. It does not say that GitHub built them from the tagged commit. Step 5 checks that.
 
-For the first release, also remove the "not available yet" notes in the README and in [Installing](installing.md).
-
 ## If the release workflow fails
 
-**Because no Mac was free:** keep the tag and run the jobs again, as [described above](#before-the-first-release). If the job that makes the draft had already started, delete an unfinished draft first.
+**Because no Mac was free:** keep the tag and run the jobs again, as [described above](#what-a-release-relies-on). If the job that makes the draft had already started, delete an unfinished draft first.
 
 **Because something has to be corrected:** the tag has to go, but only in this order.
 
