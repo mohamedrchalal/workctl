@@ -1,11 +1,11 @@
-//! First-time setup: the repository, its first commit, the ignore rule for lease files and, if asked
-//! for, the commit hook.
+//! First-time setup: the repository, its first commit, the ignore rule for lease files, the checks
+//! and the commit hook.
 //!
-//! Nothing here stages, commits or edits a file that belongs to the user. A repository is created
-//! only after someone said yes, and the first commit is empty.
+//! Nothing here stages, commits or edits a file that belongs to the user. A repository, the checks
+//! and the hook are added only after someone said so, and the first commit is empty.
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, IsTerminal, Write, stdin};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,10 +18,13 @@ use crate::git::{
     checked_git_output, git_common_dir, git_output, in_repository, repo_root, run_git,
     run_git_with_input, show_path,
 };
+use crate::guide;
 use crate::hook;
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
+use crate::prompt;
 use crate::rules;
+use crate::starter;
 
 const FIRST_COMMIT_MESSAGE: &str = "Start repository\n\nAn empty commit made by `workctl init`, so that task branches have a starting point.\n";
 /// Author of the first commit when Git does not know the user.
@@ -38,6 +41,10 @@ pub struct InitArgs {
     /// nobody can answer.
     #[arg(long, default_value_t = false)]
     create_repo: bool,
+    /// Command that proves that the project works, such as "npm test". Every review runs it with your
+    /// permissions. Repeat the option, or join commands with `&&`. Writes and commits `workctl.toml`.
+    #[arg(long, value_name = "COMMAND")]
+    check: Vec<String>,
     /// Install a `pre-commit` hook that checks commits in task checkouts and lets all others pass.
     #[arg(long, default_value_t = false)]
     hook: bool,
@@ -45,9 +52,14 @@ pub struct InitArgs {
 
 /// Runs `workctl init`.
 // @spec WCTL-CFG-004, WCTL-SETUP-001, WCTL-SETUP-002, WCTL-SETUP-003, WCTL-SETUP-004
-// @spec WCTL-HOOK-001, WCTL-HOOK-003
+// @spec WCTL-SETUP-009, WCTL-SETUP-011, WCTL-HOOK-001, WCTL-HOOK-003
 pub fn run(args: &InitArgs) -> Result<()> {
     let target = args.target.as_deref();
+    // A mistake here must not leave half of a setup behind.
+    let checks = (!args.check.is_empty())
+        .then(|| starter::parse_all(&args.check))
+        .transpose()
+        .map_err(|why| anyhow::anyhow!("--check: {why}"))?;
     require_repository(target, args.create_repo)?;
     let common_dir = git_common_dir()?;
     let root = repo_root()?;
@@ -65,14 +77,19 @@ pub fn run(args: &InitArgs) -> Result<()> {
     if let Some(branch) = target.or(only) {
         rules::set_target(&mut conn, &common_dir, &root, branch)?;
         say!("Target branch: {branch}")?;
-    } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none() {
-        note_missing_target(&root)?;
+    } else if rules::target_tip(&root, &rules::target(Some(&conn))?)?.is_none()
+        && let Some(branch) = choose_target(&root)?
+    {
+        rules::set_target(&mut conn, &common_dir, &root, &branch)?;
+        say!("Target branch: {branch}")?;
     }
+    starter::run(&mut conn, &common_dir, &root, checks)?;
     if args.hook {
-        hook::install(&common_dir, &root)
+        hook::install(&common_dir, &root)?;
     } else {
-        hook::note_unchecked(&common_dir, &root)
+        hook::offer(&common_dir, &root)?;
     }
+    say!("Tell each agent that works here: run `workctl guide` and follow it.")
 }
 
 /// Makes sure that the current directory is in a repository, and creates one if the user agrees.
@@ -87,14 +104,12 @@ fn require_repository(target: Option<&str>, create: bool) -> Result<()> {
     let shown = show_path(&here);
     if !create {
         ensure!(
-            stdin().is_terminal(),
+            prompt::attended(),
             "`{shown}` is not in a Git repository. Ask the user whether to create one there; if they agree, run `workctl init --create-repo`"
         );
-        complain!("`{shown}` is not in a Git repository. Create one there? [y/N]");
-        let mut answer = String::new();
-        stdin().read_line(&mut answer)?;
+        let question = format!("`{shown}` is not in a Git repository. Create one there? [y/N]");
         ensure!(
-            matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"),
+            prompt::agrees(prompt::ask(&question)?.as_deref(), false),
             "no repository was created"
         );
     }
@@ -146,23 +161,7 @@ fn first_commit(common_dir: &Path, root: &Path, target: Option<&str>) -> Result<
     })?;
 
     let tree = run_git_with_input(root, &["hash-object", "-w", "-t", "tree", "--stdin"], b"")?;
-    let known = git_output(Some(root), &["var", "GIT_AUTHOR_IDENT"])?
-        .status
-        .success()
-        && git_output(Some(root), &["var", "GIT_COMMITTER_IDENT"])?
-            .status
-            .success();
-    let args = ["commit-tree", &tree, "-m", FIRST_COMMIT_MESSAGE];
-    let mut git = command::at(Some(root), "git");
-    git.args(args);
-    if !known {
-        for role in ["AUTHOR", "COMMITTER"] {
-            git.env(format!("GIT_{role}_NAME"), FALLBACK_NAME);
-            git.env(format!("GIT_{role}_EMAIL"), FALLBACK_EMAIL);
-        }
-    }
-    let output = git.output().context("failed to execute git commit-tree")?;
-    let commit = checked_git_output(&output, &args)?;
+    let (commit, known) = commit_tree(root, &tree, None, FIRST_COMMIT_MESSAGE)?;
 
     let full = format!("refs/heads/{branch}");
     if branch != current {
@@ -185,9 +184,41 @@ fn first_commit(common_dir: &Path, root: &Path, target: Option<&str>) -> Result<
     Ok(Some(branch.to_owned()))
 }
 
-/// Points out a repository whose branch has another name, before a claim or review runs into it.
+/// Makes a commit without `git commit`, so that nothing staged is swept in and no hook runs. Returns
+/// it, and whether Git knows the user. If not, workctl is the author.
+// @spec WCTL-SETUP-002, WCTL-SETUP-009
+pub fn commit_tree(
+    root: &Path,
+    tree: &str,
+    parent: Option<&str>,
+    message: &str,
+) -> Result<(String, bool)> {
+    let known = git_output(Some(root), &["var", "GIT_AUTHOR_IDENT"])?
+        .status
+        .success()
+        && git_output(Some(root), &["var", "GIT_COMMITTER_IDENT"])?
+            .status
+            .success();
+    let mut args = vec!["commit-tree", tree, "-m", message];
+    if let Some(parent) = parent {
+        args.extend(["-p", parent]);
+    }
+    let mut git = command::at(Some(root), "git");
+    git.args(&args);
+    if !known {
+        for role in ["AUTHOR", "COMMITTER"] {
+            git.env(format!("GIT_{role}_NAME"), FALLBACK_NAME);
+            git.env(format!("GIT_{role}_EMAIL"), FALLBACK_EMAIL);
+        }
+    }
+    let output = git.output().context("failed to execute git commit-tree")?;
+    Ok((checked_git_output(&output, &args)?, known))
+}
+
+/// Asks whether the current branch is the one to publish to, if there is no `main`. Without an answer
+/// it points that out, before a claim or review runs into it.
 // @spec WCTL-SETUP-004
-fn note_missing_target(root: &Path) -> Result<()> {
+fn choose_target(root: &Path) -> Result<Option<String>> {
     // Empty when HEAD is detached. A branch without commits cannot be a target.
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     let full = format!("refs/heads/{current}");
@@ -195,11 +226,21 @@ fn note_missing_target(root: &Path) -> Result<()> {
         && git_output(Some(root), &["rev-parse", "--verify", "--quiet", &full])?
             .status
             .success();
-    let suggestion = if usable { &current } else { "<BRANCH>" };
+    if usable && prompt::attended() {
+        let question = format!(
+            "\nThere is no branch `{DEFAULT_TARGET}` here. Publish finished work to `{current}`? [Y/n]"
+        );
+        if prompt::agrees(prompt::ask(&question)?.as_deref(), true) {
+            return Ok(Some(current));
+        }
+    }
+    let suggestion = guide::command_word(&current)
+        .filter(|_| usable)
+        .unwrap_or("<BRANCH>");
     complain!(
         "note: there is no local branch `{DEFAULT_TARGET}` to publish to. Choose another with `workctl init --target {suggestion}`"
     );
-    Ok(())
+    Ok(None)
 }
 
 /// Refuses a claim that has nothing to start from.

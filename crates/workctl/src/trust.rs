@@ -175,6 +175,14 @@ pub fn accept(conn: &mut Connection, root: &Path, expected: &str) -> Result<usiz
     Ok(commands.len())
 }
 
+/// Approves these commands for somebody who has just named them or read them, if they are the ones in
+/// force.
+// @spec WCTL-TRUST-002, WCTL-SETUP-009
+pub fn approve(conn: &mut Connection, root: &Path, commands: &[Vec<String>]) -> Result<usize> {
+    let shown = digest(root, commands)?;
+    accept(conn, root, &shown)
+}
+
 /// Withdraws approval.
 // @spec WCTL-TRUST-002
 pub fn revoke(conn: &Connection) -> Result<()> {

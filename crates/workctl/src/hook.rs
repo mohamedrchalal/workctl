@@ -30,6 +30,7 @@ use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
 use crate::lease::{IdentityArg, LeaseLock};
 use crate::output::say;
+use crate::prompt;
 use crate::readiness::find_live_review;
 use crate::worktrees::{ResolvedPath, list_worktrees, primary};
 
@@ -598,13 +599,25 @@ fn explain_line(place: &Place, state: &Hook, program: &str) -> Result<()> {
     Ok(())
 }
 
-/// Says that nobody checks commits, unless a hook does.
-// @spec WCTL-HOOK-003
-pub fn note_unchecked(common_dir: &Path, root: &Path) -> Result<()> {
-    // Hook settings that cannot be read are no reason for `init` to fail.
-    let active = Place::find(common_dir).and_then(|place| place.is_active(root));
-    if active.unwrap_or(false) {
+/// Whether commits in task checkouts are checked. Hook settings that cannot be read are no reason for
+/// a command to fail.
+pub fn is_active(common_dir: &Path, root: &Path) -> bool {
+    Place::find(common_dir)
+        .and_then(|place| place.is_active(root))
+        .unwrap_or(false)
+}
+
+/// Offers the hook to somebody at a terminal, and says that nobody checks commits if there is none.
+// @spec WCTL-HOOK-003, WCTL-SETUP-011
+pub fn offer(common_dir: &Path, root: &Path) -> Result<()> {
+    if is_active(common_dir, root) {
         return Ok(());
+    }
+    if prompt::attended() {
+        let question = "\nCheck the commits that agents make, with a Git hook? Commits outside of task checkouts are not affected. [Y/n]";
+        if prompt::agrees(prompt::ask(question)?.as_deref(), true) {
+            return install(common_dir, root);
+        }
     }
     say!(
         "Commits are not checked: agents have to run `workctl verify-write` themselves. `workctl init --hook` installs a commit hook that does it in task checkouts."
