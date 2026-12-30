@@ -4,7 +4,7 @@
 
 ## What a release relies on
 
-The first release was 0.2.0. Look at these points again before each one:
+The first release is 0.2.0. Look at these points before each one:
 
 1. **Read the licenses** that `workctl licenses` prints. Every copy and every release has them, as described [below](#the-licenses).
 2. **Get CI green on Linux, macOS and Windows**, for the commit that you are going to tag. It is scheduled for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and cancels the job for `macos-15` after 15 minutes without a single step. That says nothing about workctl, but such a commit is not tested. Open the run and choose **Re-run jobs**, **Re-run failed jobs**. If that leaves the cancelled job out, choose **Re-run all jobs**. Both test the same commit again. The release workflow is another one. It alone tests workctl on Linux on arm64 and on Intel Macs.
@@ -44,11 +44,16 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
 
 ## Every release
 
-1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, [write the licenses again](#the-licenses) if the tests ask for it, and give the version a section in `CHANGELOG.md`. **Raise the series** (0.2 to 0.3, or 1.x to 2.0) if old and new binaries must not share a ledger, or if commands change in a way that breaks callers. Automatic updates rely on this.
-2. Merge to `main` and wait until CI is green there. Write down the full SHA of that commit, all 40 characters.
+1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, [write the licenses again](#the-licenses) if the tests ask for it, and give the version a section in `CHANGELOG.md`, without a date. Between this step and the last one, days can pass, and everybody can read `main`. So the documents must not name a download that does not exist yet. **Raise the series** (0.2 to 0.3, or 1.x to 2.0) if old and new binaries must not share a ledger, or if commands change in a way that breaks callers. Automatic updates rely on this.
+2. Merge the pull request to `main`. Read its merge commit from GitHub, and wait until CI is green for exactly that one. The newest run on `main` can belong to another commit. Write down all 40 characters:
+
+   ```sh
+   commit=$(gh pr view <NUMBER> --repo mohamedrchalal/workctl --json mergeCommit --jq .mergeCommit.oid)
+   gh run list --repo mohamedrchalal/workctl --workflow ci.yml --event push --commit "${commit:?not merged}" --json headSha,status,conclusion
+   ```
 3. Tag exactly that commit and push the tag: `git tag v0.2.0 <COMMIT> && git push origin v0.2.0`.
 4. The workflow checks the tag, repeats CI, tests workctl and builds it on five systems, installs each binary with the real installer, and creates a draft with the licenses and checksums.
-5. **Check the draft before you start anything from it.** Put the SHA from step 2, the version and the program for your system into this block, and paste it into Bash, on Windows into Git Bash. It downloads the draft into a new folder. It expects exactly nine files, and GitHub has to confirm for each of them that the release workflow made it from that commit and that tag. Then it compares the checksums. Only then does it start the program, and it stops at the first fault. If your Mac has no `sha256sum`, write `shasum -a 256` in its place.
+5. **Check the draft before you start anything from it.** Put the SHA from step 2, the version and the program for your system into this block, and paste it into Bash, on Windows into Git Bash. It downloads the draft into a new folder in your temporary folder, another one each time, and says where that is. It expects exactly nine files, and GitHub has to confirm for each of them that the release workflow made it from that commit and that tag. Then it compares the checksums. Only then does it start the program, to compare its version and its licenses. It stops at the first fault. If your Mac has no `sha256sum`, write `shasum -a 256` in its place.
 
    ```sh
    (
@@ -64,8 +69,9 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
      tagged=$(gh api "repos/$repo/commits/tags/v$version" --jq .sha) || stop "cannot read the tag"
      [ "$tagged" = "$commit" ] || stop "the tag is on $tagged"
 
-     mkdir "workctl-$version" || stop "it needs a new folder"
-     cd "workctl-$version"
+     folder=$(mktemp -d) || stop "it needs a new folder"
+     cd "$folder"
+     echo "The draft goes to $folder"
      gh release download "v$version" --repo "$repo" || stop "the download failed"
      programs=$(printf "workctl-$version-%s\n" linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64 windows-x86_64.exe)
      listed=$(printf '%s\n' LICENSES.txt install.ps1 install.sh "$programs")
@@ -80,12 +86,13 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
      sha256sum --check --strict SHA256SUMS || stop "a checksum is wrong"
 
      chmod +x "$program"
-     [ "$("./$program" --version)" = "workctl $version" ] || stop "the program names another version"
+     named=$("./$program" --version) || stop "the program ended with an error"
+     [ "$named" = "workctl $version" ] || stop "the program names another version"
      "./$program" licenses | cmp - LICENSES.txt || stop "the program shows other licenses"
-     echo "All nine files are right, and the program starts."
+     echo "All nine files in $folder are right, and the program starts."
    )
    ```
-6. **If there is a signing key, sign the draft before you publish it**, in the folder from step 5. With release immutability you cannot add the signature later, and copies with a key would refuse the release.
+6. **If there is a signing key, sign the draft before you publish it**, in the folder that step 5 named. With release immutability you cannot add the signature later, and copies with a key would refuse the release.
 
    ```sh
    minisign -S -s <PATH TO>/workctl.key -m SHA256SUMS -x SHA256SUMS.minisig -t "workctl 0.2.0"
@@ -95,6 +102,7 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
 
    Keep `-x`: updates look for exactly this name, and newer versions of minisign choose another one for some keys. One signature is enough, because `SHA256SUMS` lists every other file.
 7. Publish the draft as the latest release. From then on, `workctl update` finds it. Copies with a signing key and automatic updates install it by themselves, if it is of the same series.
+8. Now give the version its date in `CHANGELOG.md`, and correct what the documents say about the version to download, such as the tag in the README. This is a pull request of its own.
 
 Your signature says that you approve these files. It does not say that GitHub built them from the tagged commit. Step 5 checks that.
 

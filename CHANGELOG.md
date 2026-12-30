@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.2.0 (RELEASE-DATE)
+## 0.2.0
 
-The first release. Builds from before it call themselves 0.1.0 or 0.2.0.
+The first version to be released. The [releases page](https://github.com/mohamedrchalal/workctl/releases) shows whether it is published. Builds from before it call themselves 0.1.0 or 0.2.0.
 
-- Programs for Windows on x86_64, macOS on Apple silicon and Intel, and Linux on x86_64 and arm64. **On Intel Macs and on Linux on arm64, workctl had never run before this release.** For Windows and Linux on x86_64 and for macOS on Apple silicon, tests are scheduled for every change.
+- Programs for Windows on x86_64, macOS on Apple silicon and Intel, and Linux on x86_64 and arm64. **On Intel Macs and on Linux on arm64, workctl had never run before this release.** For Windows and Linux on x86_64 and for macOS on Apple silicon, tests are scheduled for every pull request and every push to `main`.
 - Updates happen only when you run `workctl update`, because the project has no signing key yet.
 
 ### Changed: action needed

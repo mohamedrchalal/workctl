@@ -4,7 +4,7 @@ This page says what has run where, which gaps the first review found, and what h
 
 ## Verdict
 
-**Tested on three systems, new on two.** Release 0.2.0 has programs for five. On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is no run from before 0.2.0. The workflow that builds a release is the first to compile and test workctl there. Its run for the tag has the results, and nobody has tried those two by hand.
+**Tested on three systems, new on two.** A release has programs for five. On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is no run from before 0.2.0. The workflow that builds a release is the first to compile and test workctl there. Its run for a version tag has the results, and nobody has tried those two by hand.
 
 The tests are scheduled on Linux, macOS and Windows for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and then those on macOS do not run. GitHub shows the state of the latest run. This page does not follow it.
 
