@@ -5,12 +5,13 @@
 
 use anyhow::Result;
 
-use crate::config::{Checks, show_command};
+use crate::config::show_command;
 use crate::db::read_ledger;
 use crate::git::{git_common_dir, repo_root};
 use crate::hook;
 use crate::output;
 use crate::rules::{self, Rules};
+use crate::starter;
 
 const GUIDE: &str = include_str!("guide.md");
 
@@ -23,11 +24,17 @@ pub fn command_word(branch: &str) -> Option<&str> {
 }
 
 /// Fills in what differs between repositories.
-fn text(rules: &Rules, hooked: bool) -> String {
+fn text(rules: &Rules, hooked: bool, unchecked: bool) -> String {
     let config = &rules.config;
-    let checks = if config.checks == Checks::Missing {
-        "None yet, so nothing can be reviewed. Ask the user which command proves that the project works."
-            .to_owned()
+    let checks = if unchecked {
+        let place = if rules.blob.is_some() {
+            "add it to `checks` in `workctl.toml`"
+        } else {
+            "run `workctl init --check \"<COMMAND>\"`"
+        };
+        format!(
+            "None yet, so nothing can be reviewed. Ask the user which command proves that the project works, then {place}."
+        )
     } else {
         config
             .checks
@@ -61,5 +68,6 @@ pub fn run() -> Result<()> {
     let root = repo_root()?;
     let rules = rules::load(Some(&conn), &root)?;
     let hooked = hook::is_active(&git_common_dir()?, &root);
-    output::report(&text(&rules, hooked))
+    let unchecked = starter::has_no_check(&root, &rules)?;
+    output::report(&text(&rules, hooked, unchecked))
 }

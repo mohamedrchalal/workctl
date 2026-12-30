@@ -53,3 +53,33 @@ fn write(text: &str) -> std::io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.flush()
 }
+
+/// Escapes the control characters in a name, and those that turn the direction of writing. A line
+/// break must not look like another line of the report, and no name may act on the terminal.
+pub fn visible(text: &str) -> String {
+    let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || turns(c) {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible;
+
+    // @spec WCTL-CHECK-001
+    #[test]
+    fn a_name_cannot_act_on_the_terminal() {
+        assert_eq!(
+            visible("über\u{9b}2J\u{202e}gpj.a"),
+            "über\\u{9b}2J\\u{202e}gpj.a"
+        );
+        assert_eq!(visible("a\nb"), "a\\nb");
+    }
+}

@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::checkout::operation_at;
 use crate::config::{CONFIG_FILE, Checks, Config, Profile, show_command};
 use crate::git::{git_bytes, run_git, run_git_with_input, show_path};
-use crate::integration_git::pending_publication;
+use crate::integration_git::{pending_publication, target_checkouts};
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
 use crate::prompt;
@@ -118,16 +118,29 @@ fn show(commands: &[Vec<String>]) -> String {
 /// The files at the top of one commit. Agents and reviews see only what is committed.
 struct Project<'a> {
     root: &'a Path,
-    commit: &'a str,
+    /// `None` for the files on disk.
+    commit: Option<&'a str>,
     names: Vec<String>,
 }
 
 impl<'a> Project<'a> {
+    /// Looks at the commit. While that is empty, as after the first `init` in a new project, it looks
+    /// at the files that wait to be committed.
     fn read(root: &'a Path, commit: &'a str) -> Result<Self> {
         let names = git_bytes(Some(root), &["ls-tree", "-z", "--name-only", commit])?;
+        if names.is_empty() {
+            let names = fs::read_dir(root)?
+                .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                .collect();
+            return Ok(Self {
+                root,
+                commit: None,
+                names,
+            });
+        }
         Ok(Self {
             root,
-            commit,
+            commit: Some(commit),
             names: String::from_utf8_lossy(&names)
                 .split_terminator('\0')
                 .map(str::to_owned)
@@ -145,7 +158,10 @@ impl<'a> Project<'a> {
         let Some(name) = names.iter().find(|name| self.has(name)) else {
             return String::new();
         };
-        let blob = format!("{}:{name}", self.commit);
+        let Some(commit) = self.commit else {
+            return fs::read_to_string(self.root.join(name)).unwrap_or_default();
+        };
+        let blob = format!("{commit}:{name}");
         git_bytes(Some(self.root), &["cat-file", "blob", &blob])
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
@@ -155,7 +171,9 @@ impl<'a> Project<'a> {
     /// the file `justfile`, so other spellings do not count.
     fn has_builtin_checks(&self) -> bool {
         let recipes = self.text(&["justfile"]);
-        has_recipe(&recipes, "check") && has_recipe(&recipes, "test")
+        // The recipes of an imported file count too, and only `just` can list those.
+        recipes.lines().any(is_import)
+            || (has_recipe(&recipes, "check") && has_recipe(&recipes, "test"))
     }
 
     fn profile(&self) -> Profile {
@@ -212,6 +230,14 @@ impl<'a> Project<'a> {
         };
         Some(if installs { with_install } else { alone })
     }
+}
+
+/// Whether a line of a `justfile` brings in the recipes of another file.
+fn is_import(line: &str) -> bool {
+    line.strip_prefix("import")
+        .map(|rest| rest.strip_prefix('?').unwrap_or(rest))
+        .filter(|rest| rest.starts_with([' ', '\t']))
+        .is_some_and(|rest| rest.trim_start().starts_with(['\'', '"']))
 }
 
 /// Whether a justfile or makefile has a recipe of this name.
@@ -324,6 +350,19 @@ fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
     }
     let current = run_git(Some(root), &["branch", "--show-current"])?;
     if current != target.branch {
+        // Git lets only one checkout have the branch, so switching would fail in the others.
+        if let Some(path) = target_checkouts(root, &target.branch)?.first() {
+            let advice = if path.is_dir() {
+                "Run `workctl init` there"
+            } else {
+                "That folder is gone. Run `git worktree prune`, switch to the branch here, then run `workctl init` again"
+            };
+            return Ok(Some(format!(
+                "`{}` is checked out in {}. {advice}",
+                target.branch,
+                show_path(path)
+            )));
+        }
         return Ok(Some(format!(
             "`{}` is not checked out here. Switch to it, then run `workctl init` again",
             target.branch
@@ -402,6 +441,17 @@ pub fn run(
             None => Ok(()),
         },
     }
+}
+
+/// Whether reviews have nothing to run: nobody named a check, and the built-in ones do not exist here.
+// @spec WCTL-GUIDE-001
+pub fn has_no_check(root: &Path, rules: &Rules) -> Result<bool> {
+    Ok(match (&rules.config.checks, rules.commit.as_deref()) {
+        // Without the target branch there is no file either.
+        (Checks::Missing, _) | (Checks::BuiltIn, None) => true,
+        (Checks::BuiltIn, Some(tip)) => !Project::read(root, tip)?.has_builtin_checks(),
+        (Checks::Repository(_), _) => false,
+    })
 }
 
 /// Asks for the checks, or says how somebody can name them.
@@ -594,6 +644,23 @@ mod tests {
             read_answer(Some("make check"), offer),
             Answer::Use(commands(&[&["make", "check"]]))
         );
+    }
+
+    // @spec WCTL-SETUP-010
+    #[test]
+    fn an_import_is_a_word_and_a_path() {
+        for line in ["import 'ci.just'", "import? \"ci.just\"", "import\t'''a'''"] {
+            assert!(is_import(line), "{line}");
+        }
+        for line in [
+            "import-data: build",
+            "import_dir := 'x'",
+            "import := 'x'",
+            "import file:",
+            "    import 'x'",
+        ] {
+            assert!(!is_import(line), "{line}");
+        }
     }
 
     // @spec WCTL-SETUP-010
