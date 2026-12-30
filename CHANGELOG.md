@@ -2,11 +2,11 @@
 
 ## Unreleased
 
-This will be 0.2.0, the first release. Every build before it calls itself 0.1.0. **Nothing has been released yet.**
+This will be 0.2.0, the first release. Builds from before it call themselves 0.1.0 or 0.2.0. **Nothing has been released yet.**
 
 ### Changed: action needed
 
-**Before you switch.** Let agents finish with the old copy first, or let their claims expire and recover them, because claims made by an older version have no identity. Then replace every old copy. See *The ledger* below for the reason.
+**Before you switch.** Let agents finish with the old copy first, or let their claims expire and recover them, because claims made by an older version have no identity. Then replace every copy from before the release, whatever version it names. See *The ledger* below for the reason.
 
 Finishing and handing back:
 
@@ -50,11 +50,11 @@ Output that programs read:
 The ledger:
 
 - **It has a format number now, 1.** A copy refuses a ledger with a higher number than it knows. The first command that writes upgrades an older ledger. Commands that only read never create or upgrade one, and that now includes `status`, `context` and `integrate status`.
-- **Copies that call themselves 0.1.0 do not know that number.** They can still open an upgraded ledger and write to it, without identities, scope checks at review, `workctl.toml`, the target branch or trust. workctl cannot prevent that. Do not mix them with this version on one ledger.
+- **Copies from before that number do not know it.** They call themselves 0.1.0, as some later ones do too. They can still open an upgraded ledger and write to it, without identities, scope checks at review, `workctl.toml`, the target branch or trust. workctl cannot prevent that. Do not mix them with this version on one ledger.
 
 Installing:
 
-- The installers put their folder at the front of your `PATH`, and name every other copy of workctl that they find there. The one for Linux and macOS changes no profile if the folder is on your `PATH` already, if it does not know your shell, or if it cannot write the profile.
+- The installers put their folder at the front of your `PATH`, on Windows at the front of the one of your user account, which comes after the one of the system. They name every other copy of workctl that they find there. The one for Linux and macOS changes no profile if the folder is on your `PATH` already, if it does not know your shell, or if it cannot write the profile.
 
 ### Added
 

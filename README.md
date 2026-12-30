@@ -332,7 +332,7 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 - **Ignored files are not counted** as unfinished work. They stay in place, and a new owner does not hear about them.
 - **Ignored files can influence the checks.** `verify` says how many there are, because a test can pass thanks to a file that nobody else has. It does not refuse them.
 - **A slow publication makes others wait.** While `publish` updates the target branch and its checkout, other commands that write wait for up to 60 seconds and then fail with a message. Repeat them.
-- **Old copies.** Copies of workctl that call themselves 0.1.0 can still open the ledger of this version and write to it, without its rules. Replace them. Later copies refuse a ledger that is newer than they are.
+- **Old copies.** A copy that was built during development, before the first release, may write to the ledger of this version without its rules. Its version number does not tell: such copies call themselves 0.1.0 or 0.2.0. Let the agents finish, then replace all of them. A copy from a release refuses a ledger that is newer than it is.
 - **Trust covers the command, not what it runs.** Approving `npm test` approves whatever `package.json` says at the time, including in a candidate you have not read. Checks run with your permissions and no sandbox.
 - **Trust is cooperative too.** Any process that can run workctl as you can also run `workctl trust --accept`.
 - **No shell for checks.** Each check is a program with exact arguments. For pipes or variables, call a script. On Windows, `.cmd` and `.bat` programs such as `npm` still pass through `cmd.exe`.
@@ -342,7 +342,7 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 
 The oldest version of Git tested is 2.39.5, and of Rust 1.100. `cargo install` puts `workctl` into `~/.cargo/bin`, which Rust adds to your `PATH`. The C compiler is for the bundled SQLite. From a checkout, use `cargo install --locked --path crates/workctl`.
 
-For every pull request and every change to `main`, GitHub runs the tests on Windows, Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+For every pull request and every change to `main`, GitHub runs the tests on Windows and Linux with x86_64 processors and on macOS with Apple silicon. **Linux on Arm and Intel Macs have never been tested.** The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
 
 An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
 

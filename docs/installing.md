@@ -12,31 +12,33 @@ In the end it names every other `workctl` that it finds on your `PATH`, and says
 
 | System | Binary |
 | --- | --- |
-| Windows | x86_64, which also runs on Windows 11 on Arm |
+| Windows | x86_64 |
 | macOS | Apple silicon and Intel |
 | Linux | x86_64 and arm64, statically linked |
 
-While the repository is private, you need access to it and the [GitHub CLI](https://cli.github.com), logged in with `gh auth login`:
+**What has been tested:** Windows and Linux on x86_64, and macOS on Apple silicon. **workctl has never been run on Linux on Arm or on an Intel Mac.** Windows 11 on Arm can run programs for x86_64, but nobody has tried workctl there. The [portability plan](portability-test-plan.md) has the details.
 
-```sh
-# Linux and macOS
-gh release download --repo mohamedrchalal/workctl --pattern install.sh --output - | sh
-```
+You need no GitHub account. On Windows, run this in PowerShell:
 
 ```powershell
-# Windows
-gh release download --repo mohamedrchalal/workctl --pattern install.ps1 --output - | Out-String | Invoke-Expression
+irm https://github.com/mohamedrchalal/workctl/releases/latest/download/install.ps1 | iex
 ```
 
-If the repository becomes public, `curl` is enough:
+On macOS and Linux you need `curl`:
 
 ```sh
 curl -fsSL https://github.com/mohamedrchalal/workctl/releases/latest/download/install.sh | sh
 ```
 
+You can also download the binary for your system from the [releases](https://github.com/mohamedrchalal/workctl/releases) and put it on your `PATH` as `workctl`. On macOS and Linux, make it executable with `chmod +x`. Such a copy cannot use `workctl update`.
+
+**If you have a copy that was built before the first release**, let the agents finish and then replace it. Its version number does not tell what it can do: such copies call themselves 0.1.0 or 0.2.0. If the installer put it there, delete `workctl` from `~/.workctl/bin` first, because an update to the same number changes nothing.
+
+`workctl licenses` prints the licenses of workctl and of everything in it. The release has the same text as `LICENSES.txt`.
+
 | Variable | Effect |
 | --- | --- |
-| `WORKCTL_VERSION=0.2.1` | Install this version and stay on it |
+| `WORKCTL_VERSION=0.2.0` | Install this version and stay on it |
 | `WORKCTL_HOME=<DIR>` | Install into `<DIR>/bin` |
 | `WORKCTL_NO_MODIFY_PATH=1` | Leave your `PATH` alone |
 | `WORKCTL_RELEASE_URL=<URL>` | Download from a mirror. Also used by `workctl update` |
@@ -46,15 +48,17 @@ curl -fsSL https://github.com/mohamedrchalal/workctl/releases/latest/download/in
 ```sh
 workctl update --check         # what is installed and what is available
 workctl update                 # install the latest version
-workctl update --to 0.2.1      # install this version and stay on it
-workctl update --rollback      # go back to the version before, and stay on it
+workctl update --to 0.2.0      # install this version and stay on it
+workctl update --rollback      # go back to the version before, if there was one, and stay on it
 workctl update --unpin         # stop staying on one version
 workctl update --auto on       # update by itself; off by default, and refused without a signing key
 ```
 
+**For now, updates happen only when you run `workctl update`.** The project has no signing key, and workctl does not update by itself without one.
+
 A new binary replaces the old one only if its checksum matches, it starts, and it names the expected version. A copy that was built with a signing key also requires a valid signature. Otherwise nothing changes. The old one stays beside it as `workctl-previous`. If a new version does not even start, run `~/.workctl/bin/workctl-previous update --rollback`.
 
-**Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference: it can open a newer ledger and damage it. Expect that of every copy that calls itself 0.1.0, and do not use one in a clone where a newer one has worked.
+**Ledgers.** `--to` and `--rollback` say so if the other version uses a different ledger format, or is too old to report one. They do not refuse. A version with a lower format refuses ledgers that a newer one has written. A version that reports none does not notice the difference: it can open a newer ledger and damage it. Only copies from before the first release do that. Do not use one in a clone where a newer one has worked.
 
 **Automatic updates do not work yet.** They need releases that are signed, and a copy that was built with the public key to check them. The project has no key so far: `crates/workctl/release-key.pub` is empty, every copy refuses `--auto on`, and a copy in which it was already on installs nothing and says so once a day. The owner has to [create a key and make a release with it](releasing.md#the-signing-key) first.
 
@@ -92,7 +96,7 @@ Only if a version from before these notes was interrupted, workctl may be unable
 | --- | --- | --- |
 | Checksum | the installers and `workctl update` | The file is the one listed in the release. It does not show who made the release: someone who can publish releases can replace both. |
 | Signature | `workctl update`, in copies built with a signing key | The owner approved the release, with a key that is not on GitHub. |
-| Build attestation, only if the repository is public | you, with `gh attestation verify <FILE> --repo mohamedrchalal/workctl` | GitHub built the file from this repository. |
+| Build attestation | you, with `gh attestation verify <FILE> --repo mohamedrchalal/workctl --source-ref refs/tags/v<VERSION>` | GitHub built the file from this repository, at the tag of that version. |
 
 **There is no signing key yet.** Until there is one, `workctl update` checks for damage only, and says so. `workctl update --check` shows whether your copy has a key and, if it has one, whether the signature of the latest release is valid.
 

@@ -5,13 +5,14 @@
 ## Before the first release
 
 1. **Read the licenses** that `workctl licenses` prints. Every copy and every release has them, as described [below](#the-licenses).
-2. **Decide who should be able to download.** While the repository is private, installing takes access and a GitHub login.
-3. **Get CI green on Linux, macOS and Windows.** It runs for every pull request and every change to `main`, and GitHub shows the state of the latest run. The first one failed, because of faults in the tests. The [portability plan](portability-test-plan.md#the-first-run-on-github) says what it showed. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
-4. In the repository settings, turn on **release immutability**, so that a published tag or file cannot be replaced, and protect `main` and `v*` tags. Not every plan offers these for private repositories.
-5. Check your Actions budget. Private repositories pay for minutes beyond the included ones, and macOS and Windows cost more than Linux.
-6. **Decide about a signing key**, described in the next section. You can publish without one. Then nobody can have automatic updates, and a manual update shows only that the download is not damaged, not who made it.
+2. **Get CI green on Linux, macOS and Windows**, for the commit that you are going to tag. It runs for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and the job for `macos-15` ends after 15 minutes without a single step. That says nothing about workctl. Choose **Re-run failed jobs**. The release workflow is another one and has never run. It also builds for Linux on arm64 and for Intel Macs, where workctl has never been compiled.
+3. **Protect what people download.** In the settings of the repository:
+   - Under **Rulesets**, a branch ruleset for `main` that restricts deletions, blocks force pushes and requires a pull request with **0** approvals. With one or more, somebody who works alone cannot merge.
+   - A tag ruleset for `v*` that restricts creations, updates and deletions, with **Repository admin** in the bypass list. Without that entry nobody can push a version tag.
+   - Under **General**, in the section *Releases*, **Enable release immutability**, so that nobody can replace a published file or move its tag. It applies to releases that are published afterwards.
+4. **Decide about a signing key**, described in the next section. You can publish without one. Then nobody can have automatic updates, and a manual update shows only that the download is not damaged, not who made it.
 
-The first release is 0.2.0. Every build before it calls itself 0.1.0. Those builds do not know the number of the ledger format and can write to a ledger that 0.2.0 has upgraded, so ask people to replace them.
+The first release is 0.2.0. Builds from before it call themselves 0.1.0 or 0.2.0, and the number does not say what they can do. Some of those with 0.1.0 do not know the number of the ledger format and can write to a ledger that 0.2.0 has upgraded. So ask people to replace all of them.
 
 ## The signing key
 
@@ -44,7 +45,7 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
 1. Set `version` in `Cargo.toml`, run `cargo build` to update `Cargo.lock`, [write the licenses again](#the-licenses) if the tests ask for it, and give the version a section in `CHANGELOG.md`. **Raise the series** (0.2 to 0.3, or 1.x to 2.0) if old and new binaries must not share a ledger, or if commands change in a way that breaks callers. Automatic updates rely on this.
 2. Merge to `main` and wait for CI.
 3. Tag that commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
-4. The workflow checks the tag, repeats CI, builds and tests five binaries, installs each one with the real installer, and creates a draft with the licenses and checksums.
+4. The workflow checks the tag, repeats CI, tests workctl and builds it on five systems, installs each binary with the real installer, and creates a draft with the licenses and checksums.
 5. Download the draft to your computer, check it, and try the binary for your system:
 
    ```sh
@@ -63,7 +64,13 @@ The text for musl, `crates/workctl/src/licenses/musl.txt`, is the file `COPYRIGH
    Keep `-x`: updates look for exactly this name, and newer versions of minisign choose another one for some keys. One signature is enough, because `SHA256SUMS` lists every other file.
 7. Publish the draft as the latest release. From then on, `workctl update` finds it. Copies with a signing key and automatic updates install it by themselves, if it is of the same series.
 
-Your signature says that you approve these files. It does not say that GitHub built them from the tagged commit. In a public repository, check that with `gh attestation verify <FILE> --repo mohamedrchalal/workctl` before you sign.
+Your signature says that you approve these files. It does not say that GitHub built them from the tagged commit. Check that for every binary before you sign or publish. `--source-digest` takes the commit that you tagged, in full:
+
+```sh
+gh attestation verify <FILE> --repo mohamedrchalal/workctl \
+  --signer-workflow mohamedrchalal/workctl/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.2.0 --source-digest <COMMIT>
+```
 
 For the first release, also remove the "not available yet" notes in the README and in [Installing](installing.md).
 
@@ -83,4 +90,4 @@ Copies that skipped the version from step 2 refuse everything after it, and do n
 
 ## If a release is bad
 
-Publish a fixed version with a higher number. Users can go back at once with `workctl update --rollback`, and stay there until they unpin. If the bad version raised the ledger format, the version before refuses every ledger that it has upgraded, so in that case the fix has to come forward. To stop new downloads in the meantime, mark an older release as the latest. That does not move anyone back.
+Publish a fixed version with a higher number. Users can go back at once with `workctl update --rollback`, and stay there until they unpin. If the bad version raised the ledger format, the version before refuses every ledger that it has upgraded, so in that case the fix has to come forward. To stop new downloads in the meantime, mark an older release as the latest, if there is one. That does not move anyone back.
