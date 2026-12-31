@@ -40,7 +40,7 @@ An upgrade is one transaction, and the number is set in the same one. The number
 
 A new ledger is an empty file at first. Then it is switched to WAL mode, and then it gets its tables and its number in one transaction. SQLite does not apply its busy timeout to all of the switch. It reads the ledger and then asks for the write lock while it still holds the read lock. If another connection has the write lock at that moment, both could wait for each other, so SQLite returns `SQLITE_BUSY` at once. `open_db` therefore repeats the switch with short pauses for as long as a command waits for the write lock. Until the tables exist, a command that only reads treats the ledger as missing.
 
-The number cannot protect a ledger from copies that are older than the number itself, which call themselves 0.1.0. They ignore it, and can open a new ledger and write claims without the fields above. That is why `update --to` and `--rollback` ask the other binary for `version --json` and say so when it reports no format.
+The number cannot protect a ledger from copies that do not look at it. Some builds from before the first release are like that, and call themselves 0.1.0 or 0.2.0. They ignore it and can open and change a new ledger, and some of them write claims without the fields above. That is why `update --to` and `--rollback` ask the other binary for `version --json` and say so when it reports no format.
 
 Format 1 is the format of this work. Its columns:
 
@@ -498,6 +498,7 @@ The installers put the binary in a directory of its own with an `update.json`. T
 - `handoff.rs`: `finish`, `reopen` and the commit that a submission is pinned to.
 - `hook.rs`: `verify-write`, by hand or as a Git hook, the rule for merge candidates, and the installation of the hook.
 - `version.rs`: `version`, with the ledger format for other programs.
+- `licenses.rs`, `licenses/notices.txt` and `licenses/musl.txt`: `workctl licenses`. `examples/licenses.rs` writes the notices.
 - `integration_cli.rs`: Arguments and output of `integrate` and `mark-done`.
 - `integration_identity.rs`: The caller's proof that it holds a review.
 - `integration_scope.rs`: What a candidate or a landed submission changed, compared with what its task may change.

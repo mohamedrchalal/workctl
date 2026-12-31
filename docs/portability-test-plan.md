@@ -4,9 +4,9 @@ This page says what has run where, which gaps the first review found, and what h
 
 ## Verdict
 
-**Not ready for a portable release.** On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is none, because workctl has never been compiled there. The workflow that builds a release has never run.
+**Tested on three systems, new on two.** A release has programs for five. On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is no run from before 0.2.0. The workflow that builds a release is the first to compile and test workctl there. Its run for a version tag has the results, and nobody has tried those two by hand.
 
-CI runs the tests on Linux, macOS and Windows for every pull request and every change to `main`. GitHub shows the state of the latest run. This page does not follow it.
+The tests are scheduled on Linux, macOS and Windows for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and then those on macOS do not run. GitHub shows the state of the latest run. This page does not follow it.
 
 | Platform | Evidence at `86bc171`, on 2026-12-29 |
 |---|---|
@@ -16,7 +16,7 @@ CI runs the tests on Linux, macOS and Windows for every pull request and every c
 | The same with Git 2.56.1 | Debug build: 399 of 399. Release build: 283 of 283. Formatting, clippy, `spec-check`, `config --check` and the recovery demo pass, in a checkout like the one on GitHub: one commit, no local branch and no Git identity |
 | The same with the temp folder behind a link, as on macOS, once with each Git | Debug build: 399 of 399. Release build: 283 of 283 |
 | Ubuntu 24.04 x86_64, macOS 15 on Apple silicon and Windows Server 2025 x86_64, all on GitHub | At `9e7f787`: debug and release tests pass on all three. The [first run](#the-first-run-on-github), at `5d8068f`, failed |
-| Linux on arm64, macOS on Intel | None |
+| Linux on arm64, macOS on Intel | None at that commit |
 
 All used Rust 1.100. `86bc171` is the last commit that changed code, tests or the workflow. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
 

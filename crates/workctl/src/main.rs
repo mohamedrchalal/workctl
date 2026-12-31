@@ -24,6 +24,7 @@ mod integration_git;
 mod integration_identity;
 mod integration_scope;
 mod lease;
+mod licenses;
 mod output;
 mod prompt;
 mod readiness;
@@ -117,6 +118,8 @@ enum Command {
     /// Update this copy of workctl, pin it to a version, or go back to the previous one.
     /// Only for copies made by the installer.
     Update(update::UpdateArgs),
+    /// Print the licenses of workctl and of everything in it.
+    Licenses,
     /// Print the version, or with `--json` also the ledger format it writes.
     Version(version::VersionArgs),
 }
@@ -164,6 +167,7 @@ fn run() -> Result<ExitCode> {
         Command::Doctor(args) => return doctor::run(&args),
         Command::Timeline(args) => timeline::run(&args)?,
         Command::Update(args) => update::run(&args)?,
+        Command::Licenses => licenses::run()?,
         Command::Version(args) => version::run(&args)?,
     }
     Ok(ExitCode::SUCCESS)

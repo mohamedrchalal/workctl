@@ -118,12 +118,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Add the installers, font licenses and checksums
+      - name: Add the installers, licenses and checksums
         run: |
           cp scripts/install.sh scripts/install.ps1 dist/
-          cat crates/workctl/src/dashboard/assets/fonts/*-LICENSE.txt > dist/FONT-LICENSES.txt
+          cp crates/workctl/src/licenses/notices.txt dist/LICENSES.txt
           cd dist
-          test "$(ls workctl-* | wc -l)" -eq 5
+          # Exactly these five programs, in the order of `sort`.
+          printf "workctl-$VERSION-%s\n" linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64 windows-x86_64.exe > ../programs
+          ls workctl-* | LC_ALL=C sort | diff ../programs -
           sha256sum -- * > ../SHA256SUMS
           mv ../SHA256SUMS .
           cat SHA256SUMS

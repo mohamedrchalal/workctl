@@ -14,7 +14,7 @@ Every line was compared with the code at `b2e2f1e`. F14, F24 and what this page 
 | F2 | High | `gc-worktrees --apply` deleted ignored files and nested worktrees that its report did not mention. | Fixed. Ignored files are listed and keep the checkout, unless you override it. Nested worktrees and repositories always keep it. | WCTL-GC-005, WCTL-GC-006, `gc/contents.rs` |
 | F3 | High | Cleaning up a checkout with a Windows junction deleted a file behind it. | Fixed. A junction or folder link on Windows keeps the checkout, without an override. Limit: see [cleanup](#still-open). | WCTL-GC-006, `gc/contents.rs` |
 | F4 | Medium | An interrupted update could leave no `workctl.exe` and no way back. | Fixed. The previous copy is only moved aside, and the next `update` command repairs an interruption. On Windows that can mean starting it from `workctl-previous.exe`. | WCTL-UPD-005, WCTL-UPD-006, `update/install.rs` |
-| F5 | Medium | The ledger had no format number, so an old copy could write to a newer ledger. | Fixed from now on. Limit: copies that call themselves 0.1.0 do not look at the number. `--to` and `--rollback` warn about other formats. | WCTL-VER-001 to WCTL-VER-003, WCTL-UPD-007, `db.rs` |
+| F5 | Medium | The ledger had no format number, so an old copy could write to a newer ledger. | Fixed from now on. Limit: some builds from before the first release do not look at it. They call themselves 0.1.0 or 0.2.0. `--to` and `--rollback` warn about other formats. | WCTL-VER-001 to WCTL-VER-003, WCTL-UPD-007, `db.rs` |
 | F6 | Medium | `finish` accepted uncommitted work and submissions without a commit. | Fixed. It refuses both. The overrides are recorded. | WCTL-HAND-001, WCTL-HAND-002, `handoff.rs` |
 | F7 | Medium | An expired claim could be finished although somebody else had claimed overlapping work. | Fixed. `finish` follows the same rule as `heartbeat`. | WCTL-HAND-003, WCTL-LEASE-005, `handoff.rs` |
 | F8 | Medium | `gc-worktrees` recognized a checkout by its branch name and removed some that workctl had not made. | Fixed. It has to be at the place that the ledger recorded for the task. | WCTL-GC-004, `gc/ownership.rs` |
@@ -63,8 +63,8 @@ One rule is behind all of them: refuse first, and let somebody override with an 
 Needs the owner:
 
 - **There is no signing key.** `crates/workctl/release-key.pub` is empty. Until that changes, an update detects damage but not a forged release, and automatic updates are refused. [Releasing](releasing.md#the-signing-key) has the steps. The installers never check a signature, also with a key.
-- **There is no release.** The list is under [Before the first release](releasing.md#before-the-first-release).
-- **Look at CI before you rely on a platform.** It runs on Linux, macOS and Windows, and GitHub shows the state of the latest run. The first one compiled workctl on all three and then failed because of faults in the tests: 397 of 399 debug tests passed on Linux, 396 of 399 on macOS and 397 of 401 on Windows. It did not reach the release build. See the [portability plan](portability-test-plan.md#the-first-run-on-github). The release workflow has never run.
+- **The first release has to be published.** The steps are under [Every release](releasing.md#every-release), and the [releases page](https://github.com/mohamedrchalal/workctl/releases) shows whether it has happened.
+- **Look at CI before you rely on a platform.** It runs on Linux, macOS and Windows, and GitHub shows the state of the latest run. The first one compiled workctl on all three and then failed because of faults in the tests: 397 of 399 debug tests passed on Linux, 396 of 399 on macOS and 397 of 401 on Windows. It did not reach the release build. See the [portability plan](portability-test-plan.md#the-first-run-on-github). The release workflow is the only one that covers Linux on arm64 and Intel Macs.
 
 Work that is left:
 
@@ -78,5 +78,5 @@ Limits of the approach. They are not going away by themselves:
 - **Cleanup** cannot notice a program that writes into a checkout between the last inspection and the removal. On Linux and macOS, it recognizes mounted folders only if they are on another file system.
 - **`finish`** has the same gap: a file that is written while it looks is not noticed. It notices that somebody moved the checkout only in some cases.
 - **A scope such as `src`**, without a slash at the end, means a file of that name. `add` does not warn if it is a folder.
-- **Old copies** that call themselves 0.1.0 can open and change a ledger of this version.
+- **Old copies:** some builds from before the first release do not look at the number of the ledger format. They can open and change a ledger of this version. The version that they name, 0.1.0 or 0.2.0, does not tell which ones.
 - **A publication of more than 60 seconds** makes other commands fail. They change nothing then and can be repeated.

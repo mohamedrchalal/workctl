@@ -10,13 +10,13 @@ Everything stays on your machine: one binary, one SQLite file inside your reposi
 
 **workctl coordinates agents that play along. It is not a sandbox.** [What you can rely on](#what-you-can-rely-on) says what it enforces, what depends on the agents and what it does not cover.
 
-> **Status:** early development, version 0.2.0. There is no release to download yet, so step 1 below builds it from source.
+> **Status:** early development, version 0.2.0. **There is no download yet**, so step 1 below builds it from source. If the [releases page](https://github.com/mohamedrchalal/workctl/releases) shows a version by now, you can [install that one](docs/installing.md) instead.
 
 Designed and directed by Mohamed Chalal. Built with coding agents (Claude Code and Codex).
 
 ## Quickstart
 
-**1. Install workctl.** You need Git 2.36 or later. Until there is a release to download, you also need a recent [Rust](https://rustup.rs) and a C compiler:
+**1. Install workctl.** You need Git 2.36 or later. To build workctl, you also need a recent [Rust](https://rustup.rs) and a C compiler:
 
 ```sh
 cargo install --locked --git https://github.com/mohamedrchalal/workctl
@@ -332,7 +332,7 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 - **Ignored files are not counted** as unfinished work. They stay in place, and a new owner does not hear about them.
 - **Ignored files can influence the checks.** `verify` says how many there are, because a test can pass thanks to a file that nobody else has. It does not refuse them.
 - **A slow publication makes others wait.** While `publish` updates the target branch and its checkout, other commands that write wait for up to 60 seconds and then fail with a message. Repeat them.
-- **Old copies.** Copies of workctl that call themselves 0.1.0 can still open the ledger of this version and write to it, without its rules. Replace them. Later copies refuse a ledger that is newer than they are.
+- **Old copies.** A copy that was built during development, before the first release, may write to the ledger of this version without its rules. Its version number does not tell: such copies call themselves 0.1.0 or 0.2.0. Let the agents finish, then replace all of them. A copy from a release refuses a ledger that is newer than it is.
 - **Trust covers the command, not what it runs.** Approving `npm test` approves whatever `package.json` says at the time, including in a candidate you have not read. Checks run with your permissions and no sandbox.
 - **Trust is cooperative too.** Any process that can run workctl as you can also run `workctl trust --accept`.
 - **No shell for checks.** Each check is a program with exact arguments. For pipes or variables, call a script. On Windows, `.cmd` and `.bat` programs such as `npm` still pass through `cmd.exe`.
@@ -342,9 +342,9 @@ Approval is stored in the ledger, the SQLite file inside your Git directory. It 
 
 The oldest version of Git tested is 2.39.5, and of Rust 1.100. `cargo install` puts `workctl` into `~/.cargo/bin`, which Rust adds to your `PATH`. The C compiler is for the bundled SQLite. From a checkout, use `cargo install --locked --path crates/workctl`.
 
-For every pull request and every change to `main`, GitHub runs the tests on Windows, Linux and macOS. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
+The tests are scheduled on GitHub for every pull request and every change to `main`: on Windows and Linux with x86_64 processors and on macOS with Apple silicon. Sometimes GitHub has no Mac free, and then those on macOS do not run. **On Linux on Arm and on Intel Macs, workctl had never run before 0.2.0.** The workflow that builds a release is the first to run the tests there. The [portability plan](docs/portability-test-plan.md) says exactly what has run where.
 
-An installer for prebuilt binaries, with checksums, updates, pinning and rollback, is written and tested, but has not been used for a real release. [Installing and updating](docs/installing.md) describes it.
+A release also has an installer for finished programs, with checksums, updates, pinning and rollback. [Installing and updating](docs/installing.md) describes it.
 
 ## Development
 
@@ -370,4 +370,4 @@ workctl is developed with workctl. [AGENTS.md](AGENTS.md) describes how, and app
 
 ## License
 
-Use workctl under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer.
+Use workctl under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you prefer. `workctl licenses` prints both, and the notices of everything else that is in the program.

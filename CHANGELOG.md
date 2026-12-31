@@ -1,12 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
-This will be 0.2.0, the first release. Every build before it calls itself 0.1.0. **Nothing has been released yet.**
+The first version to be released. The [releases page](https://github.com/mohamedrchalal/workctl/releases) shows whether it is published. Builds from before it call themselves 0.1.0 or 0.2.0.
+
+- Programs for Windows on x86_64, macOS on Apple silicon and Intel, and Linux on x86_64 and arm64. **On Intel Macs and on Linux on arm64, workctl had never run before this release.** For Windows and Linux on x86_64 and for macOS on Apple silicon, tests are scheduled for every pull request and every push to `main`.
+- Updates happen only when you run `workctl update`, because the project has no signing key yet.
 
 ### Changed: action needed
 
-**Before you switch.** Let agents finish with the old copy first, or let their claims expire and recover them, because claims made by an older version have no identity. Then replace every old copy. See *The ledger* below for the reason.
+**Before you switch.** Let agents finish with the old copy first, or let their claims expire and recover them, because some of the older builds made claims without an identity. Then replace every copy from before the release, whatever version it names. See *The ledger* below for the reason.
 
 Finishing and handing back:
 
@@ -50,17 +53,18 @@ Output that programs read:
 The ledger:
 
 - **It has a format number now, 1.** A copy refuses a ledger with a higher number than it knows. The first command that writes upgrades an older ledger. Commands that only read never create or upgrade one, and that now includes `status`, `context` and `integrate status`.
-- **Copies that call themselves 0.1.0 do not know that number.** They can still open an upgraded ledger and write to it, without identities, scope checks at review, `workctl.toml`, the target branch or trust. workctl cannot prevent that. Do not mix them with this version on one ledger.
+- **Some builds from before the release do not look at that number.** They call themselves 0.1.0 or 0.2.0, as those do that look at it. They can still open an upgraded ledger and write to it, some of them without identities, scope checks at review, `workctl.toml`, the target branch or trust. workctl cannot prevent that. Replace all copies from before the release, and do not mix them with this version on one ledger.
 
 Installing:
 
-- The installers put their folder at the front of your `PATH`, and name every other copy of workctl that they find there. The one for Linux and macOS changes no profile if the folder is on your `PATH` already, if it does not know your shell, or if it cannot write the profile.
+- The installers put their folder at the front of your `PATH`, on Windows at the front of the one of your user account, which comes after the one of the system. They name every other copy of workctl that they find there. The one for Linux and macOS changes no profile if the folder is on your `PATH` already, if it does not know your shell, or if it cannot write the profile.
 
 ### Added
 
 - **`workctl init` sets up the checks.** At a terminal it asks which command proves that the project works, suggests one that it finds, commits the answer as `workctl.toml` and approves it. `init --check "npm test"` does the same without that question. Until now, somebody had to write and commit the file, and copy a digest into `workctl trust --accept`. In a clone whose checks are not approved yet, `init` shows them and asks.
 - In a repository without `main`, `workctl init` asks at a terminal whether to publish to the current branch, such as `master`.
 - `workctl init` offers the commit hook at a terminal. `--hook` still installs it without a question.
+- `workctl licenses` prints the licenses of workctl and the notices of everything in the released programs. A release has the same text as `LICENSES.txt`.
 - `workctl guide` prints what an agent has to know to work in the repository. Telling an agent to run it is all the instruction it needs.
 - A review of a project that names no check, and has no `justfile` either, says how to name one. If a check leaves files behind, `verify` names the check and the files.
 - `workctl init --hook` installs a `pre-commit` hook that runs `verify-write` in task checkouts and lets all other commits pass. It never changes a hook that somebody else wrote. `git commit --no-verify` skips it, as any hook, and Git does not run it for a merge without conflicts. A refusal on a detached HEAD says how to get back to the task's branch, also in the middle of a merge, `git am`, cherry-pick or revert.
@@ -73,7 +77,7 @@ Installing:
 - `init` makes an empty first commit in a repository without any, and points out a missing `main`.
 - `workctl update` installs released binaries after checking their SHA-256, with `--check`, `--to`, `--rollback`, `--unpin` and `--auto on|off`. It works only for copies made by the new installers, `scripts/install.sh` and `scripts/install.ps1`. An interrupted update is repaired by the next `update` command.
 - Releases can be signed with a key that is kept off GitHub. **The project has no key yet.** Until it has one, `update` detects only damage, not a forged release, and automatic updates are refused. See [Releasing](docs/releasing.md#the-signing-key).
-- GitHub Actions workflows that test every pull request and every change to `main` on Linux, macOS and Windows, and draft a release for a version tag. **The one for releases has never run.**
+- GitHub Actions workflows that schedule the tests on Linux, macOS and Windows for every pull request and every change to `main`, and draft a release for a version tag.
 - `workctl recover <ID>` inspects interrupted work without changing it. `--resume` hands it to a new owner in place.
 - `recovery_required` status in `ready --all`, `explain`, `status`, `summary`, `doctor` and the dashboard, all from one decision function.
 - `claim --json` and `recover --json`, both with `schema_version`.
