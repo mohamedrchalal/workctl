@@ -2,14 +2,14 @@ import {test,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,execFileSync} from 'node:child_process';
 import {createServer,request} from 'node:http';
-import {cpSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,existsSync,linkSync,lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync,renameSync,rmdirSync,rmSync,symlinkSync,unlinkSync,writeFileSync} from 'node:fs';
 import {createServer as listen} from 'node:net';
-import {join} from 'node:path';
+import {join,parse} from 'node:path';
 import {randomBytes} from 'node:crypto';
 import {fixture} from './fixture.mjs';
 import {fetchSnapshot} from './plugin/worker.mjs';
 import {call,mac,proof,sign} from './plugin/client.mjs';
-import {confirmPrivate,preparePrivate,strangers} from './private-folder.mjs';
+import {confirmPrivate,preparePrivate,strangers,sweep} from './private-folder.mjs';
 
 // A full copy with its own port, private folder and ledger. Nothing here
 // reads the real service.json target, key or ledgers.
@@ -239,6 +239,107 @@ test('it refuses to start when the rights cannot be corrected or checked',{skip:
   const root=process.env.SystemRoot;
   process.env.SystemRoot=join(f.root,'no-tools');
   try{assert.throws(()=>preparePrivate(home),/no-tools/)}finally{process.env.SystemRoot=root}
+});
+const windows={skip:process.platform!=='win32'};
+const rights=path=>execFileSync('icacls.exe',[path],{encoding:'utf8'}).replace(path,'').split('\n').filter(l=>/:\(/.test(l)).map(l=>l.trim()).join('\n');
+const grant=(path,...who)=>execFileSync('icacls.exe',[path,'/grant',...who]);
+test('nothing in tmp stays open to another account, at any depth, and nothing there is lost',windows,async()=>{
+  await braids('start');await braids('stop');
+  const deep=join(home,'tmp','one','two'),own=join(home,'tmp','braids-shared');
+  mkdirSync(deep,{recursive:true});mkdirSync(own);
+  const all=[join(home,'tmp','loose.txt'),join(deep,'loose é.txt'),join(own,'notes.txt')];
+  for(const path of all){writeFileSync(path,'kept');grant(path,'*S-1-1-0:R')}
+  grant(deep,'*S-1-5-32-544:(OI)(CI)F');
+  execFileSync('attrib.exe',['+h','+s',all[1]]);
+  try{
+    const key=readFileSync(join(home,'web.key'),'utf8'),r=await braids('start');
+    assert.equal(r.code,0,r.out);
+    for(const path of [...all,deep])assert.equal(rights(path).split('\n').length,2,path+'\n'+rights(path));
+    await braids('stop');
+    for(const path of all)assert.equal(readFileSync(path,'utf8'),'kept',path);
+    assert.ok(readFileSync(join(home,'web.key'),'utf8')===key,'the keys were not open');
+  }finally{await braids('stop');for(const name of ['one','braids-shared','loose.txt'])rmSync(join(home,'tmp',name),{recursive:true,force:true})}
+});
+// Every case has something outside that must stay exactly as it is, and another
+// account on the private folder that must still be there: nothing was changed.
+test('a link, a file with two names or the wrong kind of entry stops the start before anything changes',windows,async()=>{
+  const outside=join(f.root,'outside'),inner=join(outside,'braids-abcdef'),file=join(outside,'file.txt');
+  mkdirSync(inner,{recursive:true});
+  for(const path of [file,join(inner,'snapshot.db')]){writeFileSync(path,'{"projects":[]}');grant(path,'*S-1-1-0:R')}
+  const state=()=>[outside,file,inner,join(inner,'snapshot.db'),home].map(p=>rights(p)).join('\n')+readFileSync(file)+readFileSync(join(inner,'snapshot.db'));
+  const junction=p=>symlinkSync(outside,p,'junction');
+  const byVolume=(to,p)=>{
+    const drive=parse(realpathSync.native(to)).root,volume=execFileSync('mountvol.exe',[drive,'/L'],{encoding:'utf8'}).trim();
+    execFileSync('cmd.exe',['/d','/c','mklink','/J',p,volume+realpathSync.native(to).slice(drive.length)]);
+    assert.ok(!lstatSync(p).isSymbolicLink());
+  };
+  const cases=[
+    ['tmp',junction,/is a link to another place/],
+    ['tmp',p=>writeFileSync(p,'x'),/is not a folder/],
+    ['sources.json',p=>linkSync(file,p),/more than one name/],
+    ['sources.json',junction,/is a link to another place/],
+    ['panel.key',p=>linkSync(file,p),/more than one name/],
+    ['web.key',p=>mkdirSync(p),/is not a file/],
+    ['web.key',junction,/is a link to another place/],
+    ['service.log',p=>linkSync(file,p),/more than one name/],
+    [join('tmp','deeper'),junction,/is a link to another place/],
+    [join('tmp','gone'),p=>symlinkSync(join(f.root,'nowhere'),p,'junction'),/is a link to another place/],
+    [join('tmp','gone'),p=>{mkdirSync(join(f.root,'nowhere'));byVolume(join(f.root,'nowhere'),p);rmdirSync(join(f.root,'nowhere'))},/is a link to another place/],
+    // By the number of the volume: lstat calls this an ordinary folder.
+    [join('tmp','volume'),p=>byVolume(outside,p),/is a link to another place/],
+  ];
+  grant(home,'*S-1-5-32-546:(OI)(CI)R');
+  try{
+    for(const [name,make,why] of cases){
+      const path=join(home,name),aside=join(f.root,'aside'),had=existsSync(path);
+      if(had)renameSync(path,aside);
+      try{
+        make(path);
+        const before=state();
+        const r=await braids('start');
+        assert.equal(r.code,1,name+': '+r.out);
+        assert.match(r.out,/^It did not start\.\nTask braids does not use its private folder as it is: /);
+        assert.ok(r.out.includes(path),r.out);assert.match(r.out,why);assert.match(r.out,/Then start again\./);
+        for(const verb of ['status','stop'])await braids(verb);
+        assert.equal(state(),before,name);
+      }finally{
+        // Removes the link and not what it leads to.
+        try{rmdirSync(path)}catch{unlinkSync(path)}
+        if(had)renameSync(aside,path);
+      }
+    }
+    // The same for the private folder itself.
+    const real=join(f.root,'real');
+    renameSync(home,real);
+    mkdirSync(join(real,'tmp','braids-abc123'));
+    try{
+      for(const make of [()=>symlinkSync(real,home,'junction'),()=>byVolume(real,home)]){
+        make();
+        try{
+          const r=await braids('start');
+          await braids('stop');
+          assert.equal(r.code,1,r.out);assert.match(r.out,/is a link to another place/);
+          assert.ok(existsSync(join(real,'tmp','braids-abc123')));
+        }finally{rmdirSync(home)}
+      }
+    }finally{renameSync(real,home)}
+  }finally{execFileSync('icacls.exe',[home,'/remove','*S-1-5-32-546'])}
+  const r=await braids('start');
+  assert.equal(r.code,0,r.out);
+  await braids('stop');
+  assert.deepEqual(readdirSync(join(home,'tmp')),[]);
+});
+test('clearing leftovers never goes through a link',windows,async()=>{
+  const outside=join(f.root,'outside2'),inner=join(outside,'braids-abcdef'),tmp=join(home,'tmp');
+  mkdirSync(inner,{recursive:true});writeFileSync(join(inner,'snapshot.db'),'kept');
+  const kept=()=>assert.equal(readFileSync(join(inner,'snapshot.db'),'utf8'),'kept');
+  rmdirSync(tmp);symlinkSync(outside,tmp,'junction');
+  try{for(const verb of ['status','stop']){await braids(verb);kept()}sweep(home);kept()}
+  finally{rmdirSync(tmp);mkdirSync(tmp)}
+  // The link appears while the service runs, and the service is stopped.
+  assert.equal((await braids('start')).code,0);
+  rmdirSync(tmp);symlinkSync(outside,tmp,'junction');
+  try{await braids('stop');kept()}finally{rmdirSync(tmp);mkdirSync(tmp)}
 });
 test('an access list names the others, however Windows writes them',()=>{
   const me='S-1-5-21-1-2-3-1001',admin='S-1-5-21-1-2-3-500';

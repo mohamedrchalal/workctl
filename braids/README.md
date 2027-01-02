@@ -68,7 +68,9 @@ Without an Orca that grants them, the tasks still show. Like every plugin with i
 
 - It reads the bytes of `.git\workctl.db` and its `-wal` file into memory. It never opens a ledger as a database, never writes to a project and puts no copy of a ledger on the disk.
 - The service listens only on your own computer. Every request must be signed, and each signature works once. A browser gets its key through the link of `braids.cmd open`. To disconnect every browser, stop the service, delete `web.key` in the private folder and start it again.
-- `$HOME\.workctl-braids` holds your project list, the keys and a log. Only your account and Windows itself can open it. Every start checks that, takes away the rights of any other account, and replaces a key that such an account could read. Browsers then need a new link. If the rights cannot be corrected or checked, the service does not start. Any program that runs under your account can read it too.
+- `$HOME\.workctl-braids` holds your project list, the keys and a log. Any program that runs under your account can read it.
+- Every start reads the access lists of that folder and of everything in it, at any depth. It takes away every entry of an account other than yours and Windows itself (SYSTEM). If another account had an entry on the folder or on a key, the keys concerned are replaced, and browsers may need a new link. If an entry cannot be read or taken away, the service does not start. An administrator of the computer can still take access, and nothing is checked while the service runs.
+- The private folder itself may not be a link, and there may be no links in it: no symbolic links, junctions or files with a second name (hard links). If there is one, or if a file of the service is a folder, `braids.cmd start` changes nothing and says which one it is and what to do. The folders above the private folder are not checked.
 - Text that looks like a path, a password, a key or an address is hidden. That is a precaution and not a guarantee, so do not share screenshots without looking.
 - A very large project loses its least useful text first, and the page says what is missing.
 

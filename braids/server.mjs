@@ -6,7 +6,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readLedger,project,links,digest} from './ledger.mjs';
 import {accepts,mac,proof,same,service} from './plugin/client.mjs';
 import {fold} from './plugin/waiting.mjs';
-import {confirmPrivate,preparePrivate,sweep} from './private-folder.mjs';
+import {confirmPrivate,inspect,preparePrivate,sweep} from './private-folder.mjs';
 
 const base=fileURLToPath(new URL('.',import.meta.url));
 
@@ -56,7 +56,8 @@ const here=join(base,'braids.cmd'),ownCommand=/^[\w:\\.-]+$/.test(here)?here:"& 
 export function start({projects,hide=[]},{port,home,command=ownCommand}=service) {
   // A name that could never match would hide nothing without a word.
   if(!Array.isArray(hide)||hide.some(name=>typeof name!=='string'||!fold(name)))throw Error('"hide" in sources.json must be a list of names, each with a letter or digit.');
-  const work=preparePrivate(home),started=Date.now();
+  preparePrivate(home);
+  const started=Date.now();
   const host='127.0.0.1:'+port;
   const key=randomBytes(32).toString('hex');
   // For browsers: a key that stays the same over restarts, a value that does not,
@@ -180,7 +181,7 @@ export function start({projects,hide=[]},{port,home,command=ownCommand}=service)
   server.keepAliveTimeout=5000;
   // Only the program that owns the port touches the key and old copies.
   return server.listen(port,'127.0.0.1',()=>{
-    sweep(work);
+    sweep(home);
     webKey=viewKey(home);
     writeFileSync(join(home,'panel.key'),key,{mode:0o600});
     writeFileSync(join(home,'service.pid'),String(process.pid));
@@ -192,7 +193,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   // It has no window, so a failure goes to the log that "braids start" shows.
   const fail=error=>{
     const text=error.code==='EADDRINUSE'?'Port '+service.port+' is already in use.':error.stack||String(error);
-    try{appendFileSync(join(service.home,'service.log'),new Date().toISOString()+' '+text+'\n')}catch{}
+    try{inspect(service.home);appendFileSync(join(service.home,'service.log'),new Date().toISOString()+' '+text+'\n')}catch{}
     console.error(text);
     process.exit(3);
   };

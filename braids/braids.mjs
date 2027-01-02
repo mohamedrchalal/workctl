@@ -60,7 +60,7 @@ const commands={
     const s=await ours();
     if(s){show(s,'Running.');return 0}
     if(await taken())return foreign();
-    sweep(join(home,'tmp'));
+    sweep(home);
     console.log('Not running.');
     return 1;
   },
@@ -103,14 +103,14 @@ const commands={
     const s=await ours();
     if(!s){
       if(await taken())return foreign();
-      sweep(join(home,'tmp'));
+      sweep(home);
       console.log('Not running, nothing to stop.');
       return 0;
     }
     await call('/stop').catch(()=>null);
     // The port is free a moment before the process has ended. Wait for both.
     for(let i=0;i<40;i++){
-      if(!alive(s.pid)&&!await taken()){sweep(join(home,'tmp'));console.log('Stopped.');return 0}
+      if(!alive(s.pid)&&!await taken()){sweep(home);console.log('Stopped.');return 0}
       await pause(150);
     }
     console.log('It was asked to stop but has not ended. Try again.');
