@@ -1052,33 +1052,56 @@ fn an_edit_to_a_tracked_file_named_like_the_temporary_lease_survives() -> Result
     Ok(())
 }
 
-/// Where the disk tells letter case apart, a file of the project with other letters is not in the
-/// way, and what an interrupted claim left can go.
+/// A tracked name may be the temporary lease itself or a separate file.
 // @spec WCTL-LEASE-009, WCTL-REC-005
 #[test]
 fn a_leftover_beside_a_tracked_name_in_other_letters_is_replaced() -> Result<()> {
-    let folder = folder::create("workctl recovery")?;
-    // Windows can do that for an empty folder and those made in it later.
+    check_other_letters(folder::create("workctl recovery")?)?;
     #[cfg(windows)]
-    let _ = command::at(None, "fsutil")
-        .args(["file", "setCaseSensitiveInfo"])
-        .arg(&*folder)
-        .arg("enable")
-        .output();
+    {
+        let folder = folder::create("workctl recovery")?;
+        // Also try with case sensitivity enabled on Windows, where new folders inherit it.
+        let _ = command::at(None, "fsutil")
+            .args(["file", "setCaseSensitiveInfo"])
+            .arg(&*folder)
+            .arg("enable")
+            .output();
+        check_other_letters(folder)?;
+    }
+    Ok(())
+}
+
+fn check_other_letters(folder: Folder) -> Result<()> {
     let lab = Lab::inside(folder)?;
     let other = TEMP.to_uppercase();
     write(&lab.repo.join(&other), b"committed\n")?;
+    // Only the uppercase spelling exists so far. After a claim either spelling
+    // might open a file even on a disk that tells them apart.
+    let same_file = lab.repo.join(TEMP).try_exists()?;
     git(&lab.repo, &["add", "-f", &other])?;
     git(&lab.repo, &["commit", "-qm", "a file of the project"])?;
     lab.add("DEMO-1", "demo/**")?;
     let claim = ["claim", "DEMO-1", "--agent", "agent-a"];
+    let before = lab.ledger()?;
     let out = lab.at(T0).fault("lease-temp-written").run(&claim)?;
     let tree = lab.tree("DEMO-1");
-    if !(tree.join(TEMP).exists() && fs::read(tree.join(&other))? == b"committed\n") {
-        unreadable::skipped("this disk does not tell letter case apart");
+    ensure!(fs::read(tree.join(&other))? == b"committed\n");
+    if same_file {
+        let error = String::from_utf8_lossy(&out.stderr);
+        ensure!(
+            out.status.code() == Some(1)
+                && error.contains(TEMP)
+                && error.contains("file of the project"),
+            "{error}"
+        );
+        ensure!(lab.ledger()? == before && !tree.join(".worktree-lease.json").try_exists()?);
+        ensure!(
+            fs::read_dir(&tree)?.any(|entry| entry.is_ok_and(|e| e.file_name() == other.as_str()))
+        );
         return Ok(());
     }
     ensure!(out.status.code() == Some(FAULT_EXIT));
+    ensure!(tree.join(TEMP).is_file());
     lab.at(T0).ok(&claim)?;
     ensure!(!tree.join(TEMP).exists() && tree.join(".worktree-lease.json").is_file());
     ensure!(fs::read(tree.join(&other))? == b"committed\n");
