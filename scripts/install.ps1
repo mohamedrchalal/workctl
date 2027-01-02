@@ -95,13 +95,45 @@ function Install-Workctl {
     # A complete path, because it goes into PATH.
     $bin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $home_ 'bin'))
     $target = Join-Path $bin 'workctl.exe'
-    if (Test-Path -LiteralPath $target) {
-        throw "workctl installer: $target exists already; use 'workctl update', or 'workctl update --to <VERSION>'"
+    function Confirm-TargetMissing {
+        if (Test-Path -LiteralPath $target) {
+            throw "workctl installer: $target exists already; use 'workctl update', or 'workctl update --to <VERSION>'"
+        }
     }
+    Confirm-TargetMissing
     New-Item -ItemType Directory -Force -Path $bin | Out-Null
-    $new = Join-Path $bin 'workctl-new.exe'
-    $sums = Join-Path $bin 'update.sums'
+    $attempt = [guid]::NewGuid().ToString('N')
+    $new = Join-Path $bin "workctl-new-$attempt.exe"
+    # The updater can clean up abandoned update-<digits>.sums files.
+    $sums = Join-Path $bin "update-$PID$([DateTime]::UtcNow.Ticks).sums"
+    $settings = Join-Path $bin 'update.json'
+    # @spec WCTL-UPD-014
+    # The updater locks the whole file. Its first byte also excludes another installer.
+    $lock = $null
     try {
+        $lock = [IO.File]::Open((Join-Path $bin 'update.lock'), 'OpenOrCreate', 'Write', 'ReadWrite')
+        $lock.Lock(0, 1)
+    }
+    catch {
+        if ($lock) { $lock.Dispose() }
+        throw "workctl installer: cannot lock $bin\update.lock. Wait for any update or installation to finish and try again. $_"
+    }
+    try {
+        Confirm-TargetMissing
+        if (Test-Path -LiteralPath $settings) {
+            # Reinstalling is also how a user replaces damaged settings.
+            $text = [IO.File]::ReadAllText($settings)
+            try { $saved = ConvertFrom-Json -InputObject $text -ErrorAction Stop }
+            catch { $saved = $null }
+            if ($saved -and $saved.PSObject.Properties['change'] -and $saved.change) {
+                foreach ($copy in 'workctl-previous.exe', 'workctl-older.exe') {
+                    if (Test-Path -LiteralPath (Join-Path $bin $copy) -PathType Leaf) {
+                        throw "workctl installer: an update was interrupted. Run .\$copy update --check in $bin to repair it."
+                    }
+                }
+                throw "workctl installer: no copy remains to repair the interrupted update. To reinstall, move update.json out of $bin and try again. Keep it as a record of the previous pin."
+            }
+        }
         Get-Asset 'SHA256SUMS' $sums $wanted
         $pattern = '^([0-9a-f]{64}) [ *](workctl-(\d+\.\d+\.\d+)' + [regex]::Escape($ending) + ')$'
         $entries = @(Get-Content -LiteralPath $sums | Where-Object { $_ -cmatch $pattern })
@@ -124,12 +156,14 @@ function Install-Workctl {
         }
 
         # This file tells workctl that it may update the copy beside it. No byte order mark.
+        Confirm-TargetMissing
         $pin = if ($wanted) { "`"$version`"" } else { 'null' }
-        [IO.File]::WriteAllText((Join-Path $bin 'update.json'), "{`"auto`": false, `"pin`": $pin, `"checked_at`": 0}`n")
+        [IO.File]::WriteAllText($settings, "{`"auto`": false, `"pin`": $pin, `"checked_at`": 0}`n")
         Move-Item -LiteralPath $new -Destination $target
     }
     finally {
-        Remove-Item -LiteralPath $new, $sums -Force -ErrorAction SilentlyContinue
+        try { Remove-Item -LiteralPath $new, $sums -Force -ErrorAction SilentlyContinue }
+        finally { $lock.Dispose() }
     }
     Write-Output "Installed workctl $version in $bin"
 
