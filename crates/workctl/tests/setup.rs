@@ -552,11 +552,14 @@ fn the_guide_names_the_settings_of_the_project() -> Result<()> {
     let settings = "schema_version = 1\nprofile = \"generic\"\nlease_minutes = 50\nchecks = [[\"git\", \"log\", \"-1\"]]\n";
     let place = Place::with_project(&[("workctl.toml", settings)])?;
     place.refused(&["guide"], "workctl init")?;
+    place.refused(&["next"], "workctl init")?;
     place.git(&["branch", "-m", "main", "odd;pwd"])?;
     place.ok(&["init", "--target", "odd;pwd"])?;
     let shown = place.ok(&["guide"])?;
     for part in [
         "publishes finished work to `odd;pwd`",
+        "Run `workctl next` in its folder",
+        "read the answer",
         "after 50 minutes",
         "every 25 minutes",
         "\n- `git log -1`\n\n",

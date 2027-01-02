@@ -129,7 +129,7 @@ pub struct UnreadableWorktree {
     pub reason: String,
 }
 
-/// Active (`claimed` or `in_review`) task whose recorded `worktree_path` does not exist on disk.
+/// Unfinished task whose recorded checkout is missing.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct MissingActiveWorktree {
     pub task_id: String,
@@ -657,7 +657,7 @@ fn collect_missing_active_worktrees(
 ) -> Vec<MissingActiveWorktree> {
     let mut missing = BTreeSet::new();
     for task in tasks {
-        if task.state != "claimed" && task.state != "in_review" {
+        if !matches!(task.state.as_str(), "claimed" | "in_review" | "blocked") {
             continue;
         }
         if let Some(raw) = &task.worktree_path

@@ -117,6 +117,8 @@ workctl init --create-repo --check "npm test" --hook
 
 ## What the agents run
 
+Already on a task, or not sure? Run `workctl next` anywhere in its checkout. It finds the task, shows the latest answer if it was reopened and suggests one step. Set `WORKCTL_CLAIM` or `WORKCTL_REVIEW` if you hold it. The command changes nothing and never prints your identity.
+
 You do not have to type these. `workctl guide` explains them to an agent, with the settings of your project. The examples from here on publish to `main`; if your project publishes to another branch, use its name.
 
 ```sh
@@ -148,6 +150,18 @@ A scope is a list of paths from the top of the repository, separated by commas. 
 | `src/cart` | only a *file* of that name. For a folder, add `/` or `/**`. |
 
 `add` refuses a path that starts with a slash or a drive, contains `..`, points into `.git`, or uses braces such as `src/{a,b}/**`. Write `src/a/**,src/b/**` instead. A commit must match the spelling of the scope exactly. Two tasks overlap even if their scopes differ in letter case.
+
+## When work has to wait
+
+If you need an answer before you can finish, set your claim identity and run:
+
+```sh
+workctl block CART-1 --agent ada --reason "Question: Which currency should we use?"
+```
+
+Stop editing there. Others can claim overlapping files immediately. The checkout stays as you left it, including staged changes and any merge in progress. The same command can set aside a ready task without a claim.
+
+Once the user answers, run `workctl reopen CART-1 --reason "Use euros"`. The answer is required. Read `workctl context CART-1` for both messages and `workctl recover CART-1` for the next step. Claim a clean checkout or inspect the edits before resuming in place.
 
 ## Review and publish
 
@@ -255,7 +269,7 @@ CART-1 | RECOVERY-REQUIRED | Round totals
               src/cart/fixture.bin (untracked)
   state:      48d6dbba27a5b90a
 
-Review the changes, then resume this work in place.
+Ask the user before taking over. With their approval, review the changes and resume in place.
   workctl recover CART-1 --resume --agent "<AGENT>" --fence 1 --state 48d6dbba27a5b90a --reason "<REASON>"
 ```
 

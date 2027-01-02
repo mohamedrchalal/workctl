@@ -488,6 +488,110 @@ fn checks_and_builds_cannot_read_the_identities() -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-NEXT-001, WCTL-NEXT-002, WCTL-NEXT-003
+#[test]
+fn next_walks_a_task_from_claim_through_publication() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    let tree = desk.checkout("T-1");
+    let next = |key: &str, identity: &str| -> Result<String> {
+        let before = desk.ledger()?;
+        let mut cmd = workctl(&tree, &["next"]);
+        cmd.env(key, identity);
+        let out = cmd.output()?;
+        let text = String::from_utf8(out.stdout)?;
+        ensure!(out.status.success() && out.stderr.is_empty());
+        if let Some((_, secret)) = identity.split_once('-') {
+            ensure!(!text.contains(secret));
+        }
+        ensure!(before == desk.ledger()?);
+        Ok(text)
+    };
+    // Use the suggested argv, replacing only the blanks that a person must fill in.
+    let run = |shown: &str, identity: &str| -> Result<String> {
+        let line = shown
+            .lines()
+            .last()
+            .context("command")?
+            .trim()
+            .strip_prefix("workctl ")
+            .context("workctl command")?;
+        let words: Vec<_> = line
+            .split_ascii_whitespace()
+            .map(|s| match s.trim_matches('"') {
+                "<AGENT>" => "rita",
+                "<SUMMARY>" => "finished",
+                "<IDENTITY>" => identity,
+                word => word,
+            })
+            .collect();
+        ok(workctl(&tree, &words))
+    };
+    let claim = identity_in(
+        &ok(workctl(&desk.repo, &["claim", "T-1", "--agent", "ada"]))?,
+        "WORKCTL_CLAIM",
+    )?;
+    let mine = || next("WORKCTL_CLAIM", &claim);
+    ensure!(mine()?.contains("Start work"));
+    write(&tree.join("docs/a.txt"), "new\n")?;
+    git(&tree, &["add", "docs/a.txt"])?;
+    ensure!(mine()?.trim_end().ends_with("git commit"));
+    git(&tree, &["commit", "-qm", "change"])?;
+    let submit = mine()?;
+    ensure!(submit.contains("1 commit that main lacks"));
+    run(&submit, &claim)?;
+    let open = || next("WORKCTL_REVIEW", "");
+    let review = identity_in(&run(&open()?, "")?, "WORKCTL_REVIEW")?;
+    let other = next("WORKCTL_REVIEW", "f1-badproof")?;
+    ensure!(
+        other.contains("rita")
+            && other.contains("wait for the reviewer")
+            && other.contains("WORKCTL_REVIEW")
+            && !other.contains("integrate verify")
+    );
+    let reviewing = || next("WORKCTL_REVIEW", &review);
+    let advice = reviewing()?;
+    ensure!(
+        advice.contains("Read the change") && advice.contains("git diff "),
+        "{advice}"
+    );
+    desk.sql("UPDATE integration_leases SET phase='checking'")?;
+    let checking = reviewing()?;
+    ensure!(checking.contains("Wait for the checks") && checking.contains("integrate verify"));
+    desk.sql("UPDATE integration_leases SET phase='claimed'")?;
+    run(&reviewing()?, &review)?;
+    run(&reviewing()?, &review)?;
+    ensure!(open()?.contains("workctl ready"));
+    Ok(())
+}
+
+// @spec WCTL-NEXT-002
+#[test]
+fn next_does_not_send_a_reviewer_back_to_a_stale_candidate() -> Result<()> {
+    let desk = Desk::new(CONFIG)?;
+    desk.add("T-1", "docs/**", false)?;
+    let tree = desk.submit("T-1", |dir| write(&dir.join("docs/a.txt"), "edit\n"))?;
+    let review = desk.review("T-1", "rita", None)?;
+    ok(review.command(&tree, "verify"))?;
+    git(
+        &desk.repo,
+        &["commit", "-qm", "another task", "--allow-empty"],
+    )?;
+    let before = desk.ledger()?;
+    let mut cmd = workctl(&tree, &["next"]);
+    cmd.args(["--review", &review.identity]);
+    let advice = ok(cmd)?;
+    ensure!(
+        advice.contains("integrate release T-1")
+            && advice.contains("fresh candidate")
+            && !advice.contains("integrate publish"),
+        "{advice}"
+    );
+    ensure!(before == desk.ledger()?);
+    ok(review.command(&tree, "release"))?;
+    Ok(())
+}
+
 // @spec WCTL-INT-001
 #[test]
 fn a_review_claim_names_what_it_pinned_and_the_next_command() -> Result<()> {

@@ -333,6 +333,302 @@ fn check_work_survived(tree: &Path) -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-NEXT-001, WCTL-NEXT-002, WCTL-NEXT-003
+#[test]
+fn next_in_a_subfolder_finds_the_holder_without_changing_anything() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.add("DEMO-1", "demo/**")?;
+    let claim = lab.claim("DEMO-1", "agent-a", T0)?;
+    let tree = lab.tree("DEMO-1");
+    let dir = tree.join("demo");
+    let next = |now, proof: Option<&str>| -> Result<String> {
+        let call = Call {
+            dir: &dir,
+            now,
+            claim: proof,
+            fault: None,
+        };
+        let out = call.run(&["next"])?;
+        let text = String::from_utf8(out.stdout)?;
+        let error = String::from_utf8(out.stderr)?;
+        ensure!(out.status.success(), "{error}");
+        if let Some((_, part)) = proof.and_then(|identity| identity.split_once('-')) {
+            ensure!(!text.contains(part) && !error.contains(part));
+        }
+        Ok(text)
+    };
+    let queue = lab.at(T0).ok(&["next"])?;
+    ensure!(
+        queue.contains("workctl ready") && queue.contains("wt-demo-1") && queue.contains("agent-a"),
+        "{queue}"
+    );
+    let before = lab.evidence(&tree)?;
+    let missing = next(T0, None)?;
+    ensure!(
+        missing.contains("agent-a")
+            && missing.contains("WORKCTL_CLAIM")
+            && missing.contains("workctl recover DEMO-1"),
+        "{missing}"
+    );
+    let wrong = next(T0, Some("f1-0123456789abcdef0123456789abcdef"))?;
+    ensure!(
+        wrong.contains("Stop writing") && !wrong.contains("git commit"),
+        "{wrong}"
+    );
+    let start = next(T0, Some(&claim))?;
+    ensure!(
+        start.contains("demo/**") && start.contains("Start work"),
+        "{start}"
+    );
+    let renew = next(T0 + 901, Some(&claim))?;
+    ensure!(next(LATER, Some(&claim))?.contains("workctl heartbeat"));
+    ensure!(
+        renew.contains("workctl heartbeat DEMO-1 --agent agent-a"),
+        "{renew}"
+    );
+    ensure!(lab.evidence(&tree)? == before);
+    git(&lab.repo, &["commit", "-qm", "advance", "--allow-empty"])?;
+    git(&tree, &["merge", "-q", "--no-commit", "--no-ff", "main"])?;
+    leave_unfinished(&tree)?;
+    let before = lab.evidence(&tree)?;
+    let merge = next(T0, Some(&claim))?;
+    ensure!(
+        merge.trim_end().ends_with("git commit")
+            && !merge.contains("--abort")
+            && merge.contains("discard"),
+        "{merge}"
+    );
+    ensure!(lab.evidence(&tree)? == before);
+    git(&tree, &["merge", "--quit"])?;
+    let before = lab.evidence(&tree)?;
+    let edit = next(T0, Some(&claim))?;
+    ensure!(
+        edit.contains("1 staged, 1 unstaged, 1 untracked") && edit.contains("git commit"),
+        "{edit}"
+    );
+    ensure!(lab.evidence(&tree)? == before);
+    lab.add("DEMO-2", "demo/**")?;
+    lab.claim("DEMO-2", "other", LATER)?;
+    let waiting = next(LATER, Some(&claim))?;
+    ensure!(
+        waiting.contains("DEMO-2") && waiting.contains("workctl block DEMO-1"),
+        "{waiting}"
+    );
+    Ok(())
+}
+
+// @spec WCTL-NEXT-001, WCTL-NEXT-002, WCTL-HAND-006
+#[test]
+fn next_and_recover_show_only_the_current_answer() -> Result<()> {
+    let lab = Lab::new()?;
+    let old = lab.interrupted("DEMO-1")?;
+    let tree = lab.tree("DEMO-1");
+    let here = Call {
+        dir: &tree,
+        ..lab.at(T0)
+    };
+    let block = |claim: &str, reason: &str| -> Result<()> {
+        here.claim(claim)
+            .ok(&["block", "DEMO-1", "--agent", "agent-a", "--reason", reason])?;
+        let waiting = here.ok(&["next"])?;
+        let outside = lab.at(T0).ok(&["next"])?;
+        ensure!(
+            outside.contains("DEMO-1 | blocked")
+                && outside.contains("go to its folder")
+                && outside.contains("workctl next"),
+            "{outside}"
+        );
+        ensure!(here.ok(&["recover", "DEMO-1"])?.contains("Ask the user"));
+        ensure!(
+            waiting.contains(reason)
+                && waiting.contains("workctl reopen DEMO-1 --reason")
+                && waiting.contains("Ask the user")
+                && waiting.contains("Change nothing"),
+            "{waiting}"
+        );
+        Ok(())
+    };
+    block(&old, "first question")?;
+    let reopen = |answer: &str| here.ok(&["reopen", "DEMO-1", "--reason", answer]);
+    reopen("first answer")?;
+    let ready = here.ok(&["next"])?;
+    ensure!(
+        here.ok(&["recover", "DEMO-1"])?
+            .contains("Ask the user before taking over")
+    );
+    ensure!(
+        ready.contains("first answer")
+            && ready.contains("workctl recover DEMO-1 --resume")
+            && ready.contains("Ask the user"),
+        "{ready}"
+    );
+    let state = lab.state("DEMO-1")?;
+    let resumed = here.json(&resume("DEMO-1", "agent-a", "1", &state))?;
+    let claim = resumed["claim"].as_str().context("claim")?;
+    ensure!(here.claim(claim).ok(&["next"])?.contains("first answer"));
+    block(claim, "second question")?;
+    let refusal = here.refused(&["claim", "DEMO-1", "--agent", "other"])?;
+    ensure!(
+        refusal.contains("second question") && refusal.contains("workctl reopen DEMO-1"),
+        "{refusal}"
+    );
+    let context = here.ok(&["context", "DEMO-1"])?;
+    ensure!(
+        !context.contains("reopened:      first answer"),
+        "{context}"
+    );
+    for args in [&["next"][..], &["recover", "DEMO-1"]] {
+        let shown = here.ok(args)?;
+        ensure!(
+            !shown.contains("first answer") && shown.contains("second question"),
+            "{shown}"
+        );
+    }
+    reopen("second answer")?;
+    ensure!(lab.inspect("DEMO-1")?["reopened"] == "second answer");
+    for args in [&["next"][..], &["recover", "DEMO-1"]] {
+        let shown = here.ok(args)?;
+        ensure!(
+            !shown.contains("first answer") && shown.contains("second answer"),
+            "{shown}"
+        );
+    }
+    Ok(())
+}
+
+// @spec WCTL-NEXT-001, WCTL-NEXT-002, WCTL-NEXT-003
+#[test]
+fn next_recognizes_a_task_even_when_it_cannot_recommend_writing() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.add("DEMO-1", "demo/**")?;
+    let identity = lab.claim("DEMO-1", "agent-a", T0)?;
+    let tree = lab.tree("DEMO-1");
+    let check = |dir: &Path| -> Result<()> {
+        let before = lab.evidence(dir)?;
+        let shown = Call { dir, ..lab.at(T0) }.ok(&["next", "--claim", &identity])?;
+        ensure!(
+            shown.contains("DEMO-1")
+                && shown.contains("Stop writing")
+                && !shown.contains(&identity)
+        );
+        ensure!(before == lab.evidence(dir)?);
+        Ok(())
+    };
+    git(&tree, &["switch", "--detach", "-q"])?;
+    check(&tree)?;
+    git(&tree, &["switch", "-q", "task/demo-1"])?;
+    let lease = tree.join(".worktree-lease.json");
+    let original = fs::read(&lease)?;
+    write(&lease, b"unreadable")?;
+    check(&tree)?;
+    write(&lease, &original)?;
+    let moved = lab.root.join("moved");
+    git(
+        &lab.repo,
+        &[
+            "worktree",
+            "move",
+            tree.to_str().context("old")?,
+            moved.to_str().context("new")?,
+        ],
+    )?;
+    check(&moved)?;
+    git(
+        &lab.repo,
+        &[
+            "worktree",
+            "move",
+            moved.to_str().context("old")?,
+            tree.to_str().context("new")?,
+        ],
+    )?;
+    lab.db()?.execute_batch(
+        "ALTER TABLE tasks DROP COLUMN claim_token; ALTER TABLE tasks DROP COLUMN claim_rules;",
+    )?;
+    check(&tree)?;
+    Ok(())
+}
+
+// @spec WCTL-NEXT-002, WCTL-HAND-006
+#[test]
+fn next_suggests_an_ordinary_claim_after_reopening_clean_work() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.add("DEMO-1", "demo/**")?;
+    let identity = lab.claim("DEMO-1", "agent-a", T0)?;
+    let tree = lab.tree("DEMO-1");
+    let here = Call {
+        dir: &tree,
+        ..lab.at(T0)
+    };
+    here.claim(&identity).ok(&[
+        "block", "DEMO-1", "--agent", "agent-a", "--reason", "waiting",
+    ])?;
+    here.ok(&["reopen", "DEMO-1", "--reason", "go ahead"])?;
+    let clean = here.ok(&["next"])?;
+    ensure!(clean.contains("go ahead") && clean.contains("workctl claim DEMO-1"));
+    Ok(())
+}
+
+// @spec WCTL-HAND-005, WCTL-HAND-006, WCTL-LEASE-003, WCTL-LEASE-004
+#[test]
+fn blocking_preserves_a_merge_and_all_three_kinds_of_edits() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.add("DEMO-1", "demo/**")?;
+    let old = lab.claim("DEMO-1", "agent-a", T0)?;
+    let tree = lab.tree("DEMO-1");
+    git(&lab.repo, &["commit", "-qm", "advance", "--allow-empty"])?;
+    git(&tree, &["merge", "-q", "--no-commit", "--no-ff", "main"])?;
+    let merging = git(&tree, &["rev-parse", "MERGE_HEAD"])?;
+    leave_unfinished(&tree)?;
+    let mut before = lab.evidence(&tree)?;
+    let reason = "Question: which\nversion?";
+    let block = ["block", "DEMO-1", "--agent", "agent-a", "--reason", reason];
+    lab.at(T0).refused(&block)?;
+    lab.at(T0)
+        .claim(&old)
+        .refused(&["block", "DEMO-1", "--agent", "wrong", "--reason", "wait"])?;
+    lab.at(T0)
+        .claim(&old)
+        .refused(&["block", "DEMO-1", "--agent", "agent-a", "--reason", "  "])?;
+    ensure!(lab.ledger()? == before.ledger);
+    let shown = lab.at(T0).claim(&old).ok(&block)?;
+    ensure!(
+        shown.contains("wt-demo-1") && shown.contains("workctl reopen DEMO-1 --reason"),
+        "{shown}"
+    );
+    before.ledger = lab.ledger()?;
+    ensure!(lab.evidence(&tree)? == before);
+    ensure!(lab.owner("DEMO-1")? == ("blocked".into(), "agent-a".into(), 1));
+    let check_old = || -> Result<()> {
+        let ledger = lab.ledger()?;
+        let call = lab.at(T0).claim(&old);
+        call.refused(&["heartbeat", "DEMO-1", "--agent", "agent-a"])?;
+        call.refused(&["finish", "DEMO-1", "--agent", "agent-a", "--summary", "s"])?;
+        call.refused(&block)?;
+        ensure!(lab.ledger()? == ledger);
+        Ok(())
+    };
+    check_old()?;
+    let error = lab.at(T0).refused(&["reopen", "DEMO-1", "--reason", " "])?;
+    ensure!(error.contains("--reason") && lab.ledger()? == before.ledger);
+    let reopened = lab
+        .at(T0)
+        .ok(&["reopen", "DEMO-1", "--reason", "use\nboth"])?;
+    ensure!(reopened.contains(r"use\nboth") && reopened.lines().count() == 1);
+    let context = lab.at(T0).ok(&["context", "DEMO-1"])?;
+    ensure!(
+        context.contains(r"reopened:      use\nboth")
+            && context.contains(r"Question: which\nversion?")
+    );
+    let state = lab.state("DEMO-1")?;
+    lab.at(LATER)
+        .ok(&resume("DEMO-1", "agent-b", "1", &state))?;
+    check_old()?;
+    check_work_survived(&tree)?;
+    ensure!(git(&tree, &["rev-parse", "MERGE_HEAD"])? == merging);
+    Ok(())
+}
+
 // @spec WCTL-READY-001, WCTL-READY-002
 #[test]
 fn an_overlapping_claim_is_explained_and_unrelated_work_proceeds() -> Result<()> {

@@ -706,7 +706,13 @@ fn build_state_blocker(
             fence_token: Some(task.fence_token),
             lease_expires_at: None,
             lease_remaining_seconds: None,
-            detail: "task state is blocked; reopen before claiming".to_owned(),
+            // @spec WCTL-HAND-005, WCTL-HAND-006
+            detail: format!(
+                "blocked by {}: {}. {}",
+                crate::output::visible(task.agent.as_deref().unwrap_or("-")),
+                crate::output::visible(task.summary.as_deref().unwrap_or("no reason recorded")),
+                crate::db::next_step(task)
+            ),
         },
         other => ReadinessBlocker::State {
             state: other.to_owned(),

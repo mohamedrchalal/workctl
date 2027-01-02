@@ -80,6 +80,16 @@ fn render_with(
             task.id, task.segment, task.title
         )?;
     }
+    // @spec WCTL-SUM-001, WCTL-HAND-005
+    for task in tasks.iter().filter(|task| task.state == "blocked") {
+        writeln!(
+            out,
+            "waiting | {} | agent={} | {}",
+            task.id,
+            output::visible(task.agent.as_deref().unwrap_or("-")),
+            output::visible(task.summary.as_deref().unwrap_or("no reason recorded"))
+        )?;
+    }
     let blocked = count_blocked_ready(&evaluated);
     if blocked > 0 {
         writeln!(
@@ -564,6 +574,7 @@ recover | (none)
 review | T-08 | WAITING | segment=workctl | Title T-08
 review | T-11 | WAITING | segment=workctl | Title T-11
 review | T-14 | WAITING | segment=workctl | Title T-14
+waiting | T-06 | agent=- | no reason recorded
 blocked | 2 of 3 ready cannot be claimed now | workctl ready --all
 "
         );

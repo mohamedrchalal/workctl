@@ -460,6 +460,13 @@ pub fn claim_task(
 // @spec WCTL-LEASE-007
 fn explain_refusal(layout: &RepoLayout, checkout: &Checkout, verdict: &TaskReadiness) -> String {
     let refusal = format_claim_rejection(verdict);
+    // @spec WCTL-HAND-006
+    if let Some(crate::readiness::ReadinessBlocker::State { state, detail, .. }) =
+        verdict.blockers.first()
+        && state == "blocked"
+    {
+        return format!("{refusal}\n{detail}");
+    }
     match &checkout.unrecorded {
         Some(found) => format!("{refusal}\n{}", name_commits(layout, found)),
         None => refusal,

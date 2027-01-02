@@ -269,6 +269,25 @@ fn commits_that_belong_to_no_task_pass_in_silence() -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-LEASE-004, WCTL-HAND-005, WCTL-HAND-006
+#[test]
+fn blocking_fences_the_old_writer_immediately_and_after_reclaim() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let old = identity::of(&shop.repo, "APP-1")?;
+    shop.ok(&[
+        "block", "APP-1", "--agent", "ada", "--claim", &old, "--reason", "wait",
+    ])?;
+    shop.stage(&tree, "a/x.txt", "edit")?;
+    shop.refused(&tree, Some(&old), &[], &["workctl reopen APP-1 --reason"])?;
+    shop.git_in(&tree, &["restore", "--staged", "--worktree", "a/x.txt"])?;
+    shop.ok(&["reopen", "APP-1", "--reason", "continue"])?;
+    shop.ok(&["claim", "APP-1", "--agent", "bob"])?;
+    shop.stage(&tree, "a/x.txt", "again")?;
+    shop.refused(&tree, Some(&old), &[], &["APP-1"])?;
+    shop.passes(&tree, Some(&identity::of(&shop.repo, "APP-1")?), &[])?;
+    Ok(())
+}
+
 // @spec WCTL-HOOK-001, WCTL-HOOK-002, WCTL-LEASE-004, WCTL-SCOPE-003
 #[test]
 fn a_commit_in_a_task_checkout_is_checked_whatever_way_it_is_made() -> Result<()> {

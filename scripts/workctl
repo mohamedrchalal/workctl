@@ -18,7 +18,19 @@ if ! common_dir="$(find_common_dir 2>/dev/null)"; then
         echo "workctl: Git cannot read $dir/.git. Repair it, or run this from another folder." >&2
         exit 1
     fi
-    CDPATH='' cd -- "$(dirname -- "$0")/.."
+    # Git for Windows can be on PATH without its Unix tools.
+    script_dir=${0%/*}
+    # Only Windows treats a backslash as a separator. A minimal environment
+    # may omit OS, in which case Git's own drive path identifies Windows.
+    case $0 in
+        *\\*)
+            case ${OS:-$(git --exec-path)} in
+                Windows_NT|[a-zA-Z]:[\\/]*) script_dir=${0%[\\/]*} ;;
+            esac
+            ;;
+    esac
+    if [ "$script_dir" = "$0" ]; then script_dir=.; fi
+    CDPATH='' cd -- "$script_dir/.."
     common_dir="$(find_common_dir)" || {
         echo "workctl: neither this folder nor $PWD is in a Git repository. Go to a checkout and run scripts/workctl there." >&2
         exit 1

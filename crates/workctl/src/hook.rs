@@ -237,7 +237,7 @@ fn undecided() -> &'static str {
 
 /// Finds the task that a checkout belongs to. What the ledger says counts more than the lease file,
 /// which everybody can edit. `branch` is the one that is checked out, or `None` for a detached HEAD.
-fn find_task(
+pub(crate) fn find_task(
     ledger: &Connection,
     common_dir: &Path,
     root: &Path,
@@ -300,7 +300,7 @@ fn recorded_place(
 }
 
 /// Branch that a commit would go to, also if it has no commit yet. `None` for a detached HEAD.
-fn checked_out_branch() -> Result<Option<String>> {
+pub(crate) fn checked_out_branch() -> Result<Option<String>> {
     let name = run_git(None, &["branch", "--show-current"])?;
     Ok(Some(name).filter(|name| !name.is_empty()))
 }

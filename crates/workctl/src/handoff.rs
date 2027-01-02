@@ -15,7 +15,7 @@ use crate::git::repo_root;
 use crate::integration_git::is_ancestor;
 use crate::integration_identity::ReviewArg;
 use crate::lease::{ClaimIdentity, IdentityArg};
-use crate::output::say;
+use crate::output::{say, visible};
 use crate::readiness::{OpenIntegrationLease, find_live_review, format_blocker_line};
 use crate::rules;
 
@@ -40,10 +40,24 @@ pub struct FinishArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct BlockArgs {
+    /// Task to set aside.
+    id: String,
+    /// Holder of the claim, or the agent setting aside a ready task.
+    #[arg(long)]
+    agent: String,
+    /// What prevents progress. Start with Question: to ask for input on the dashboard.
+    #[arg(long)]
+    reason: String,
+    #[command(flatten)]
+    identity: IdentityArg,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct ReopenArgs {
     /// Task ID to reopen.
     id: String,
-    /// Optional reason recorded in the `task_reopened` audit event.
+    /// Answer or change requested. Required for a blocked task.
     #[arg(long, default_value = "")]
     reason: String,
     /// Reopen although someone else is reviewing the task. Needs a reason.
@@ -51,6 +65,57 @@ pub struct ReopenArgs {
     force: bool,
     #[command(flatten)]
     review: ReviewArg,
+}
+
+/// The checkout and its lease file remain evidence for the next claim or recovery.
+/// Only the ledger grants authority. Decide who holds it under the same lock as a claim.
+// @spec WCTL-HAND-005, WCTL-LEASE-004
+pub fn run_block(args: &BlockArgs) -> Result<()> {
+    let id = &args.id;
+    ensure!(
+        !args.reason.trim().is_empty(),
+        "block needs a non-empty --reason"
+    );
+    ensure!(!args.agent.trim().is_empty(), "block needs an --agent");
+    let mut conn = open_ledger()?;
+    let tx = begin(&mut conn)?;
+    let task = fetch_task(&tx, id)?.with_context(|| format!("task `{id}` not found"))?;
+    match task.state.as_str() {
+        "claimed" => {
+            held_task(&tx, "block", id, &args.agent, &args.identity.read()?)?;
+        }
+        "ready" => {}
+        "done" => bail!("task `{id}` is done. Use `workctl add` for new work"),
+        "in_review" => bail!("task `{id}` is in_review. Use `workctl reopen {id}` to send it back"),
+        state => bail!(
+            "cannot block `{id}` in state `{state}`. {}",
+            crate::db::next_step(&task)
+        ),
+    }
+    let now = now_epoch_secs()?;
+    tx.execute(
+        "UPDATE tasks SET state='blocked', summary=?1, claim_token=NULL,
+         lease_expires_at=NULL, updated_at=?2 WHERE id=?3",
+        params![visible(&args.reason), now, id],
+    )?;
+    let payload = json!({"previous_state":task.state, "reason":args.reason});
+    append_event(
+        &tx,
+        id,
+        "task_blocked",
+        Some(&args.agent),
+        Some(task.fence_token),
+        &payload.to_string(),
+        now,
+    )?;
+    tx.commit()?;
+    say!("Blocked {id}. Its scope is free. Stop editing until it is claimed again.")?;
+    if let Some(folder) = task.worktree_path {
+        say!("Work left in {}", visible(&folder))?;
+    }
+    say!(
+        "With the answer, run `workctl reopen {id} --reason \"<ANSWER>\"`, then `workctl recover {id}`."
+    )
 }
 
 /// Runs `workctl finish`.
@@ -80,7 +145,7 @@ pub fn run_reopen(args: &ReopenArgs) -> Result<()> {
     if reason.trim().is_empty() {
         say!("Reopened {id} to ready")
     } else {
-        say!("Reopened {id} to ready (reason={reason})")
+        say!("Reopened {id} to ready (reason={})", visible(reason))
     }
 }
 
@@ -403,7 +468,7 @@ fn take_from_reviewer(
 }
 
 /// Transitions an `in_review` or `blocked` task back to `ready` for a sanctioned re-claim.
-// @spec WCTL-LEASE-003, WCTL-HAND-004
+// @spec WCTL-LEASE-003, WCTL-HAND-004, WCTL-HAND-006
 fn reopen_task(conn: &mut Connection, args: &ReopenArgs) -> Result<()> {
     let id = &args.id;
     let tx = begin(conn)?;
@@ -416,9 +481,13 @@ fn reopen_task(conn: &mut Connection, args: &ReopenArgs) -> Result<()> {
             task.state
         );
     }
+    ensure!(
+        task.state != "blocked" || !args.reason.trim().is_empty(),
+        "reopening a blocked task needs an answer. Run `workctl reopen {id} --reason \"<ANSWER>\"`"
+    );
     let mut payload = json!({
         "previous_state": task.state,
-        "reason": args.reason,
+        "reason": if task.state == "blocked" { visible(&args.reason) } else { args.reason.clone() },
     });
     if let Some(review) = find_live_review(&tx, &task, now)? {
         payload["forced"] = json!(take_from_reviewer(&tx, args, &review, now)?);

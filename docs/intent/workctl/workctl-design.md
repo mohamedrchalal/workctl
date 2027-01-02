@@ -6,6 +6,7 @@
 - Shared SQLite WAL database at `<git-common-dir>/workctl.db` (`tasks` and append-only `events` tables).
 - All state mutations execute inside `BEGIN IMMEDIATE` transactions. A command that finds the write lock taken waits up to 60 seconds and then says that another command is still writing. Commands that only read do not upgrade an older ledger, and never wait for a writer once the ledger is in WAL mode. While the first command switches a new ledger to that mode, they can wait for up to 5 seconds.
 - Monotonic `fence_token` lets `verify-write` refuse a commit from an agent whose task was taken over. The refusal works only where `verify-write` runs, by hand or as a hook.
+- `block` releases the scope in the ledger alone. The checkout, including its lease file, stays as evidence for a fresh claim or recovery. A ready task can also be blocked. Its event names the agent who set it aside.
 - Review bounce-backs transition `in_review` (or `blocked`) tasks back to `ready` via `workctl reopen`, clearing `agent` and `lease_expires_at` while preserving `fence_token`, `branch`, and `worktree_path` so the next `claim` reuses the existing worktree with a fresh incremented `fence_token`.
 - `PRAGMA user_version` holds the ledger format. See *Ledger format*.
 - Lease transfers (`claim` and `recover --resume`), cleanup, `init --target`, the first commit of `init` and the installation of the hook serialize on `<git-common-dir>/workctl-lease.lock`. They wait up to 60 seconds for it. The operating system releases the lock if the process dies.
@@ -197,7 +198,7 @@ A holder whose lease expired without being taken over can still renew it, but re
 
 The inspection happens before the transaction, and the branch is read inside it. If the branch has moved in between, `finish` refuses. A file that is written in between is not noticed, and neither is one that is written a moment after `finish`. Ignored files are not listed. A moved checkout is noticed only if `finish` runs in it, if Git was told about the move, or if its HEAD is detached.
 
-`reopen` takes a task away from its reviewer. Without a live review it needs nothing. With one it needs the reviewer's identity, or `--force` and a reason that the reviewer can read in the history.
+`reopen` takes a task away from its reviewer. A blocked task needs an answer in `--reason`. A submission without a live review needs no identity. With one it needs the reviewer's identity, or `--force` and a reason that the reviewer can read in the history.
 
 ## Recovering interrupted work
 
@@ -405,7 +406,7 @@ The interface uses the Chiaroscuro Telemetry dark palette, square geometry and s
   - `prunable_done_worktrees` (warning): existing, unlocked, non-prunable linked worktrees belonging to `done` tasks whose working tree has no uncommitted or untracked changes other than `.worktree-lease.json`.
   - `dirty_worktrees` (warning): existing non-bare, non-prunable worktrees with uncommitted, staged, or untracked changes other than `.worktree-lease.json`.
   - `unreadable_worktrees` (error): existing worktrees that Git could not inspect completely, with the reason.
-  - `missing_active_worktrees` (error): `claimed` or `in_review` tasks whose recorded `worktree_path` does not exist on disk as a directory.
+  - `missing_active_worktrees` (error): `claimed`, `blocked` or `in_review` tasks whose recorded `worktree_path` does not exist on disk as a directory.
 - **Lease & review health** (`leases`, warning-severity findings):
   - `expired_claimed_leases`: `claimed` tasks whose claim lease has expired (`lease_expires_at IS NULL OR lease_expires_at <= now`), paired with their authoritative `reclaimable` status from `readiness.rs`.
   - `unintegrated_in_review_tasks` (no finding): `in_review` tasks without an active unexpired open integration lease matching their current `fence_token`. Every task waits for a reviewer at some point, so this is information and does not make the report unhealthy.
@@ -496,7 +497,7 @@ The installers put the binary in a directory of its own with an `update.json`. T
 
 - `main.rs`: The list of commands. Each command has its arguments and its `run` function in the module that implements it.
 - `tasks.rs`: `add`, `status` and `context`.
-- `handoff.rs`: `finish`, `reopen` and the commit that a submission is pinned to.
+- `handoff.rs`: `block`, `finish`, `reopen` and the commit that a submission is pinned to.
 - `hook.rs`: `verify-write`, by hand or as a Git hook, the rule for merge candidates, and the installation of the hook.
 - `version.rs`: `version`, with the ledger format for other programs.
 - `licenses.rs`, `licenses/notices.txt` and `licenses/musl.txt`: `workctl licenses`. `examples/licenses.rs` writes the notices.

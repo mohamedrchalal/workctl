@@ -448,10 +448,14 @@ class FakeRegistry {
         }
 
         fn run(&self, envs: &[(&str, &str)]) -> Result<Output> {
+            self.run_copy(envs, &without_registry(self)?)
+        }
+
+        fn run_copy(&self, envs: &[(&str, &str)], copy: &Path) -> Result<Output> {
             // The documented way: the text of the script, not the file.
             let line = format!(
                 "Get-Content -Raw -LiteralPath '{}' | Invoke-Expression",
-                without_registry(self)?.display()
+                copy.display()
             );
             Ok(command::at(Some(&self.bench.root), self.shell)
                 .args(["-NoProfile", "-NonInteractive", "-Command", &line])
@@ -470,6 +474,116 @@ class FakeRegistry {
             ensure!(Path::new(&self.bin()).join("workctl.exe").is_file());
             Ok(shown(&out))
         }
+    }
+
+    // @spec WCTL-UPD-014
+    #[test]
+    fn the_installer_looks_again_before_writing_the_pin() -> Result<()> {
+        let bench = bench()?;
+        for shell in shells()? {
+            let user = User::new(&bench, shell, "arrived")?;
+            let copy = without_registry(&user)?;
+            // A copy installed by an older script while the download was in progress.
+            let after_download = "$named = & $new --version";
+            let arrived = format!(
+                "{after_download}\n        [IO.File]::WriteAllText($target, 'arrived')\n        [IO.File]::WriteAllText((Join-Path $bin 'update.json'), 'pinned')"
+            );
+            fs::write(
+                &copy,
+                replace(&fs::read_to_string(&copy)?, after_download, &arrived)?,
+            )?;
+            let out = user.run_copy(&[], &copy)?;
+            ensure!(
+                !out.status.success() && shown(&out).contains("exists already"),
+                "{}",
+                shown(&out)
+            );
+            let bin = PathBuf::from(user.bin());
+            ensure!(fs::read_to_string(bin.join("workctl.exe"))? == "arrived");
+            ensure!(fs::read_to_string(bin.join("update.json"))? == "pinned");
+            ensure!(user.changes().is_empty());
+        }
+        Ok(())
+    }
+
+    // @spec WCTL-UPD-014
+    #[test]
+    fn an_interrupted_install_names_only_a_repair_that_is_possible() -> Result<()> {
+        let bench = bench()?;
+        for shell in shells()? {
+            let user = User::new(&bench, shell, "interrupted")?;
+            let bin = PathBuf::from(user.bin());
+            fs::create_dir_all(&bin)?;
+            let settings = bin.join("update.json");
+            let note =
+                r#"{"pin":"0.2.0","change":{"action":"update","version":"0.3.0","sha256":"abc"}}"#;
+            fs::write(&settings, note)?;
+            for older in [false, true] {
+                if older {
+                    fs::write(bin.join("workctl-older.exe"), "saved")?;
+                }
+                let out = user.run(&[])?;
+                let message = shown(&out);
+                ensure!(
+                    !out.status.success() && !message.contains("workctl-previous.exe"),
+                    "{message}"
+                );
+                if older {
+                    ensure!(
+                        message.contains("workctl-older.exe") && message.contains("update --check"),
+                        "{message}"
+                    );
+                } else {
+                    ensure!(
+                        message.contains("update.json")
+                            && message.contains("move")
+                            && !message.contains("update --check"),
+                        "{message}"
+                    );
+                }
+                ensure!(fs::read_to_string(&settings)? == note);
+                ensure!(!bin.join("workctl.exe").exists() && user.changes().is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    // @spec WCTL-UPD-014
+    #[test]
+    fn an_installer_cannot_overwrite_an_update_between_renames() -> Result<()> {
+        let bench = bench()?;
+        for shell in shells()? {
+            let user = User::new(&bench, shell, "swap")?;
+            let bin = PathBuf::from(user.bin());
+            fs::create_dir_all(&bin)?;
+            let settings = bin.join("update.json");
+            let note = r#"{"pin":"0.2.0","change":{"action":"rollback","version":"0.1.0","sha256":"abc"}}"#;
+            fs::write(&settings, note)?;
+            fs::write(bin.join("workctl-previous.exe"), "previous")?;
+            let lock = fs::File::create(bin.join("update.lock"))?;
+            lock.lock()?;
+            let out = user.run(&[("WORKCTL_NO_MODIFY_PATH", "1")])?;
+            let after = fs::read_to_string(&settings)?;
+            ensure!(
+                after == note,
+                "installer replaced the pin and recovery note while locked: {after}"
+            );
+            ensure!(
+                !out.status.success() && shown(&out).contains("update.lock"),
+                "{}",
+                shown(&out)
+            );
+            ensure!(!bin.join("workctl.exe").exists() && user.changes().is_empty());
+            drop(lock);
+            let out = user.run(&[])?;
+            ensure!(
+                !out.status.success() && shown(&out).contains("update --check"),
+                "{}",
+                shown(&out)
+            );
+            ensure!(fs::read_to_string(settings)? == note && !bin.join("workctl.exe").exists());
+        }
+        Ok(())
     }
 
     // @spec WCTL-SETUP-006
