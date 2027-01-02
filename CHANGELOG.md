@@ -2,16 +2,29 @@
 
 ## Unreleased
 
-- `workctl block` lets others claim your files while you wait for an answer. Your edits stay in place. Use `workctl reopen --reason` to record the answer.
-- Run `workctl next` in a checkout to see who holds the task and what to do next. Both `next` and `recover` show the latest answer after reopening.
-- The Windows installer preserves updates in progress and explains how to recover after an interruption.
-- The shell launcher finds its checkout without `dirname` on `PATH` and handles mixed Windows path separators.
-- `gc-worktrees` keeps checkouts with unfinished Git operations, including edits Git set aside and files from an interrupted merge of notes.
-- Cleanup leaves other missing checkouts registered so you can repair them. If Git still lists a checkout after removal, workctl reports the failure and keeps its branch.
-- When a checkout is missing, workctl tells you how to inspect staged work before removing that one checkout. Retrying setup keeps the check you chose.
-- Claims and recovery leave a tracked `.worktree-lease.json.tmp` alone. Cleanup checks for hidden edits even when Git ignores the name on disk.
-- On Windows, updates retry briefly when another program has a file open.
 - **Task braids**, a read-only view of your projects as a tree with a strand for every claim. It opens in a browser and as a plugin in Orca, and runs only on Windows. It is in [`braids/`](braids/README.md) and not part of the program or its releases.
+
+## 0.2.1
+
+### Protect unfinished work
+
+- Cleanup could discard edits Git set aside for a merge or files from an interrupted merge of notes. `gc-worktrees` now keeps those checkouts.
+- Cleaning up one task could also remove Git’s record of a different, missing checkout, including its staged work. Cleanup now leaves that record alone and keeps the branch if Git still lists a checkout after removal. If you moved the folder, follow the repair advice. If it is gone, inspect staged work before removing its entry.
+- A claim or recovery could overwrite a tracked `.worktree-lease.json.tmp`. `workctl` now stops and tells you how to rename the file. Cleanup checks tracked files even when Git reports them as ignored because the name on disk differs in case.
+- On Windows, installing during an update could erase the version pin and the information needed for repair. The installer now stops while an update holds the lock and gives recovery instructions after an interruption. Updates briefly retry file operations blocked by another program.
+
+### Pause and resume
+
+- When you need an answer, use `workctl block` to release your files. Stop editing there. Your checkout stays intact. Use `workctl reopen --reason` to record the answer.
+- Run `workctl next` anywhere in a task checkout to see who holds it and what to do next. It changes nothing. Both `next` and `recover` show the current answer.
+- If the target branch is checked out elsewhere, setup now tells you where to repeat the same command so you keep any `--check` you chose.
+- The shell launcher can find its checkout without `dirname` on `PATH`, including with mixed Windows path separators.
+
+### Updating from 0.2.0
+
+The 0.2.0 release and 0.2.1 can share a ledger. You can update one agent at a time without migrating the ledger or finishing active tasks. Use 0.2.1 for `block` and `next`.
+
+Run `workctl update --check` to see what is available. Once 0.2.1 is published, run `workctl update` if you used the installer and have no version pin. See [updating](docs/installing.md#update) for pinned versions.
 
 ## 0.2.0 (2027-01-02)
 
