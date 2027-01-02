@@ -8,23 +8,39 @@
 
 ### Protect unfinished work
 
-- Cleanup could discard edits Git set aside for a merge or files from an interrupted merge of notes. `gc-worktrees` now keeps those checkouts.
-- Cleaning up one task could also remove Git’s record of a different, missing checkout, including its staged work. Cleanup now leaves that record alone and keeps the branch if Git still lists a checkout after removal. If you moved the folder, follow the repair advice. If it is gone, inspect staged work before removing its entry.
-- A claim or recovery could overwrite a tracked `.worktree-lease.json.tmp`. `workctl` now stops and tells you how to rename the file. Cleanup checks tracked files even when Git reports them as ignored because the name on disk differs in case.
-- On Windows, installing during an update could erase the version pin and the information needed for repair. The installer now stops while an update holds the lock and gives recovery instructions after an interruption. Updates briefly retry file operations blocked by another program.
+**On 0.2.0, do not run `workctl gc-worktrees --apply`. Do not run `git worktree prune` when a checkout is missing, even if 0.2.0 tells you to.** Either command can discard staged work if you moved a checkout or disconnected its drive. This risk with `git worktree prune` remains after you update workctl.
+
+- **Cleaning up one task could damage another checkout.** After removing a checkout, 0.2.0 asked Git to prune the records of missing checkouts, including their staging areas. Cleanup now leaves those records alone. If you moved a folder, move it back and run `git worktree repair` in it. If its drive is disconnected, reconnect it first.
+- **Messages about a missing checkout no longer suggest `git worktree prune`.** They explain how to restore a moved folder and warn you about staged work. Where possible, they show how to inspect it before removing the record.
+- **Cleanup could delete work from an unfinished merge.** This affected completed, merged tasks if Git had set edits aside for a merge in their checkout or a merge of Git notes was unfinished. `gc-worktrees` now keeps those checkouts and says how to save the work.
+- **`claim` and `recover --resume` could delete a tracked file named `.worktree-lease.json.tmp`**, including edits you had not committed. Workctl uses this name for a temporary file. It now stops and tells you how to rename the project file.
+- `gc-worktrees` now checks for hidden edits even when a tracked file's name differs in letter case on disk and Git was told not to compare it. Cleanup with `--include-ignored` could previously delete those edits.
+
+**If work is already missing, act now.** In the main checkout, [`git fsck --lost-found`](https://git-scm.com/docs/git-fsck) may find file contents you staged or edits Git set aside for a merge. Look in `.git/lost-found/`. Git cannot recover edits it never stored, and it may no longer have the objects. By default, [`git gc`](https://git-scm.com/docs/git-gc) can discard unreachable objects older than two weeks. An object can already be that old when you lose the work. Settings can shorten this period, so there is no guaranteed recovery window.
+
+### Updating on Windows
+
+- **Running the installer during an update, or after an interrupted one, could erase the version pin** and the note workctl needs to repair the update. The installer now checks for an update in progress or an unfinished repair before writing, and tells you what to do if it cannot continue.
+- `workctl update` now retries briefly when Windows reports that another program, such as a virus scanner, has a file open.
 
 ### Pause and resume
 
-- When you need an answer, use `workctl block` to release your files. Stop editing there. Your checkout stays intact. Use `workctl reopen --reason` to record the answer.
-- Run `workctl next` anywhere in a task checkout to see who holds it and what to do next. It changes nothing. Both `next` and `recover` show the current answer.
-- If the target branch is checked out elsewhere, setup now tells you where to repeat the same command so you keep any `--check` you chose.
-- The shell launcher can find its checkout without `dirname` on `PATH`, including with mixed Windows path separators.
+- **`workctl block` sets a task aside while you wait for an answer.** Others can then claim its files, and your edits stay in its folder. Stop editing there until you have claimed the task again.
+
+  `workctl block <ID> --agent <NAME> --claim <IDENTITY> --reason "Question: Which currency?"`
+
+  Once you have the answer, run `workctl reopen <ID> --reason "Use euros"`. Then `workctl recover <ID>` shows the answer and how to go on.
+- **`workctl next` says what to do now.** Run it anywhere in a task checkout. It suggests a next step without changing anything. For a claimed task, it also shows who holds it and any answer recorded when it was reopened.
+- If `workctl init` needs to run in another folder because the target branch is checked out there, it now tells you to repeat the same command there. The old advice left out any `--check` you had given.
 
 ### Updating from 0.2.0
 
-The 0.2.0 release and 0.2.1 can share a ledger. You can update one agent at a time without migrating the ledger or finishing active tasks. Use 0.2.1 for `block` and `next`.
+**You can update while agents are working.** Claims, reviews and blocked tasks carry over without a ledger migration. Agents that share an installed copy use the new version the next time they run it.
 
-Run `workctl update --check` to see what is available. Once 0.2.1 is published, run `workctl update` if you used the installer and have no version pin. See [updating](docs/installing.md#update) for pinned versions.
+- **If you used the installer**, run `workctl update` for the latest version once 0.2.1 is on the [releases page](https://github.com/mohamedrchalal/workctl/releases). If you pinned a version, run `workctl update --unpin` first. To install 0.2.1 and stay on it, use `workctl update --to 0.2.1` instead. See [Updating](docs/installing.md#update).
+- **If you built workctl yourself**, use `--tag v0.2.1` in the [build command](README.md#installing) once the release is available. `workctl update` does not change such a copy.
+
+If both versions work in one repository for a while, clean up and reopen blocked tasks only with 0.2.1. The old one has the faults above, lacks `block` and `next`, and can reopen a blocked task without an answer.
 
 ## 0.2.0 (2027-01-02)
 
