@@ -1,2 +1,3 @@
 * text=auto eol=lf
 scripts/workctl.cmd text eol=crlf
+braids/braids.cmd text eol=crlf

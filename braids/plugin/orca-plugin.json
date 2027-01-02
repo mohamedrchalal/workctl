@@ -1,0 +1,48 @@
+{
+  "manifestVersion": 2,
+  "id": "workctl-braids",
+  "name": "Task braids",
+  "version": "0.4.1",
+  "description": "Shows workctl tasks from a service on this computer, and which agents in those projects wait for you.",
+  "engines": {
+    "orca": ">=1.4.328"
+  },
+  "execution": "trusted-worker",
+  "main": "worker.mjs",
+  "pluginApi": 1,
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "workspace:write" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "braids",
+        "title": "Task braids",
+        "icon": "branch",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "braids-wide",
+        "title": "Task braids",
+        "extensions": [
+          ".workctl-braids"
+        ],
+        "entry": "panel/index.html",
+        "priority": "default",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "open-braids",
+        "title": "Task braids",
+        "extension": ".workctl-braids"
+      }
+    ]
+  }
+}

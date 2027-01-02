@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Task braids · workctl</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="layout.js"></script>
+<script defer src="browser.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<main id="app" aria-label="Read-only workctl activity">
+  <header id="head"></header>
+  <div id="body">
+    <div id="shade" data-op="menu" hidden></div>
+    <nav id="projects" aria-label="Projects"></nav>
+    <aside id="rail" aria-label="Project channels">
+      <nav id="nav" class="sc"></nav>
+      <div id="resting"></div>
+      <div class="navbottom"></div>
+    </aside>
+    <section id="page" aria-label="Current view">
+      <div id="view"><p class="pad">Reading local ledgers…</p></div>
+    </section>
+  </div>
+  <div class="sr" aria-live="polite" id="news"></div>
+</main>
+</body>
+</html>
