@@ -26,6 +26,16 @@ pub fn command_word(branch: &str) -> Option<&str> {
 /// Fills in what differs between repositories.
 fn text(rules: &Rules, hooked: bool, unchecked: bool) -> String {
     let config = &rules.config;
+    // @spec WCTL-GUIDE-001
+    let lease = match config.lease_minutes {
+        1 => "1 minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    };
+    let renew = match config.lease_minutes / 2 {
+        0 => "30 seconds".to_owned(),
+        1 => "minute".to_owned(),
+        minutes => format!("{minutes} minutes"),
+    };
     let checks = if unchecked {
         let place = if rules.blob.is_some() {
             "add it to `checks` in `workctl.toml`"
@@ -55,8 +65,8 @@ fn text(rules: &Rules, hooked: bool, unchecked: bool) -> String {
             "{target_word}",
             command_word(&rules.target.branch).unwrap_or("<TARGET BRANCH>"),
         )
-        .replace("{minutes}", &config.lease_minutes.to_string())
-        .replace("{renew}", &(config.lease_minutes / 2).max(1).to_string())
+        .replace("{lease}", &lease)
+        .replace("{renew}", &renew)
         .replace("{commits}", commits)
         .replace("{checks}", &checks)
 }

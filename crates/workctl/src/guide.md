@@ -32,7 +32,7 @@ Choose a name for yourself that no other agent uses, such as `claude-1`. Command
 
    PowerShell does not know that form. There, run `$env:WORKCTL_CLAIM = "<IDENTITY>"` first and then `git commit` alone. {commits}
 
-4. **Keep it.** The claim ends after {minutes} minutes unless you renew it. Do that about every {renew} minutes:
+4. **Keep it.** The claim ends after {lease} unless you renew it. Do that about every {renew}:
 
    ```sh
    workctl heartbeat CART-1 --agent claude-1 --claim <IDENTITY>

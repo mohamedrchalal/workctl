@@ -222,7 +222,7 @@ This installs a Git `pre-commit` hook. In the checkout of a task, it refuses a c
 
 A hook that somebody else wrote is never changed, and neither is a hooks folder outside this clone, such as a global one or that of husky. `init` then prints the line to add. If your clone sets `core.hooksPath` to a relative folder, `init` says how to make the hook run in task checkouts too.
 
-**Its limits.** `git commit --no-verify` skips it. Git does not run it for a merge, rebase, cherry-pick or revert that completes without a conflict. It checks commits, not edits and not pushes. It needs the copy of workctl that installed it, or one on your `PATH`: without any, it stops commits only where a lease file or a `task/` branch shows that the checkout belongs to a task. The review compares all files with the scope again, but it cannot tell who made a commit.
+**Its limits.** `git commit --no-verify` skips it. Git does not run it for a merge, rebase, cherry-pick or revert that completes without a conflict. By default, `git am` skips it too, including when you resolve a conflict and run `git am --continue`. Git can also skip it when `git rebase --continue` commits a conflict resolution. It checks commits, not edits and not pushes. It needs the copy of workctl that installed it, or one on your `PATH`: without any, it stops commits only where a lease file or a `task/` branch shows that the checkout belongs to a task. The review compares all files with the scope again, but it cannot tell who made a commit.
 
 ## When a command refuses
 
