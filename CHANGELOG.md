@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `workctl block` lets others claim your files while you wait for an answer. Your edits stay in place. Use `workctl reopen --reason` to record the answer.
 - `gc-worktrees` keeps checkouts with unfinished Git operations, including edits Git set aside and files from an interrupted merge of notes.
 - Cleanup leaves other missing checkouts registered so you can repair them. If Git still lists a checkout after removal, workctl reports the failure and keeps its branch.
 - When a checkout is missing, workctl tells you how to inspect staged work before removing that one checkout. Retrying setup keeps the check you chose.

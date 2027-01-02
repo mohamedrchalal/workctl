@@ -333,6 +333,66 @@ fn check_work_survived(tree: &Path) -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-HAND-005, WCTL-HAND-006, WCTL-LEASE-003, WCTL-LEASE-004
+#[test]
+fn blocking_preserves_a_merge_and_all_three_kinds_of_edits() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.add("DEMO-1", "demo/**")?;
+    let old = lab.claim("DEMO-1", "agent-a", T0)?;
+    let tree = lab.tree("DEMO-1");
+    git(&lab.repo, &["commit", "-qm", "advance", "--allow-empty"])?;
+    git(&tree, &["merge", "-q", "--no-commit", "--no-ff", "main"])?;
+    let merging = git(&tree, &["rev-parse", "MERGE_HEAD"])?;
+    leave_unfinished(&tree)?;
+    let mut before = lab.evidence(&tree)?;
+    let reason = "Question: which\nversion?";
+    let block = ["block", "DEMO-1", "--agent", "agent-a", "--reason", reason];
+    lab.at(T0).refused(&block)?;
+    lab.at(T0)
+        .claim(&old)
+        .refused(&["block", "DEMO-1", "--agent", "wrong", "--reason", "wait"])?;
+    lab.at(T0)
+        .claim(&old)
+        .refused(&["block", "DEMO-1", "--agent", "agent-a", "--reason", "  "])?;
+    ensure!(lab.ledger()? == before.ledger);
+    let shown = lab.at(T0).claim(&old).ok(&block)?;
+    ensure!(
+        shown.contains("wt-demo-1") && shown.contains("workctl reopen DEMO-1 --reason"),
+        "{shown}"
+    );
+    before.ledger = lab.ledger()?;
+    ensure!(lab.evidence(&tree)? == before);
+    ensure!(lab.owner("DEMO-1")? == ("blocked".into(), "agent-a".into(), 1));
+    let check_old = || -> Result<()> {
+        let ledger = lab.ledger()?;
+        let call = lab.at(T0).claim(&old);
+        call.refused(&["heartbeat", "DEMO-1", "--agent", "agent-a"])?;
+        call.refused(&["finish", "DEMO-1", "--agent", "agent-a", "--summary", "s"])?;
+        call.refused(&block)?;
+        ensure!(lab.ledger()? == ledger);
+        Ok(())
+    };
+    check_old()?;
+    let error = lab.at(T0).refused(&["reopen", "DEMO-1", "--reason", " "])?;
+    ensure!(error.contains("--reason") && lab.ledger()? == before.ledger);
+    let reopened = lab
+        .at(T0)
+        .ok(&["reopen", "DEMO-1", "--reason", "use\nboth"])?;
+    ensure!(reopened.contains(r"use\nboth") && reopened.lines().count() == 1);
+    let context = lab.at(T0).ok(&["context", "DEMO-1"])?;
+    ensure!(
+        context.contains(r"reopened:      use\nboth")
+            && context.contains(r"Question: which\nversion?")
+    );
+    let state = lab.state("DEMO-1")?;
+    lab.at(LATER)
+        .ok(&resume("DEMO-1", "agent-b", "1", &state))?;
+    check_old()?;
+    check_work_survived(&tree)?;
+    ensure!(git(&tree, &["rev-parse", "MERGE_HEAD"])? == merging);
+    Ok(())
+}
+
 // @spec WCTL-READY-001, WCTL-READY-002
 #[test]
 fn an_overlapping_claim_is_explained_and_unrelated_work_proceeds() -> Result<()> {

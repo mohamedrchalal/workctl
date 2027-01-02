@@ -100,6 +100,21 @@ fn task<'a>(state: &'a Value, id: &str) -> Result<&'a Value> {
         .context("missing task")
 }
 
+// @spec WCTL-HAND-005
+#[test]
+fn a_blocked_task_keeps_its_reason_even_with_another_blocker() -> Result<()> {
+    let conn = Connection::open_in_memory()?;
+    db::init_schema(&conn)?;
+    seed(&conn, "held", "blocked", "demo/**", &["missing"], None)?;
+    conn.execute("UPDATE tasks SET summary='waiting for a date'", [])?;
+    let state = data::state_at(&conn, NOW)?;
+    let held = task(&state, "held")?;
+    assert_eq!(held["summary"], "waiting for a date");
+    assert_eq!(held["agent"], "real-agent");
+    assert_eq!(held["blockers"][0]["kind"], "dependency");
+    Ok(())
+}
+
 fn local() -> Result<SocketAddr> {
     Ok("127.0.0.1:43199".parse()?)
 }

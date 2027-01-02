@@ -466,10 +466,16 @@ pub fn add_task(conn: &mut Connection, spec: &NewTaskSpec) -> Result<()> {
 }
 
 /// Returns all registered tasks ordered deterministically by ID.
+/// A ready task has no holder. For a blocked one, show who set it aside without
+/// changing the agent recorded on the task.
+// @spec WCTL-HAND-005
 pub fn list_tasks(conn: &Connection) -> Result<Vec<TaskRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, segment, title, state, scope_paths, depends_on, allow_hotspot,
-                agent, fence_token, lease_expires_at, branch, worktree_path, summary
+                CASE WHEN state='blocked' AND agent IS NULL THEN
+                    (SELECT e.agent FROM events e WHERE e.task_id=tasks.id
+                     AND e.event_type='task_blocked' ORDER BY e.id DESC LIMIT 1)
+                ELSE agent END, fence_token, lease_expires_at, branch, worktree_path, summary
          FROM tasks
          ORDER BY id ASC",
     )?;
@@ -930,6 +936,9 @@ pub fn next_step(task: &TaskRecord) -> String {
     match task.state.as_str() {
         "ready" => format!("claim it with `workctl claim {id} --agent <NAME>`"),
         "done" => "add a new task for more work".to_owned(),
+        "blocked" => {
+            format!("run `workctl reopen {id} --reason \"<ANSWER>\"` and claim the task again")
+        }
         _ => format!("run `workctl reopen {id}` and claim the task again"),
     }
 }

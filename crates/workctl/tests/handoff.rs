@@ -78,6 +78,109 @@ fn call(dir: &Path, now: i64, envs: &[(&str, &str)], args: &[&str]) -> Result<Ou
     cmd.output().with_context(|| format!("launch {args:?}"))
 }
 
+// @spec WCTL-HAND-005, WCTL-SUM-001, WCTL-DOC-002, WCTL-GUIDE-001
+#[test]
+fn a_block_explains_the_wait_and_releases_the_scope() -> Result<()> {
+    let (lab, claim) = Lab::claimed()?;
+    lab.add("DEMO-2", "demo/**")?;
+    let reason = "Need\ninput\u{1b}";
+    let args = [
+        "block", "DEMO-1", "--agent", "agent-a", "--reason", reason, "--claim", &claim,
+    ];
+    check_ok(&lab.at(T0, &args)?)?;
+    ensure!(lab.payload("task_blocked")? == json!({"previous_state":"claimed","reason":reason}));
+    let sql = "SELECT claim_token IS NULL AND lease_expires_at IS NULL AND branch='task/demo-1' AND worktree_path IS NOT NULL FROM tasks WHERE id='DEMO-1'";
+    ensure!(lab.db()?.query_row(sql, [], |row| row.get::<_, bool>(0))?);
+    let shown = r"Need\ninput\u{1b}";
+    for command in [
+        ["explain", "DEMO-1"],
+        ["recover", "DEMO-1"],
+        ["ready", "--all"],
+    ] {
+        let text = check_ok(&lab.at(T0, &command)?)?;
+        check_parts(&text, &[shown, "agent-a", "workctl reopen DEMO-1 --reason"])?;
+    }
+    let summary = check_ok(&lab.at(T0, &["summary"])?)?;
+    ensure!(
+        summary.contains(&format!("waiting | DEMO-1 | agent=agent-a | {shown}")),
+        "{summary}"
+    );
+    let guide = check_ok(&lab.at(T0, &["guide"])?)?;
+    check_parts(&guide, &["workctl block", "workctl reopen", "--reason"])?;
+    lab.claim("DEMO-2", "agent-b", T0)?;
+    fs::rename(lab.tree(), lab.root.join("moved"))?;
+    let doc: Value = serde_json::from_str(&check_ok(&lab.at(T0, &["doctor", "--json"])?)?)?;
+    ensure!(
+        doc["worktrees"]["missing_active_worktrees"][0]["task_id"] == "DEMO-1",
+        "{doc}"
+    );
+    Ok(())
+}
+
+// @spec WCTL-HAND-005, WCTL-HAND-006
+#[test]
+fn blocking_ready_and_expired_tasks_respects_the_latest_claim() -> Result<()> {
+    let lab = Lab::on_branch("main")?;
+    lab.add("DEMO-1", "demo/**")?;
+    let block = ["block", "DEMO-1", "--agent", "ada", "--reason", "duplicate"];
+    check_ok(&lab.at(T0, &block)?)?;
+    ensure!(!lab.tree().exists() && lab.payload("task_blocked")?["previous_state"] == "ready");
+    let text = check_ok(&lab.at(T0, &["explain", "DEMO-1"])?)?;
+    check_parts(&text, &["ada", "duplicate"])?;
+    check_ok(&lab.at(T0, &["reopen", "DEMO-1", "--reason", "different scope"])?)?;
+    let old = lab.claim("DEMO-1", "ada", T0)?;
+    let next = lab.claim("DEMO-1", "ada", LATER)?;
+    let n = lab.events()?;
+    error_of(&call(&lab.repo, LATER, &[("WORKCTL_CLAIM", &old)], &block)?)?;
+    ensure!(lab.events()? == n && lab.state("DEMO-1")? == "claimed");
+    lab.add("DEMO-2", "demo/**")?;
+    let later = LATER + 1801;
+    lab.claim("DEMO-2", "other", later)?;
+    check_ok(&call(
+        &lab.repo,
+        later,
+        &[("WORKCTL_CLAIM", &next)],
+        &block,
+    )?)?;
+    for state in ["in_review", "done"] {
+        lab.db()?
+            .execute("UPDATE tasks SET state=?1 WHERE id='DEMO-1'", [state])?;
+        let n = lab.events()?;
+        check_parts(&error_of(&lab.at(later, &block)?)?, &[state, "workctl"])?;
+        ensure!(lab.state("DEMO-1")? == state && lab.events()? == n);
+    }
+    Ok(())
+}
+
+// @spec WCTL-HAND-005
+#[test]
+fn a_claim_and_a_block_of_a_ready_task_have_one_winner() -> Result<()> {
+    let lab = Lab::on_branch("main")?;
+    for slot in 0..4 {
+        let id = format!("T-{slot}");
+        lab.add(&id, &format!("{slot}/**"))?;
+        let barrier = Barrier::new(2);
+        let (claim, block) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                barrier.wait();
+                lab.at(T0, &["claim", &id, "--agent", "amy"])
+            });
+            barrier.wait();
+            let b = lab.at(T0, &["block", &id, "--agent", "bob", "--reason", "wait"]);
+            (a.join(), b)
+        });
+        let claimed = claim
+            .map_err(|_| anyhow::anyhow!("claim thread failed"))??
+            .status
+            .success();
+        ensure!(claimed != block?.status.success());
+        let file = lab.root.join(format!("wt-t-{slot}/.worktree-lease.json"));
+        ensure!(file.exists() == claimed);
+        ensure!(lab.state(&id)? == if claimed { "claimed" } else { "blocked" });
+    }
+    Ok(())
+}
+
 impl Lab {
     fn on_branch(branch: &str) -> Result<Self> {
         let folder = folder::create("workctl handoff")?;

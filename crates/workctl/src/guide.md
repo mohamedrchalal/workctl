@@ -74,6 +74,7 @@ Read the change before you verify it. `verify` compares the changed files with t
 
 ## When something is in the way
 
+- **You need an answer to go on.** Run `workctl block CART-1 --agent ada --reason "Question: Which currency?"` with your claim identity. Stop writing. Your edits stay in the folder and others can claim overlapping files. After `workctl reopen CART-1 --reason "Use euros"`, run `workctl recover CART-1` to see how to continue.
 - **A command refuses.** Read the message. It says what is wrong and what to do. Do not go around it with plain Git: no commit to `{target}`, no `git commit --no-verify`, no deleted worktree.
 - **An agent stopped halfway.** `workctl recover CART-1` shows what it left behind and changes nothing. Ask the user before you take the work over with `--resume`.
 
@@ -82,3 +83,4 @@ These are for the user to decide. Ask first, and say what it would mean:
 - which commands may run as checks: `workctl trust --accept`, `workctl init --check`
 - going on in spite of a refusal: every option that begins with `--allow-`, and `--adopt-branch`, `--force` and `--include-ignored`
 - `workctl mark-done`, and pushing `{target}`
+- reopening a task that waits for the user's answer

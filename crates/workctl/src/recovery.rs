@@ -240,6 +240,14 @@ fn suggest(
 ) -> SuggestedAction {
     let argv = |parts: &[&str]| parts.iter().map(|part| (*part).to_owned()).collect();
     let id = task.id.as_str();
+    // @spec WCTL-HAND-005, WCTL-HAND-006
+    if task.state == "blocked" {
+        return SuggestedAction {
+            code: "reopen",
+            detail: "Reopen with the answer, then inspect the work again.".to_owned(),
+            command: argv(&["workctl", "reopen", id, "--reason", "<ANSWER>"]),
+        };
+    }
     if verdict.claimable {
         return SuggestedAction {
             code: "claim",

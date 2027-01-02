@@ -101,8 +101,9 @@ function blockLabel(block) {
 function blockerText(task) {
   if (task.claimable) return task.expired ? "Expired lease · reclaimable" : "";
   const blocks = task.blockers || [];
+  // @spec WCTL-HAND-005
+  if (task.state === "blocked") return ["Blocked", task.summary, ...blocks.map(blockLabel)].filter(Boolean).join(" · ");
   if (blocks.length) return (task.expired && !recovery(task) ? "Expired lease · " : "") + blocks.map(blockLabel).join(" · ");
-  if (task.state === "blocked") return "Blocked";
   return "";
 }
 function matching(task) {
@@ -342,7 +343,7 @@ function renderDetail(detail) {
     review.append(info);
     const warning = integrationWarning(integration); if (warning) review.append(node("div", "blocker-box", warning));
   } else review.append(node("p", "inline-empty", "No integration assignment"));
-  const submission = section(body, "Submitted summary"); submission.append(node("p", "detail-summary", task.summary || "No submission recorded."));
+  const submission = section(body, task.state === "blocked" ? "Reason for waiting" : "Submitted summary"); submission.append(node("p", "detail-summary", task.summary || "No submission recorded."));
   const history = section(body, "Task history"), events = [...(detail.events || [])].sort((a, b) => Number(a.id) - Number(b.id));
   if (events.length) { const eventsList = node("div", "detail-history"); for (const event of events) eventsList.append(eventRow(event, true)); history.append(eventsList); }
   else history.append(node("p", "inline-empty", "No events recorded."));

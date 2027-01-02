@@ -149,6 +149,18 @@ A scope is a list of paths from the top of the repository, separated by commas. 
 
 `add` refuses a path that starts with a slash or a drive, contains `..`, points into `.git`, or uses braces such as `src/{a,b}/**`. Write `src/a/**,src/b/**` instead. A commit must match the spelling of the scope exactly. Two tasks overlap even if their scopes differ in letter case.
 
+## When work has to wait
+
+If you need an answer before you can finish, set your claim identity and run:
+
+```sh
+workctl block CART-1 --agent ada --reason "Question: Which currency should we use?"
+```
+
+Stop editing there. Others can claim overlapping files immediately. The checkout stays as you left it, including staged changes and any merge in progress. The same command can set aside a ready task without a claim.
+
+Once the user answers, run `workctl reopen CART-1 --reason "Use euros"`. The answer is required. Read `workctl context CART-1` for both messages and `workctl recover CART-1` for the next step. Claim a clean checkout or inspect the edits before resuming in place.
+
 ## Review and publish
 
 The reviewer pins the submission, checks it and publishes it, in a clean checkout of the commit. If the submission already contains the current target branch, that is the checkout of the task:

@@ -96,6 +96,8 @@ enum Command {
     VerifyWrite(hook::VerifyWriteArgs),
     /// Transition a claimed task to `in_review` with a handoff summary.
     Finish(handoff::FinishArgs),
+    /// Free a task's files while waiting for an answer. Leaves the checkout untouched.
+    Block(handoff::BlockArgs),
     /// Transition an `in_review` or `blocked` task back to `ready` for re-claim.
     Reopen(handoff::ReopenArgs),
     /// Mark a task as `done` after review/merge.
@@ -158,6 +160,7 @@ fn run() -> Result<ExitCode> {
             handoff::run_finish(&args)?;
             update::run_automatic();
         }
+        Command::Block(args) => handoff::run_block(&args)?,
         Command::Reopen(args) => handoff::run_reopen(&args)?,
         Command::MarkDone(args) => integration_cli::run_mark_done(&args)?,
         Command::Integrate { action } => integration_cli::run(action)?,
