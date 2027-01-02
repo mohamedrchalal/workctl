@@ -417,6 +417,78 @@ fn a_damaged_review_stops_the_others_unless_it_is_closed() -> Result<()> {
     })
 }
 
+// @spec WCTL-READY-002
+#[test]
+fn ready_state_is_distinct_from_being_able_to_claim_now() -> Result<()> {
+    temp_repo(true, |repo| {
+        add_task(repo, "T-HOLD", "src/**", "", false)?;
+        add_task(repo, "T-WAIT", "src/a.rs", "", false)?;
+        let fields = || -> Result<Vec<String>> {
+            let status = ok(repo, WORKCTL, &["status"])?;
+            let row = status
+                .lines()
+                .find(|line| line.starts_with("T-WAIT |"))
+                .context("missing T-WAIT")?;
+            Ok(row
+                .split('|')
+                .map(|field| field.trim().to_owned())
+                .collect())
+        };
+        let free = fields()?;
+        ensure!(
+            free.len() == 9 && free[1] == "ready" && free[5] == "-",
+            "{free:?}"
+        );
+        ok(repo, WORKCTL, &["claim", "T-HOLD", "--agent", "ben"])?;
+        let mut blocked = free.clone();
+        blocked[5] = "BLOCKED".to_owned();
+        ensure!(
+            fields()? == blocked,
+            "status still makes T-WAIT look available"
+        );
+        let text = ok(repo, WORKCTL, &["ready"])?;
+        ensure!(
+            text.starts_with("No ready tasks.\n1 task in state ready is blocked."),
+            "{text}"
+        );
+        ensure!(
+            text.contains("ready means queued")
+                && text.contains("only tasks you can claim now")
+                && !text.contains("T-WAIT")
+                && !text.contains("T-HOLD"),
+            "{text}"
+        );
+        let all = ok(repo, WORKCTL, &["ready", "--all"])?;
+        ensure!(
+            all.contains("T-WAIT | BLOCKED") && all.contains("[scope] T-HOLD"),
+            "{all}"
+        );
+        let json: Value = serde_json::from_str(&ok(repo, WORKCTL, &["ready", "--json"])?)?;
+        ensure!(json["tasks"] == serde_json::json!([]));
+        let one: Value = serde_json::from_str(&ok(
+            repo,
+            WORKCTL,
+            &["ready", "--task", "T-WAIT", "--json"],
+        )?)?;
+        ensure!(one["state"] == "ready" && one["status"] == "blocked" && one["claimable"] == false);
+
+        let claim = identity::of(repo, "T-HOLD")?;
+        ok(
+            repo,
+            WORKCTL,
+            &[
+                "block", "T-HOLD", "--agent", "ben", "--claim", &claim, "--reason", "waiting",
+            ],
+        )?;
+        ensure!(fields()? == free);
+        ensure!(
+            ok(repo, WORKCTL, &["ready"])?
+                == "T-WAIT | READY | segment=workctl | T-WAIT | scope=src/a.rs\n"
+        );
+        Ok(())
+    })
+}
+
 // @spec WCTL-READY-002, WCTL-SUM-001
 #[test]
 fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<()> {
@@ -431,7 +503,11 @@ fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<(
         ok(&wt, "git", &["add", "rev.txt"])?;
         ok(&wt, "git", &["commit", "-m", "rev change"])?;
         let blocked = "2 tasks in state ready are blocked. `workctl ready --all` says why.";
-        ensure!(ok(repo, WORKCTL, &["ready"])?.trim() == format!("No ready tasks.\n{blocked}"));
+        let meaning = "In `workctl status`, ready means queued. `workctl ready` lists only tasks you can claim now.";
+        ensure!(
+            ok(repo, WORKCTL, &["ready"])?.trim()
+                == format!("No ready tasks.\n{blocked}\n{meaning}")
+        );
 
         let claim = identity::of(repo, "T-REV")?;
         let finish = ["finish", "T-REV", "--agent", "author", "--summary", "done"];
@@ -439,7 +515,7 @@ fn an_empty_queue_says_what_is_blocked_and_what_waits_for_a_review() -> Result<(
         let waiting = "Waiting for a review: T-REV";
         let shown = ok(repo, WORKCTL, &["ready"])?;
         ensure!(
-            shown.trim() == format!("No ready tasks.\n{blocked}\n{waiting}"),
+            shown.trim() == format!("No ready tasks.\n{blocked}\n{waiting}\n{meaning}"),
             "{shown}"
         );
         let summary = ok(repo, WORKCTL, &["summary"])?;

@@ -50,11 +50,13 @@ pub fn run_add(args: AddArgs) -> Result<()> {
     say!("Added task {}", spec.id)
 }
 
+// @spec WCTL-READY-002
 fn lease_label(task: &TaskReadiness) -> String {
     match (task.status, task.lease_remaining_seconds) {
         (ReadinessStatus::RecoveryRequired, _) => "RECOVERY".to_owned(),
         (ReadinessStatus::ActiveLease, Some(ttl)) => format!("ttl={ttl}s"),
         _ if task.expired => "EXPIRED".to_owned(),
+        _ if task.is_blocked_ready() => "BLOCKED".to_owned(),
         _ => "-".to_owned(),
     }
 }

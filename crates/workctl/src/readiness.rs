@@ -959,13 +959,19 @@ pub fn awaiting_review(tasks: &[TaskReadiness]) -> Vec<&TaskReadiness> {
     tasks.iter().filter(waits).collect()
 }
 
-/// Counts the tasks in state `ready` that cannot be claimed now, because something else is in the
-/// way.
+impl TaskReadiness {
+    /// The ledger state alone does not say whether a task can be claimed right now.
+    // @spec WCTL-READY-002
+    pub(crate) fn is_blocked_ready(&self) -> bool {
+        self.state == "ready" && !self.claimable
+    }
+}
+
+/// Counts tasks that are queued but cannot be claimed now.
 // @spec WCTL-SUM-001, WCTL-READY-002
 #[must_use]
 pub fn count_blocked_ready(tasks: &[TaskReadiness]) -> usize {
-    let blocked = |task: &&TaskReadiness| task.state == "ready" && !task.claimable;
-    tasks.iter().filter(blocked).count()
+    tasks.iter().filter(|task| task.is_blocked_ready()).count()
 }
 
 /// Formats `workctl ready [--all]` text output.
@@ -1034,7 +1040,8 @@ fn format_claimable_only_text(tasks: &[TaskReadiness]) -> Result<String> {
 // @spec WCTL-READY-002
 fn format_nothing_claimable(tasks: &[TaskReadiness]) -> Result<String> {
     let mut out = "No ready tasks.\n".to_owned();
-    match count_blocked_ready(tasks) {
+    let blocked = count_blocked_ready(tasks);
+    match blocked {
         0 => {}
         1 => writeln!(
             out,
@@ -1051,6 +1058,12 @@ fn format_nothing_claimable(tasks: &[TaskReadiness]) -> Result<String> {
         .collect();
     if !waiting.is_empty() {
         writeln!(out, "Waiting for a review: {}", waiting.join(", "))?;
+    }
+    if blocked > 0 {
+        writeln!(
+            out,
+            "In `workctl status`, ready means queued. `workctl ready` lists only tasks you can claim now."
+        )?;
     }
     Ok(out)
 }
