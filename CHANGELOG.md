@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Task braids**, a read-only view of your projects as a tree with a strand for every claim. It opens in a browser and as a plugin in Orca, and runs only on Windows. It is in [`braids/`](braids/README.md) and not part of the program or its releases.
+
 ## 0.2.0
 
 The first version to be released. The [releases page](https://github.com/mohamedrchalal/workctl/releases) shows whether it is published. Builds from before it call themselves 0.1.0 or 0.2.0.

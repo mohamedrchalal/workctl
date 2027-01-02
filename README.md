@@ -228,6 +228,10 @@ The live map refreshes every five seconds while visible. Select the queue to see
 
 For a question at handoff, start the submission summary with `Question: ` followed by the question. Only use `finish` when work is ready for review. The dashboard surfaces these questions under **Needs input** and can copy a reply to paste into the agent chat. It cannot message agents, resolve requests, or change leases. A question remains visible while the task is in review or blocked.
 
+## Task braids
+
+[`braids/`](braids/README.md) has a second, separate view: the tasks of several projects as trees, with a strand for every claim and a mark on tasks that need your answer. It opens in a browser and as a plugin in Orca. It runs only on Windows, needs Node 24 or newer, reads the ledgers and changes nothing. It is not part of the workctl program.
+
 ## When an agent stops
 
 ```sh
