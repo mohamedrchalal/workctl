@@ -14,7 +14,8 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::checkout::{
-    Checkout, CheckoutStatus, LEASE_FILE, LEASE_TEMP_FILE, RepoLayout, UnrecordedCommits,
+    Checkout, CheckoutStatus, LEASE_FILE, LEASE_TEMP_FILE, RepoLayout, TempFile, UnrecordedCommits,
+    find_temp_file,
 };
 use crate::db::{
     Grant, TaskRecord, commit_grant, evaluate_in_ledger, heartbeat_task, list_tasks,
@@ -259,14 +260,19 @@ impl LeaseInstall {
 }
 
 /// Writes beside the lease file, then renames over it. A link at either name is replaced, not
-/// followed.
+/// followed. A file of the project is neither.
+// @spec WCTL-LEASE-009
 fn replace_file(root: &Path, bytes: &[u8], injectable: bool) -> Result<()> {
     let temp = root.join(LEASE_TEMP_FILE);
-    match fs::remove_file(&temp) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            return Err(error).with_context(|| format!("failed to replace {}", show_path(&temp)));
-        }
-        _ => {}
+    match find_temp_file(root)? {
+        // Whatever appears there from now on is not deleted.
+        TempFile::Missing => {}
+        TempFile::Own => fs::remove_file(&temp)
+            .with_context(|| format!("failed to replace {}", show_path(&temp)))?,
+        TempFile::Project => bail!(
+            "no lease was written, because {} is a file of the project and workctl needs that name. Copy edits to it that are not committed. If the target branch has the file, give it another name there and merge that commit into this checkout. Otherwise rename it here. Then try again, and for `recover` inspect the task again first",
+            show_path(&temp)
+        ),
     }
     let mut file = OpenOptions::new()
         .write(true)

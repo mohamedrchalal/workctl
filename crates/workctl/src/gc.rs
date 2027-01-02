@@ -5,14 +5,16 @@ pub(crate) mod ownership;
 mod removal;
 
 use std::fmt::Write;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 
-use crate::checkout::is_worktree_clean_except_lease;
+use crate::checkout::{Operation, is_worktree_clean_except_lease, operation_at};
 use crate::db::{TaskRecord, list_tasks, open_db_readonly, open_ledger, task_on_branch};
-use crate::git::{git_common_dir, git_output, repo_root, run_git};
+use crate::git::{checked_git_output, git_common_dir, git_output, repo_root, run_git};
 use crate::output::{self, visible};
 use crate::readiness::{OpenIntegrationLease, load_open_integration_leases};
 use crate::rules::{self, Target};
@@ -307,6 +309,7 @@ fn classify_worktree(wt: &WorktreeEntry, ctx: &EvalContext<'_>) -> Result<Eligib
     let git_dir = ownership::own_git_dir(&wt.path, &ctx.cleanup.common_dir)
         .map_err(|error| format!("{error:#}"))?;
     let tip = check_git_clean_and_merged(&wt.path, ctx, branch)?;
+    check_nothing_set_aside(&wt.path, &git_dir)?;
     let ignored_files = contents::ignored_files(&wt.path, &git_dir, &ctx.disposable)
         .map_err(|error| format!("{error:#}"))?;
     if !ignored_files.is_empty() && !ctx.cleanup.include_ignored {
@@ -432,6 +435,89 @@ fn check_git_clean_and_merged(
         ));
     }
     Ok(tip)
+}
+
+/// References in the Git folder of one checkout that can be all that is left of somebody's work, and
+/// how to save it. They are deleted with the checkout.
+///
+/// `git reset` succeeds and drops the reference even if it could not store the edits, so they are
+/// stored first and looked for.
+const SET_ASIDE: [(&str, &str); 3] = [
+    (
+        "MERGE_AUTOSTASH",
+        "Git has set edits aside for a merge; save them there with `git stash store MERGE_AUTOSTASH`, and only if `git rev-parse refs/stash MERGE_AUTOSTASH` then prints the same ID twice, end the merge with `git reset`",
+    ),
+    (
+        "CHECKOUT_AUTOSTASH_HEAD",
+        "Git has set edits aside for a change of branch; save them there with `git stash store CHECKOUT_AUTOSTASH_HEAD`, and only if `git rev-parse refs/stash CHECKOUT_AUTOSTASH_HEAD` then prints the same ID twice, run `git update-ref -d CHECKOUT_AUTOSTASH_HEAD`",
+    ),
+    (
+        "NOTES_MERGE_PARTIAL",
+        "a merge of notes is in progress; end it there with `git notes merge --commit` or `git notes merge --abort`",
+    ),
+];
+
+/// Refuses an unfinished merge or another operation, although the files are clean. Git is asked for
+/// the references, because only the older format keeps each in a file.
+// @spec WCTL-GC-002
+fn check_nothing_set_aside(wt_path: &Path, git_dir: &Path) -> Result<(), String> {
+    let unknown = |error| format!("unfinished work cannot be ruled out: {error:#}");
+    let exists = |name: &str| has_reference(wt_path, git_dir, name);
+    for (name, reason) in SET_ASIDE {
+        if exists(name).map_err(unknown)? {
+            return Err(reason.to_owned());
+        }
+    }
+    if has_merged_notes(git_dir).map_err(unknown)? {
+        let name = git_dir.file_name().unwrap_or_default();
+        return Err(format!(
+            "an interrupted merge of notes left files in `worktrees/{}/NOTES_MERGE_WORKTREE` in the Git directory; copy what you need, then run `git notes merge --abort` in the checkout",
+            name.display()
+        ));
+    }
+    let mut operation = operation_at(wt_path).map_err(unknown)?;
+    for (name, started) in [
+        ("CHERRY_PICK_HEAD", Operation::CherryPick),
+        ("REVERT_HEAD", Operation::Revert),
+    ] {
+        if operation.is_none() && exists(name).map_err(unknown)? {
+            operation = Some(started);
+        }
+    }
+    operation.map_or(Ok(()), |operation| {
+        Err(format!(
+            "a {operation} is in progress; finish it there, or go back with `{}`",
+            operation.abort_command()
+        ))
+    })
+}
+
+/// Looks for a reference of this checkout under its exact name. `git rev-parse` would also find a
+/// branch or tag of that name.
+// @spec WCTL-GC-002
+fn has_reference(wt_path: &Path, git_dir: &Path, name: &str) -> Result<bool> {
+    // To Git, a file that it cannot make sense of is no reference.
+    if git_dir.join(name).try_exists()? {
+        return Ok(true);
+    }
+    let args = ["show-ref", "--exists", name];
+    let output = git_output(Some(wt_path), &args)?;
+    match output.status.code() {
+        // Git before 2.43 does not know the option, and keeps every reference in a file.
+        Some(2 | 129) => Ok(false),
+        _ => checked_git_output(&output, &args).map(|_| true),
+    }
+}
+
+/// Says whether a merge of notes left files, which can be somebody's work even before Git has made
+/// its reference. The empty folder stays after every such merge.
+// @spec WCTL-GC-002
+fn has_merged_notes(git_dir: &Path) -> Result<bool> {
+    match fs::read_dir(git_dir.join("NOTES_MERGE_WORKTREE")) {
+        Ok(mut files) => Ok(files.next().transpose()?.is_some()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("NOTES_MERGE_WORKTREE cannot be read"),
+    }
 }
 
 fn is_merged(git_cwd: &Path, commit: &str, target_ref: &str) -> Result<bool> {

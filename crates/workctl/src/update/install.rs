@@ -4,8 +4,9 @@
 //! what happened, and [`Install::repair`] finishes or undoes it. They do not tell what the swap was
 //! for, so `update.json` has a [`Change`] from before the first step until everything is done.
 
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{ErrorKind, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,11 @@ const MOST_REPAIR_STEPS: usize = 4;
 const ABANDONED: Duration = Duration::from_secs(60 * 60);
 /// `--check` holds the lock for a moment only, and nobody should fail because of that.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// How long one step waits for a file that another program has open.
+const IN_USE_WAIT: Duration = Duration::from_secs(1);
+/// How long all steps of a command may wait for such files. An automatic update can begin a swap
+/// just before its limit, and has ten seconds left then.
+const IN_USE_TOTAL: Duration = Duration::from_secs(3);
 
 /// Contents of `update.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +89,8 @@ pub struct Install {
     /// Whether a running program can be replaced in one step. Windows can only rename it. This is
     /// a field so that the tests cover both ways on every system.
     replaces_running: bool,
+    /// What is left of [`IN_USE_TOTAL`].
+    patience: Cell<Duration>,
 }
 
 /// The steps of a swap, in their order.
@@ -165,6 +173,7 @@ impl Install {
         Ok(dir.join(SETTINGS_FILE).exists().then(|| Self {
             dir: dir.to_path_buf(),
             replaces_running: !cfg!(windows),
+            patience: Cell::new(IN_USE_TOTAL),
         }))
     }
 
@@ -219,7 +228,7 @@ impl Install {
             // Without this, a power failure can leave the new name with nothing in it.
             file.sync_all()?;
             drop(file);
-            fs::rename(&temp, &path)
+            self.when_free(|| fs::rename(&temp, &path))
         };
         write().with_context(|| format!("failed to write {}", path.display()))
     }
@@ -329,22 +338,25 @@ impl Install {
         match step {
             SwapStep::PreviousAside => {
                 if previous.try_exists()? {
-                    fs::rename(&previous, self.file(OLDER))
+                    self.when_free(|| fs::rename(&previous, self.file(OLDER)))
                         .context("failed to set the previous version aside")?;
                 }
                 fault(FaultPoint::UpdatePreviousAside);
             }
             SwapStep::CurrentKept => {
-                if self.replaces_running {
-                    fs::hard_link(&current, &previous)
-                } else {
-                    fs::rename(&current, &previous)
-                }
+                self.when_free(|| {
+                    if self.replaces_running {
+                        fs::hard_link(&current, &previous)
+                    } else {
+                        fs::rename(&current, &previous)
+                    }
+                })
                 .context("failed to set the current version aside")?;
                 fault(FaultPoint::UpdateCurrentKept);
             }
             SwapStep::Installed => {
-                fs::rename(incoming, &current).context("failed to install the new version")?;
+                self.when_free(|| fs::rename(incoming, &current))
+                    .context("failed to install the new version")?;
                 fault(FaultPoint::UpdateInstalled);
             }
         }
@@ -395,8 +407,10 @@ impl Install {
 
     fn mend(&self, step: RepairStep) -> Result<()> {
         match step {
-            RepairStep::Rename(from, to) => fs::rename(self.file(from), self.file(to))
-                .with_context(|| format!("failed to rename {from} to {to}"))?,
+            RepairStep::Rename(from, to) => {
+                self.when_free(|| fs::rename(self.file(from), self.file(to)))
+                    .with_context(|| format!("failed to rename {from} to {to}"))?;
+            }
             RepairStep::Remove(name) => self.discard(name)?,
         }
         fault(FaultPoint::UpdateRepairStep);
@@ -408,18 +422,43 @@ impl Install {
     /// file once the program has ended.
     fn discard(&self, name: &str) -> Result<()> {
         let path = self.file(name);
-        let error = match fs::remove_file(&path) {
+        let error = match self.when_free(|| fs::remove_file(&path)) {
             Err(error) if error.kind() != ErrorKind::NotFound => error,
             _ => return Ok(()),
         };
         if cfg!(windows) {
             let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             let aside = format!("{RUNNING}{time}-{}", std::process::id());
-            if fs::rename(&path, self.file(&aside)).is_ok() {
+            if self
+                .when_free(|| fs::rename(&path, self.file(&aside)))
+                .is_ok()
+            {
                 return Ok(());
             }
         }
         Err(error).with_context(|| format!("failed to remove {}", path.display()))
+    }
+
+    /// Repeats `attempt` for up to [`IN_USE_WAIT`] while Windows refuses it because another program
+    /// has the file open. Virus scans and programs that have just ended do that for a moment. No
+    /// other failure is repeated.
+    // @spec WCTL-UPD-013
+    fn when_free<T>(&self, mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let (started, limit) = (Instant::now(), IN_USE_WAIT.min(self.patience.get()));
+        let result = loop {
+            let result = attempt();
+            let in_use = cfg!(windows)
+                && matches!(&result, Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION));
+            let left = limit.saturating_sub(started.elapsed());
+            if !in_use || left.is_zero() {
+                break result;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(50)));
+        };
+        let left = self.patience.get().saturating_sub(started.elapsed());
+        self.patience.set(left);
+        result
     }
 
     /// Deletes what earlier updates left behind: binaries that were running and files of processes
@@ -493,6 +532,7 @@ mod tests {
             let install = Install {
                 dir,
                 replaces_running,
+                patience: Cell::new(IN_USE_TOTAL),
             };
             let incoming = install.incoming();
             let lab = Self { install, incoming };
@@ -610,6 +650,98 @@ mod tests {
                 assert!(!lab.install.is_result(PREVIOUS, &change)?);
                 assert!(!lab.install.is_result(OLDER, &change)?);
             }
+        }
+        Ok(())
+    }
+
+    /// Opens a file like a virus scan does that lets nobody rename or delete it.
+    #[cfg(windows)]
+    fn hold(path: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let mut options = OpenOptions::new();
+        options.read(true).share_mode(FILE_SHARE_READ).open(path)
+    }
+
+    // @spec WCTL-UPD-013
+    #[cfg(windows)]
+    #[test]
+    fn a_step_goes_on_once_the_file_is_free() -> Result<()> {
+        let lab = Lab::new(false, true)?;
+        let (from, to) = (lab.install.file(PREVIOUS), lab.install.file(OLDER));
+        let mut held = Some(hold(&from)?);
+        let mut tries = 0;
+        lab.install.when_free(|| {
+            tries += 1;
+            let result = fs::rename(&from, &to);
+            // The other program is done right after the first try.
+            held.take();
+            result
+        })?;
+        assert!(tries > 1);
+
+        // Any other failure counts at once.
+        let mut tries = 0;
+        let result = lab.install.when_free(|| {
+            tries += 1;
+            fs::remove_file(&from)
+        });
+        assert!(result.is_err_and(|error| error.kind() == ErrorKind::NotFound));
+        assert_eq!(tries, 1);
+
+        // Both ways to get rid of a copy wait. The second one is for a copy that is running.
+        let _held = hold(&to)?;
+        let started = Instant::now();
+        assert!(lab.install.discard(OLDER).is_err());
+        assert!(started.elapsed() >= IN_USE_WAIT * 2);
+
+        // Without any time left, a step is still tried once.
+        lab.install.patience.set(Duration::ZERO);
+        let mut tries = 0;
+        let result = lab.install.when_free(|| {
+            tries += 1;
+            fs::remove_file(&to)
+        });
+        assert!(result.is_err());
+        assert_eq!(tries, 1);
+        Ok(())
+    }
+
+    // @spec WCTL-UPD-005, WCTL-UPD-013
+    #[cfg(windows)]
+    #[test]
+    fn a_swap_waits_for_a_file_in_use_but_not_for_long() -> Result<()> {
+        let settings = Settings::default();
+        let version = "9.9.9".parse().map_err(anyhow::Error::msg::<String>)?;
+        for name in [CURRENT, PREVIOUS] {
+            let lab = Lab::new(false, true)?;
+            let before = lab.binaries();
+            let swap = || {
+                let (action, budget) = (Action::Rollback, Budget::UNLIMITED);
+                lab.install
+                    .swap(&lab.incoming, budget, &settings, action, version)
+            };
+            let held = hold(&lab.install.file(name))?;
+            // Every swap uses a second, so the fourth one has no time left.
+            for swaps in 1.. {
+                assert!(swaps <= 4, "{name}");
+                let left = lab.install.patience.get();
+                let started = Instant::now();
+                let error = swap().err().map(|error| format!("{error:#}"));
+                let error = error.unwrap_or_default();
+                assert!(error.contains("nothing was changed"), "{name}: {error}");
+                assert!(error.contains("os error 32"), "{name}: {error}");
+                assert_eq!(lab.binaries(), before, "{name}");
+                assert!(started.elapsed() >= left.min(IN_USE_WAIT), "{name}");
+                if left.is_zero() {
+                    break;
+                }
+            }
+            drop(held);
+            lab.install.patience.set(IN_USE_TOTAL);
+            swap()?;
+            let expected = [Some("new".to_owned()), Some("now".to_owned()), None];
+            assert_eq!(lab.binaries(), expected, "{name}");
         }
         Ok(())
     }

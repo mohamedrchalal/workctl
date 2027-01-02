@@ -172,7 +172,10 @@ fn files_under(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) ->
 impl Lab {
     fn new() -> Result<Self> {
         // The space keeps quoting mistakes visible.
-        let folder = folder::create("workctl recovery")?;
+        Self::inside(folder::create("workctl recovery")?)
+    }
+
+    fn inside(folder: Folder) -> Result<Self> {
         let root = folder.canonicalize()?;
         #[cfg(windows)]
         let root = PathBuf::from(root.to_string_lossy().trim_start_matches(r"\\?\"));
@@ -992,6 +995,127 @@ fn a_lease_file_held_open_stops_a_new_owner_until_it_is_closed() -> Result<()> {
             check_work_survived(&tree)?;
         }
     }
+    Ok(())
+}
+
+const TEMP: &str = ".worktree-lease.json.tmp";
+
+// @spec WCTL-LEASE-009
+#[test]
+fn an_edit_to_a_tracked_file_named_like_the_temporary_lease_survives() -> Result<()> {
+    for case in ["edited", "taken out", "hidden"] {
+        let lab = Lab::new()?;
+        lab.add("DEMO-1", "**")?;
+        lab.claim("DEMO-1", "agent-a", T0)?;
+        let tree = lab.tree("DEMO-1");
+        write(&tree.join(TEMP), b"committed\n")?;
+        git(&tree, &["add", "-f", TEMP])?;
+        git(&tree, &["commit", "-qm", "a file of the project"])?;
+        write(&tree.join(TEMP), BINARY)?;
+        match case {
+            "taken out" => git(&tree, &["rm", "-q", "--cached", TEMP])?,
+            // `git status` says nothing about it.
+            "hidden" => git(&tree, &["update-index", "--skip-worktree", TEMP])?,
+            _ => String::new(),
+        };
+        let before = lab.evidence(&tree)?;
+
+        let error = lab
+            .at(LATER)
+            .refused(&["claim", "DEMO-1", "--agent", "agent-b"])?;
+        let hidden = case == "hidden";
+        let reason = if hidden { TEMP } else { "recover DEMO-1" };
+        ensure!(error.contains(reason), "{case}: {error}");
+        ensure!(lab.evidence(&tree)? == before, "{case}: claim");
+        if !hidden {
+            let shown = lab.inspect("DEMO-1")?.to_string();
+            ensure!(shown.contains(TEMP), "{shown}");
+        }
+        let state = lab.state("DEMO-1")?;
+        let error = lab
+            .at(LATER)
+            .refused(&resume("DEMO-1", "agent-b", "1", &state))?;
+        ensure!(
+            error.contains(TEMP) && error.contains("another name"),
+            "{error}"
+        );
+        ensure!(lab.evidence(&tree)? == before, "{case}: recover");
+
+        // As the message says, with a new inspection.
+        fs::rename(tree.join(TEMP), tree.join("kept.bin"))?;
+        let state = lab.state("DEMO-1")?;
+        lab.at(LATER)
+            .ok(&resume("DEMO-1", "agent-b", "1", &state))?;
+        ensure!(lab.owner("DEMO-1")? == ("claimed".into(), "agent-b".into(), 2));
+        ensure!(fs::read(tree.join("kept.bin"))? == BINARY, "{case}");
+    }
+    Ok(())
+}
+
+/// Where the disk tells letter case apart, a file of the project with other letters is not in the
+/// way, and what an interrupted claim left can go.
+// @spec WCTL-LEASE-009, WCTL-REC-005
+#[test]
+fn a_leftover_beside_a_tracked_name_in_other_letters_is_replaced() -> Result<()> {
+    let folder = folder::create("workctl recovery")?;
+    // Windows can do that for an empty folder and those made in it later.
+    #[cfg(windows)]
+    let _ = command::at(None, "fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&*folder)
+        .arg("enable")
+        .output();
+    let lab = Lab::inside(folder)?;
+    let other = TEMP.to_uppercase();
+    write(&lab.repo.join(&other), b"committed\n")?;
+    git(&lab.repo, &["add", "-f", &other])?;
+    git(&lab.repo, &["commit", "-qm", "a file of the project"])?;
+    lab.add("DEMO-1", "demo/**")?;
+    let claim = ["claim", "DEMO-1", "--agent", "agent-a"];
+    let out = lab.at(T0).fault("lease-temp-written").run(&claim)?;
+    let tree = lab.tree("DEMO-1");
+    if !(tree.join(TEMP).exists() && fs::read(tree.join(&other))? == b"committed\n") {
+        unreadable::skipped("this disk does not tell letter case apart");
+        return Ok(());
+    }
+    ensure!(out.status.code() == Some(FAULT_EXIT));
+    lab.at(T0).ok(&claim)?;
+    ensure!(!tree.join(TEMP).exists() && tree.join(".worktree-lease.json").is_file());
+    ensure!(fs::read(tree.join(&other))? == b"committed\n");
+    Ok(())
+}
+
+// @spec WCTL-LEASE-009
+#[test]
+fn a_target_branch_that_tracks_the_name_of_the_temporary_lease_is_refused() -> Result<()> {
+    let lab = Lab::new()?;
+    write(&lab.repo.join(TEMP), b"committed\n")?;
+    git(&lab.repo, &["add", "-f", TEMP])?;
+    git(&lab.repo, &["commit", "-qm", "a file of the project"])?;
+    lab.add("DEMO-1", "demo/**")?;
+    let before = lab.ledger()?;
+    // Repeating it must be just as harmless.
+    for _ in 0..2 {
+        let error = lab
+            .at(T0)
+            .refused(&["claim", "DEMO-1", "--agent", "agent-a"])?;
+        ensure!(
+            error.contains(TEMP) && error.contains("another name"),
+            "{error}"
+        );
+        ensure!(lab.ledger()? == before);
+        ensure!(fs::read(lab.repo.join(TEMP))? == b"committed\n");
+    }
+
+    git(&lab.repo, &["mv", TEMP, "notes.tmp"])?;
+    git(&lab.repo, &["commit", "-qm", "rename it"])?;
+    // The refused claim left a checkout without a lease, and it still has the old name.
+    let tree = lab.tree("DEMO-1");
+    ensure!(fs::read(tree.join(TEMP))? == b"committed\n");
+    ensure!(!tree.join(".worktree-lease.json").exists());
+    git(&tree, &["merge", "-q", "--ff-only", "main"])?;
+    lab.claim("DEMO-1", "agent-a", T0)?;
+    ensure!(fs::read(tree.join("notes.tmp"))? == b"committed\n");
     Ok(())
 }
 

@@ -376,15 +376,8 @@ impl Checkout {
         let Ok(Some(registered)) = read_note(&git_dir.join("gitdir")) else {
             return Ok(false);
         };
-        let registered = git_dir.join(registered.trim());
-        let (Some(registered), Some(expected)) =
-            (registered.parent(), self.expected_path.as_deref())
-        else {
-            return Ok(false);
-        };
-        // The folder itself does not exist, so only its parent can be compared as a path.
-        Ok(registered.file_name() == expected.file_name()
-            && matches!((registered.parent(), expected.parent()), (Some(a), Some(b)) if same_path(a, b)))
+        let expected = self.expected_path.as_deref();
+        Ok(expected.is_some_and(|expected| names_missing(&git_dir, &registered, expected)))
     }
 
     /// A rebase or bisect detaches HEAD and notes the branch it started on. If that is the task's
@@ -964,8 +957,9 @@ impl RepoLayout {
     fn explain_absence(&self, checkout: Checkout, path: &Path) -> Checkout {
         if self.worktrees.iter().any(|entry| entry.path == path) {
             let detail = format!(
-                "Git has a worktree registered at `{}`, but the directory is missing; restore it or run `git worktree repair` if it moved, or `git worktree prune` if it is gone for good",
-                self.display(path)
+                "Git has a worktree registered at `{}`, but the directory is missing. {}",
+                self.display(path),
+                advice_when_missing(&self.common_dir, path)
             );
             return checkout.refuse(Problem::new(MISSING_CHECKOUT, detail));
         }
@@ -1329,6 +1323,63 @@ fn lease_names(root: &Path, id: &str) -> bool {
     matches!(peek_lease_file(root), LeaseFile::Present(lease) if lease.task_id == id)
 }
 
+/// Returns `true` for a change to one of [`OWN_FILES`]. A project can track a file with the name
+/// [`LEASE_TEMP_FILE`], and then it is not workctl's.
+// @spec WCTL-LEASE-009
+fn is_own_change(path: &[u8], untracked: bool) -> bool {
+    is_own_file(path) && (untracked || path != LEASE_TEMP_FILE.as_bytes())
+}
+
+/// What is at [`LEASE_TEMP_FILE`] in a checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TempFile {
+    Missing,
+    /// A lease that was not installed.
+    Own,
+    /// Git tracks the name, so the file belongs to the project. A file that was taken out of the
+    /// index still does until that is committed.
+    Project,
+}
+
+/// Looks at [`LEASE_TEMP_FILE`]. Has to be asked before the file is replaced or deleted.
+// @spec WCTL-LEASE-009
+pub fn find_temp_file(root: &Path) -> Result<TempFile> {
+    let path = root.join(LEASE_TEMP_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(TempFile::Missing),
+        found => found.with_context(|| format!("failed to look at {}", path.display()))?,
+    };
+    // Without a path, because settings in the environment change how Git reads one.
+    let args = [
+        "-c",
+        "core.fsmonitor=false",
+        "ls-files",
+        "-z",
+        "--with-tree=HEAD",
+    ];
+    let tracked = complete_git_output(root, &args)?;
+    let mut names = tracked
+        .split(|byte| *byte == 0)
+        .filter(|path| path.eq_ignore_ascii_case(LEASE_TEMP_FILE.as_bytes()))
+        .peekable();
+    if names.peek().is_none() {
+        return Ok(TempFile::Own);
+    }
+    // Where the disk ignores letter case, a file with other letters is the same one. There are two
+    // files only if the folder lists both names.
+    let mut listed = Vec::new();
+    for entry in fs::read_dir(root)? {
+        listed.push(entry?.file_name().into_encoded_bytes());
+    }
+    let has = |name: &[u8]| listed.iter().any(|entry| entry == name);
+    let own = LEASE_TEMP_FILE.as_bytes();
+    Ok(if has(own) && names.all(|name| name != own && has(name)) {
+        TempFile::Own
+    } else {
+        TempFile::Project
+    })
+}
+
 /// Runs `git status` without refreshing the index and without repository-supplied helpers. Fails
 /// if Git could not look into every folder.
 // @spec WCTL-REC-001, WCTL-DOC-004
@@ -1368,7 +1419,7 @@ fn has_non_lease_changes(porcelain_z: &[u8]) -> bool {
             return true;
         }
         let path = &entry[3..];
-        if !is_own_file(path) {
+        if !is_own_change(path, x == b'?') {
             return true;
         }
     }
@@ -1384,7 +1435,7 @@ fn read_status(checkout: &mut Checkout, root: &Path, git_dir: &Path) -> Result<(
             continue;
         }
         let (change, path) = parse_record(record)?;
-        if is_own_file(path) {
+        if is_own_change(path, change.kinds == [ChangeKind::Untracked]) {
             continue;
         }
         for kind in &change.kinds {
@@ -1565,6 +1616,60 @@ pub fn paused_user(common_dir: &Path, branch: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Returns `true` if `note`, the file `gitdir` in the Git directory of a checkout, names `path`. The
+/// folder itself does not exist, so only its parent can be compared as a path.
+fn names_missing(git_dir: &Path, note: &str, path: &Path) -> bool {
+    let link = git_dir.join(note.trim());
+    link.parent().is_some_and(|root| {
+        root.file_name() == path.file_name()
+            && matches!((root.parent(), path.parent()), (Some(a), Some(b)) if same_path(a, b))
+    })
+}
+
+/// Says how to get a checkout back that Git has registered at `path` and whose folder is missing, or
+/// how to give it up. Git keeps its index, and staged work in it, until then. The commands work in
+/// every folder of the repository. No full stop at the end.
+// @spec WCTL-REC-004, WCTL-SETUP-009
+pub fn advice_when_missing(common_dir: &Path, path: &Path) -> String {
+    let moved = "If it was moved, move it back and run `git worktree repair` in it";
+    let git_dir = fs::read_dir(common_dir.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|git_dir| {
+            let note = read_note(&git_dir.join("gitdir")).ok().flatten();
+            note.is_some_and(|note| names_missing(git_dir, &note, path))
+        });
+    let git_dir = git_dir.and_then(|git_dir| quote_literally(&show_path(&git_dir)));
+    match (git_dir, quote_literally(&show_path(path))) {
+        (Some(git_dir), Some(path)) => format!(
+            "{moved}. If it is gone for good, look for staged work first: `git --git-dir {git_dir} diff --cached` still shows it. `git worktree remove {path}` deletes that too, and any unfinished merge or rebase there"
+        ),
+        _ => format!(
+            "{moved}. If it is gone for good, use `git worktree remove` with its full path, quoted so that your shell changes nothing in it. That also deletes work that is only staged there, and any unfinished merge or rebase"
+        ),
+    }
+}
+
+/// Quotes a path so that sh and PowerShell both leave every character as it is. Returns `None` if no
+/// way does that in both. Double quotes come first, because `cmd` knows no others.
+fn quote_literally(path: &str) -> Option<String> {
+    // PowerShell takes curly quotation marks for straight ones.
+    const DOUBLE: [char; 9] = [
+        '"', '$', '`', '\\', '!', '%', '\u{201c}', '\u{201d}', '\u{201e}',
+    ];
+    const SINGLE: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'];
+    if path.contains(char::is_control) {
+        None
+    } else if !path.contains(DOUBLE) {
+        Some(format!("\"{path}\""))
+    } else if !path.contains(SINGLE) {
+        Some(format!("'{path}'"))
+    } else {
+        None
+    }
+}
+
 /// Reads one of the small files in which Git remembers something, if it is there.
 fn read_note(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
@@ -1579,6 +1684,22 @@ mod tests {
     use super::*;
     use crate::db::{NewTaskSpec, add_task, init_schema, list_tasks, open_db};
     use crate::git::{in_temp_dir, make_repo, provision_worktree, write_text_file};
+
+    // @spec WCTL-REC-004, WCTL-SETUP-009
+    #[test]
+    fn a_path_is_quoted_only_in_a_way_that_every_shell_reads_the_same() {
+        for (path, quoted) in [
+            ("C:/a b/it's", Some("\"C:/a b/it's\"")),
+            ("/a/$HOME", Some("'/a/$HOME'")),
+            ("/a/`id`!%\\", Some("'/a/`id`!%\\'")),
+            ("/a/\u{201c}b", Some("'/a/\u{201c}b'")),
+            ("/a/it's $5", None),
+            ("/a/it\u{2019}s $5", None),
+            ("/a/two\nlines", None),
+        ] {
+            assert_eq!(quote_literally(path).as_deref(), quoted, "{path}");
+        }
+    }
 
     /// The changes of a new owner are no unfinished work of the task that was read before.
     // @spec WCTL-READY-005
