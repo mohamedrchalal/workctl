@@ -231,7 +231,10 @@ fn commits_on_an_unrecorded_branch_need_an_explicit_decision() -> Result<()> {
     ensure!(shown["blockers"][0]["resumable"] == false, "{shown:#}");
     ensure!(
         desk.ok(&["ready"])?
-            == "No ready tasks.\n1 task in state ready is blocked. `workctl ready --all` says why.\n"
+            == concat!(
+                "No ready tasks.\n1 task in state ready is blocked. `workctl ready --all` says why.\n",
+                "In `workctl status`, ready means queued. `workctl ready` lists only tasks you can claim now.\n"
+            )
     );
     let summary = desk.ok(&["summary"])?;
     ensure!(

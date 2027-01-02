@@ -548,6 +548,25 @@ fn without_a_terminal_init_says_what_to_ask_the_user() -> Result<()> {
 
 // @spec WCTL-GUIDE-001
 #[test]
+fn the_guide_renews_short_claims_before_they_expire() -> Result<()> {
+    for (length, lease, interval) in [(1, "1 minute", "30 seconds"), (2, "2 minutes", "minute")] {
+        let settings =
+            format!("schema_version = 1\nprofile = \"generic\"\nlease_minutes = {length}\n");
+        let place = Place::with_project(&[("workctl.toml", &settings)])?;
+        place.ok(&["init"])?;
+        let guide = place.ok(&["guide"])?;
+        let shown = guide
+            .lines()
+            .find(|line| line.contains("The claim ends"))
+            .context("missing lease guidance")?;
+        ensure!(shown.contains(&format!("after {lease} unless")), "{shown}");
+        ensure!(shown.contains(&format!("every {interval}:")), "{shown}");
+    }
+    Ok(())
+}
+
+// @spec WCTL-GUIDE-001
+#[test]
 fn the_guide_names_the_settings_of_the_project() -> Result<()> {
     let settings = "schema_version = 1\nprofile = \"generic\"\nlease_minutes = 50\nchecks = [[\"git\", \"log\", \"-1\"]]\n";
     let place = Place::with_project(&[("workctl.toml", settings)])?;

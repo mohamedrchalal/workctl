@@ -333,6 +333,61 @@ fn check_work_survived(tree: &Path) -> Result<()> {
     Ok(())
 }
 
+// @spec WCTL-REC-001, WCTL-READY-004
+#[test]
+fn recovery_warns_before_resuming_over_another_submission() -> Result<()> {
+    let lab = Lab::new()?;
+    lab.interrupted("DEMO-1")?;
+    let tree = lab.tree("DEMO-1");
+    let digest = lab.state("DEMO-1")?;
+    lab.add("DEMO-2", "demo/greeting.txt")?;
+    let other = lab.claim("DEMO-2", "agent-b", LATER)?;
+    let second = lab.tree("DEMO-2");
+    write(&second.join("demo/greeting.txt"), b"another greeting\n")?;
+    git(&second, &["commit", "-qam", "edit same file"])?;
+    lab.at(LATER).claim(&other).ok(&[
+        "finish",
+        "DEMO-2",
+        "--agent",
+        "agent-b",
+        "--summary",
+        "new greeting",
+    ])?;
+    let before = lab.evidence(&tree)?;
+    let ready = lab
+        .at(LATER)
+        .json(&["ready", "--task", "DEMO-1", "--json"])?;
+    let info = lab.inspect("DEMO-1")?;
+    ensure!(ready["warnings"][0]["task_id"] == "DEMO-2");
+    ensure!(
+        info["warnings"] == ready["warnings"],
+        "inspection omitted the overlapping submission"
+    );
+    ensure!(info["resumable"] == true && info["state_digest"] == digest);
+    let shown = lab.at(LATER).ok(&["recover", "DEMO-1"])?;
+    let warning = shown
+        .find("[in_review_overlap] DEMO-2 (agent=agent-b)")
+        .context("missing warning")?;
+    ensure!(
+        warning
+            < shown
+                .find("workctl recover DEMO-1 --resume")
+                .context("missing resume advice")?
+    );
+    ensure!(
+        shown.contains("demo/** overlaps demo/greeting.txt"),
+        "{shown}"
+    );
+    ensure!(lab.evidence(&tree)? == before);
+    let resumed = lab
+        .at(LATER)
+        .json(&resume("DEMO-1", "agent-a", "1", &digest))?;
+    ensure!(resumed["warnings"] == info["warnings"]);
+    check_work_survived(&tree)?;
+    ensure!(lab.inspect("DEMO-2")?["warnings"] == serde_json::json!([]));
+    Ok(())
+}
+
 // @spec WCTL-NEXT-001, WCTL-NEXT-002, WCTL-NEXT-003
 #[test]
 fn next_in_a_subfolder_finds_the_holder_without_changing_anything() -> Result<()> {
