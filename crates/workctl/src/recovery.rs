@@ -20,8 +20,9 @@ use crate::git::{git_common_dir, repo_root, show_path};
 use crate::lease::{ClaimOutcome, LeaseLock, SCHEMA_VERSION, Transfer, print_outcome, transfer};
 use crate::output::{self, say};
 use crate::readiness::{
-    ReadinessBlocker, ReadinessStatus, TaskReadiness, evaluate_task, format_blocker_line,
-    format_claim_rejection, in_read_snapshot, load_open_integration_leases,
+    ReadinessBlocker, ReadinessStatus, ReadinessWarning, TaskReadiness, evaluate_task,
+    format_blocker_line, format_claim_rejection, format_warning_line, in_read_snapshot,
+    load_open_integration_leases,
 };
 use crate::rules::note_unlanded_file;
 
@@ -104,6 +105,7 @@ pub struct Inspection {
     pub state_digest: Option<String>,
     pub resumable: bool,
     pub blockers: Vec<ReadinessBlocker>,
+    pub warnings: Vec<ReadinessWarning>,
     pub suggested_action: SuggestedAction,
 }
 
@@ -126,7 +128,7 @@ fn may_resume(verdict: &TaskReadiness, checkout: &Checkout) -> bool {
 }
 
 /// Inspects one task without changing the ledger, the index, the working tree or any ref.
-// @spec WCTL-REC-001, WCTL-REC-004, WCTL-READY-005
+// @spec WCTL-REC-001, WCTL-REC-004, WCTL-READY-004, WCTL-READY-005
 pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
     let now = now_epoch_secs()?;
     let (tasks, integrations, holder, reopened) = in_read_snapshot(conn, || {
@@ -172,6 +174,7 @@ pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
         state_digest,
         resumable,
         blockers: verdict.blockers,
+        warnings: verdict.warnings,
     })
 }
 
@@ -506,6 +509,14 @@ pub fn format_text(report: &Inspection) -> Result<String> {
         .filter(|b| !matches!(b, ReadinessBlocker::Recovery { resumable, .. } if *resumable));
     for blocker in others {
         writeln!(out, "  blocker     {}", format_blocker_line(blocker))?;
+    }
+    // @spec WCTL-READY-004
+    for warning in &report.warnings {
+        writeln!(
+            out,
+            "  warning     {}",
+            output::visible(&format_warning_line(warning))
+        )?;
     }
     writeln!(out, "\n{}", report.suggested_action.detail)?;
     let command = &report.suggested_action.command;
