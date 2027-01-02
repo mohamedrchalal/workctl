@@ -9,6 +9,7 @@ import {randomBytes} from 'node:crypto';
 import {fixture} from './fixture.mjs';
 import {fetchSnapshot} from './plugin/worker.mjs';
 import {call,mac,proof,sign} from './plugin/client.mjs';
+import {confirmPrivate,preparePrivate,strangers} from './private-folder.mjs';
 
 // A full copy with its own port, private folder and ledger. Nothing here
 // reads the real service.json target, key or ledgers.
@@ -185,6 +186,67 @@ test('only this account and SYSTEM can open the private folder',{skip:process.pl
   const acl=execFileSync('icacls.exe',[join(home,'panel.key')],{encoding:'utf8'}).replace(join(home,'panel.key'),'');
   assert.equal(acl.split('\n').filter(l=>/:\(/.test(l)).length,2,acl);
   assert.doesNotMatch(acl,/Sandbox|Users|Everyone/i);
+});
+test('rights that others were given directly are taken away, and keys they could read are replaced',{skip:process.platform!=='win32'},async()=>{
+  const icacls=(...args)=>execFileSync('icacls.exe',args,{encoding:'utf8'});
+  const entries=path=>icacls(path).replace(path,'').split('\n').filter(l=>/:\(/.test(l)).length;
+  const read=name=>readFileSync(join(home,name),'utf8');
+  await braids('stop');
+  const keys=[read('panel.key'),read('web.key')];
+  // Administrators on the folder gives the key files what they had on GitHub's
+  // computer. Everyone is on one file only, so the folder's rights do not matter to it.
+  icacls(home,'/grant','*S-1-5-32-544:(OI)(CI)F','*S-1-5-32-546:(OI)(CI)R');
+  icacls(join(home,'sources.json'),'/grant','*S-1-1-0:R');
+  // An account that no longer exists, which icacls can neither add nor remove.
+  execFileSync(join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe'),['-NoProfile','-NonInteractive','-Command',
+    "$ErrorActionPreference='Stop';$d=New-Object IO.DirectoryInfo $env:BRAIDS_TEST;$a=$d.GetAccessControl('Access');"+
+    "$a.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier 'S-1-5-21-9-9-9-1234'),'Read','ContainerInherit,ObjectInherit','None','Allow')));$d.SetAccessControl($a)"],
+    {env:{...process.env,BRAIDS_TEST:home}});
+  assert.deepEqual([entries(home),entries(join(home,'panel.key')),entries(join(home,'sources.json'))],[5,5,6]);
+  let r=await braids('start');
+  assert.equal(r.code,0,r.out);
+  for(const path of [home,...['panel.key','web.key','sources.json','service.pid','tmp'].map(n=>join(home,n))])assert.equal(entries(path),2,icacls(path));
+  const fresh=[read('panel.key'),read('web.key')];
+  assert.ok(fresh[0]!==keys[0]&&fresh[1]!==keys[1],'both keys are new');
+  await braids('stop');
+  icacls(join(home,'web.key'),'/grant','*S-1-1-0:R');
+  r=await braids('start');
+  assert.equal(r.code,0,r.out);assert.equal(entries(join(home,'web.key')),2);
+  const kept=read('web.key');
+  assert.ok(kept!==fresh[1],'a key that was open on its own is new too');
+  await braids('stop');
+  await braids('start');
+  assert.ok(read('web.key')===kept,'a key nobody else could read stays');
+  await braids('stop');
+});
+test('it refuses to start when the rights cannot be corrected or checked',{skip:process.platform!=='win32'},async()=>{
+  const file=join(home,'stubborn.txt');
+  writeFileSync(file,'x');
+  // The owner may read this file but not change its rights.
+  execFileSync('icacls.exe',[file,'/inheritance:r','/grant:r','*S-1-1-0:R','*S-1-3-4:R']);
+  try{
+    const r=await braids('start');
+    // An elevated administrator may be able to correct it all the same.
+    if(r.code===0)confirmPrivate(home);
+    else{
+      assert.match(r.out,/It did not start\.\nOther accounts can open the private folder[^]*stubborn\.txt: /);
+      assert.equal((await braids('status')).code,1);
+    }
+    await braids('stop');
+    execFileSync('icacls.exe',[join(home,'web.key'),'/grant','*S-1-1-0:R']);
+    assert.throws(()=>confirmPrivate(home),/Other accounts can open[^]*web\.key: WD/);
+  }finally{rmSync(file,{force:true})}
+  const root=process.env.SystemRoot;
+  process.env.SystemRoot=join(f.root,'no-tools');
+  try{assert.throws(()=>preparePrivate(home),/no-tools/)}finally{process.env.SystemRoot=root}
+});
+test('an access list names the others, however Windows writes them',()=>{
+  const me='S-1-5-21-1-2-3-1001',admin='S-1-5-21-1-2-3-500';
+  assert.deepEqual(strangers(`D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;${me})`,me),[]);
+  assert.deepEqual(strangers(`D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;${me})(A;;FR;;;S-1-5-21-9-9-9-1005)`,me),['BA','S-1-5-21-9-9-9-1005']);
+  assert.deepEqual(strangers('D:P(A;;FA;;;SY)(A;;FA;;;LA)',admin),[]);
+  assert.deepEqual(strangers('D:P(A;;FA;;;SY)(A;;FA;;;LA)',me),['LA']);
+  assert.deepEqual(strangers('D:NO_ACCESS_CONTROL',me),['WD']);
 });
 test('a fourth project opens, and its question shows from the first one until it is answered',async()=>{
   const g=fixture(),file=join(home,'sources.json'),good=readFileSync(file);

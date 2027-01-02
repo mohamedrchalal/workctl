@@ -68,7 +68,7 @@ const commands={
     const now=await ours();
     if(now){show(now,'Already running, nothing changed.');return 0}
     if(await taken())return foreign();
-    preparePrivate(home);
+    try{preparePrivate(home)}catch(error){console.log('It did not start.\n'+error.message);return 1}
     if(!existsSync(join(home,'sources.json'))){console.log(`Missing ${join(home,'sources.json')}, the list of projects to read.\nCopy ${join(folder,'sources.example.json')} there and put your projects in it.`);return 1}
     rmSync(join(home,'service.log'),{force:true});
     const pid=launch();

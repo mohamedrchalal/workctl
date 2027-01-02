@@ -6,7 +6,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readLedger,project,links,digest} from './ledger.mjs';
 import {accepts,mac,proof,same,service} from './plugin/client.mjs';
 import {fold} from './plugin/waiting.mjs';
-import {preparePrivate,sweep} from './private-folder.mjs';
+import {confirmPrivate,preparePrivate,sweep} from './private-folder.mjs';
 
 const base=fileURLToPath(new URL('.',import.meta.url));
 
@@ -185,6 +185,7 @@ export function start({projects,hide=[]},{port,home,command=ownCommand}=service)
     writeFileSync(join(home,'panel.key'),key,{mode:0o600});
     writeFileSync(join(home,'service.pid'),String(process.pid));
     writeFileSync(join(home,'command.txt'),command);
+    confirmPrivate(home); // before the first request is answered
   });
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){

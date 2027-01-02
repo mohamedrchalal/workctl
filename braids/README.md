@@ -68,7 +68,7 @@ Without an Orca that grants them, the tasks still show. Like every plugin with i
 
 - It reads the bytes of `.git\workctl.db` and its `-wal` file into memory. It never opens a ledger as a database, never writes to a project and puts no copy of a ledger on the disk.
 - The service listens only on your own computer. Every request must be signed, and each signature works once. A browser gets its key through the link of `braids.cmd open`. To disconnect every browser, stop the service, delete `web.key` in the private folder and start it again.
-- `$HOME\.workctl-braids` holds your project list, the keys and a log. Only your account and Windows itself can open it. Any program that runs under your account can read it too.
+- `$HOME\.workctl-braids` holds your project list, the keys and a log. Only your account and Windows itself can open it. Every start checks that, takes away the rights of any other account, and replaces a key that such an account could read. Browsers then need a new link. If the rights cannot be corrected or checked, the service does not start. Any program that runs under your account can read it too.
 - Text that looks like a path, a password, a key or an address is hidden. That is a precaution and not a guarantee, so do not share screenshots without looking.
 - A very large project loses its least useful text first, and the page says what is missing.
 
