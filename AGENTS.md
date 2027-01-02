@@ -1,5 +1,7 @@
 # Working on workctl
 
+Already on a task, or not sure? Run `scripts/workctl next` in its folder.
+
 This repository is developed with workctl itself. Several agents share it, so take a task before you change a file.
 
 ## Which binary

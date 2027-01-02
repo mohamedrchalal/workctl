@@ -91,18 +91,29 @@ pub fn run_status() -> Result<()> {
     Ok(())
 }
 
-/// Returns why the task was reopened last, if nobody has finished it since. Whoever works on it now
-/// has to know that first.
+/// A new question or handoff ends the previous conversation.
+// @spec WCTL-HAND-006, WCTL-NEXT-002
 fn reopen_reason(events: &[EventRecord]) -> Option<String> {
-    let last = events
-        .iter()
-        .rfind(|event| matches!(event.event_type.as_str(), "task_reopened" | "task_finished"))?;
+    let last = events.iter().rfind(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "task_reopened" | "task_finished" | "task_blocked"
+        )
+    })?;
     if last.event_type != "task_reopened" {
         return None;
     }
     let payload: Value = serde_json::from_str(&last.payload).ok()?;
     let reason = payload["reason"].as_str()?.trim();
     (!reason.is_empty()).then(|| reason.to_owned())
+}
+
+pub(crate) fn current_answer(conn: &rusqlite::Connection, id: &str) -> Result<Option<String>> {
+    if !crate::db::table_exists(conn, "events")? {
+        return Ok(None);
+    }
+    let (_, events) = get_task_context(conn, id)?;
+    Ok(reopen_reason(&events))
 }
 
 /// Runs `workctl context`. What somebody needs to go on comes first: why the task came back, and

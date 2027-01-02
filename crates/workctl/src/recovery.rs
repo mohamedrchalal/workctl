@@ -95,6 +95,8 @@ pub struct Inspection {
     pub now_epoch: i64,
     pub task_id: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reopened: Option<String>,
     pub state: String,
     pub status: ReadinessStatus,
     pub previous_claim: PreviousClaim,
@@ -127,11 +129,12 @@ fn may_resume(verdict: &TaskReadiness, checkout: &Checkout) -> bool {
 // @spec WCTL-REC-001, WCTL-REC-004, WCTL-READY-005
 pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
     let now = now_epoch_secs()?;
-    let (tasks, integrations, holder) = in_read_snapshot(conn, || {
+    let (tasks, integrations, holder, reopened) = in_read_snapshot(conn, || {
         Ok((
             list_tasks(conn)?,
             load_open_integration_leases(conn)?,
             last_holder(conn, id)?,
+            crate::tasks::current_answer(conn, id)?,
         ))
     })?;
     let task = find(&tasks, id)?;
@@ -151,6 +154,7 @@ pub fn inspect(conn: &Connection, cwd: &Path, id: &str) -> Result<Inspection> {
         now_epoch: now,
         task_id: task.id.clone(),
         title: task.title.clone(),
+        reopened,
         state: task.state.clone(),
         status: verdict.status,
         previous_claim: PreviousClaim {
@@ -244,7 +248,7 @@ fn suggest(
     if task.state == "blocked" {
         return SuggestedAction {
             code: "reopen",
-            detail: "Reopen with the answer, then inspect the work again.".to_owned(),
+            detail: "Ask the user for an answer. Change nothing until the task is reopened with their answer.".to_owned(),
             command: argv(&["workctl", "reopen", id, "--reason", "<ANSWER>"]),
         };
     }
@@ -259,7 +263,7 @@ fn suggest(
         let fence = task.fence_token.to_string();
         return SuggestedAction {
             code: "resume",
-            detail: "Review the changes, then resume this work in place.".to_owned(),
+            detail: "Ask the user before taking over. With their approval, review the changes and resume in place.".to_owned(),
             command: argv(&[
                 "workctl", "recover", id, "--resume", "--agent", "<AGENT>", "--fence", &fence,
                 "--state", state, "--reason", "<REASON>",
@@ -409,7 +413,7 @@ pub fn resume(conn: &mut Connection, request: ResumeRequest<'_>) -> Result<Claim
 }
 
 /// Renders a duration such as `4m` or `2h 5m`.
-fn duration(seconds: i64) -> String {
+pub(crate) fn duration(seconds: i64) -> String {
     let (hours, minutes) = (seconds / 3600, seconds % 3600 / 60);
     match (hours, minutes) {
         (0, 0) => format!("{seconds}s"),
@@ -420,7 +424,7 @@ fn duration(seconds: i64) -> String {
 }
 
 /// Quotes one argument so that it can be pasted into sh or PowerShell.
-fn quote(argument: &str) -> String {
+pub(crate) fn quote(argument: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     if !argument.is_empty() && argument.chars().all(plain) {
         argument.to_owned()
@@ -442,6 +446,9 @@ pub fn format_text(report: &Inspection) -> Result<String> {
         report.status.as_label(),
         report.title
     )?;
+    if let Some(answer) = &report.reopened {
+        writeln!(out, "  reopened:   {}", output::visible(answer))?;
+    }
     let ended = match (claim.expired, claim.expired_seconds, claim.lease_expires_at) {
         (true, Some(seconds), _) => format!("lease expired {} ago", duration(seconds)),
         (true, None, _) => "lease expired".to_owned(),

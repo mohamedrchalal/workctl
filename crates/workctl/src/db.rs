@@ -586,7 +586,7 @@ struct StoredRules {
 /// A claim made by an older version stored none, and one it made over a newer claim left rules with
 /// an earlier fence behind. Both had the built-in rules.
 // @spec WCTL-CFG-006
-fn claim_rules(conn: &Connection, task: &TaskRecord) -> Result<ClaimRules> {
+pub(crate) fn claim_rules(conn: &Connection, task: &TaskRecord) -> Result<ClaimRules> {
     let Some(raw) = claim_column(conn, "claim_rules", &task.id)? else {
         return Ok(ClaimRules::builtin());
     };
@@ -739,7 +739,11 @@ pub(super) fn held_task(
     Ok(task)
 }
 
-fn check_identity(conn: &Connection, task: &TaskRecord, identity: &ClaimIdentity) -> Result<()> {
+pub(crate) fn check_identity(
+    conn: &Connection,
+    task: &TaskRecord,
+    identity: &ClaimIdentity,
+) -> Result<()> {
     let stored = claim_column(conn, "claim_token", &task.id)?;
     identity.check(task, stored.as_deref())
 }

@@ -117,6 +117,8 @@ workctl init --create-repo --check "npm test" --hook
 
 ## What the agents run
 
+Already on a task, or not sure? Run `workctl next` anywhere in its checkout. It finds the task, shows the latest answer if it was reopened and suggests one step. Set `WORKCTL_CLAIM` or `WORKCTL_REVIEW` if you hold it. The command changes nothing and never prints your identity.
+
 You do not have to type these. `workctl guide` explains them to an agent, with the settings of your project. The examples from here on publish to `main`; if your project publishes to another branch, use its name.
 
 ```sh
@@ -267,7 +269,7 @@ CART-1 | RECOVERY-REQUIRED | Round totals
               src/cart/fixture.bin (untracked)
   state:      48d6dbba27a5b90a
 
-Review the changes, then resume this work in place.
+Ask the user before taking over. With their approval, review the changes and resume in place.
   workctl recover CART-1 --resume --agent "<AGENT>" --fence 1 --state 48d6dbba27a5b90a --reason "<REASON>"
 ```
 

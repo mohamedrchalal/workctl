@@ -25,6 +25,7 @@ mod integration_identity;
 mod integration_scope;
 mod lease;
 mod licenses;
+mod next;
 mod output;
 mod prompt;
 mod readiness;
@@ -67,6 +68,8 @@ enum Command {
     Init(setup::InitArgs),
     /// Print what an agent needs to know to work here. Tell your agents to run it (read-only).
     Guide,
+    /// Find the task in this folder and suggest one next step (read-only).
+    Next(next::NextArgs),
     /// Show the configuration in force and where each setting comes from (read-only).
     Config(rules::ConfigArgs),
     /// Review the commands that `workctl.toml` asks verification to run, and approve them.
@@ -143,6 +146,7 @@ fn run() -> Result<ExitCode> {
             update::run_automatic();
         }
         Command::Guide => guide::run()?,
+        Command::Next(args) => next::run(&args)?,
         Command::Config(args) => rules::run(&args)?,
         Command::Trust(args) => trust::run(&args)?,
         Command::Add(args) => tasks::run_add(args)?,

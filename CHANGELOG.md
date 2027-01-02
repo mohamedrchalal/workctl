@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `workctl block` lets others claim your files while you wait for an answer. Your edits stay in place. Use `workctl reopen --reason` to record the answer.
+- Run `workctl next` in a checkout to see who holds the task and what to do next. Both `next` and `recover` show the latest answer after reopening.
 - The Windows installer preserves updates in progress and explains how to recover after an interruption.
 - `gc-worktrees` keeps checkouts with unfinished Git operations, including edits Git set aside and files from an interrupted merge of notes.
 - Cleanup leaves other missing checkouts registered so you can repair them. If Git still lists a checkout after removal, workctl reports the failure and keeps its branch.
