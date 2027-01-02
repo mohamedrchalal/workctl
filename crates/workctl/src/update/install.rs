@@ -505,6 +505,7 @@ fn is_abandoned(entry: &fs::DirEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// An install directory whose binaries are short texts.
     struct Lab {
@@ -523,8 +524,15 @@ mod tests {
         /// unless this is the first update.
         fn new(replaces_running: bool, later: bool) -> Result<Self> {
             let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            Self::at_stamp(replaces_running, later, stamp)
+        }
+
+        fn at_stamp(replaces_running: bool, later: bool, stamp: u128) -> Result<Self> {
+            // The clock can give parallel tests the very same time.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let slot = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!(
-                "workctl-swap-{replaces_running}-{later}-{}-{stamp}",
+                "workctl-swap-{replaces_running}-{later}-{}-{stamp}-{slot}",
                 std::process::id()
             );
             let dir = std::env::temp_dir().join(name);
@@ -552,6 +560,19 @@ mod tests {
         fn binaries(&self) -> [Option<String>; 3] {
             [CURRENT, PREVIOUS, OLDER].map(|name| self.content(name))
         }
+    }
+
+    // @spec WCTL-UPD-005, WCTL-UPD-006
+    #[test]
+    fn simultaneous_swaps_at_the_same_clock_tick_keep_separate_files() -> Result<()> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let first = Lab::at_stamp(true, false, stamp)?;
+        let second = Lab::at_stamp(true, false, stamp)?;
+        assert_ne!(first.install.dir, second.install.dir);
+        fs::write(&first.incoming, "first")?;
+        drop(second);
+        assert_eq!(fs::read_to_string(&first.incoming)?, "first");
+        Ok(())
     }
 
     // @spec WCTL-UPD-005, WCTL-UPD-006
