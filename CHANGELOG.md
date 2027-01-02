@@ -2,16 +2,45 @@
 
 ## Unreleased
 
-- `workctl block` lets others claim your files while you wait for an answer. Your edits stay in place. Use `workctl reopen --reason` to record the answer.
-- Run `workctl next` in a checkout to see who holds the task and what to do next. Both `next` and `recover` show the latest answer after reopening.
-- The Windows installer preserves updates in progress and explains how to recover after an interruption.
-- The shell launcher finds its checkout without `dirname` on `PATH` and handles mixed Windows path separators.
-- `gc-worktrees` keeps checkouts with unfinished Git operations, including edits Git set aside and files from an interrupted merge of notes.
-- Cleanup leaves other missing checkouts registered so you can repair them. If Git still lists a checkout after removal, workctl reports the failure and keeps its branch.
-- When a checkout is missing, workctl tells you how to inspect staged work before removing that one checkout. Retrying setup keeps the check you chose.
-- Claims and recovery leave a tracked `.worktree-lease.json.tmp` alone. Cleanup checks for hidden edits even when Git ignores the name on disk.
-- On Windows, updates retry briefly when another program has a file open.
 - **Task braids**, a read-only view of your projects as a tree with a strand for every claim. It opens in a browser and as a plugin in Orca, and runs only on Windows. It is in [`braids/`](braids/README.md) and not part of the program or its releases.
+
+## 0.2.1
+
+### Protect unfinished work
+
+**On 0.2.0, do not run `workctl gc-worktrees --apply`. Do not run `git worktree prune` when a checkout is missing, even if 0.2.0 tells you to.** Either command can discard staged work if you moved a checkout or disconnected its drive. This risk with `git worktree prune` remains after you update workctl.
+
+- **Cleaning up one task could damage another checkout.** After removing a checkout, 0.2.0 asked Git to prune the records of missing checkouts, including their staging areas. Cleanup now leaves those records alone. If you moved a folder, move it back and run `git worktree repair` in it. If its drive is disconnected, reconnect it first.
+- **Messages about a missing checkout no longer suggest `git worktree prune`.** They explain how to restore a moved folder and warn you about staged work. Where possible, they show how to inspect it before removing the record.
+- **Cleanup could delete work from an unfinished merge.** This affected completed, merged tasks if Git had set edits aside for a merge in their checkout or a merge of Git notes was unfinished. `gc-worktrees` now keeps those checkouts and says how to save the work.
+- **`claim` and `recover --resume` could delete a tracked file named `.worktree-lease.json.tmp`**, including edits you had not committed. Workctl uses this name for a temporary file. It now stops and tells you how to rename the project file.
+- `gc-worktrees` now checks for hidden edits even when a tracked file's name differs in letter case on disk and Git was told not to compare it. Cleanup with `--include-ignored` could previously delete those edits.
+
+**If work is already missing, act now.** In the main checkout, [`git fsck --lost-found`](https://git-scm.com/docs/git-fsck) may find file contents you staged or edits Git set aside for a merge. Look in `.git/lost-found/`. Git cannot recover edits it never stored, and it may no longer have the objects. By default, [`git gc`](https://git-scm.com/docs/git-gc) can discard unreachable objects older than two weeks. An object can already be that old when you lose the work. Settings can shorten this period, so there is no guaranteed recovery window.
+
+### Updating on Windows
+
+- **Running the installer during an update, or after an interrupted one, could erase the version pin** and the note workctl needs to repair the update. The installer now checks for an update in progress or an unfinished repair before writing, and tells you what to do if it cannot continue.
+- `workctl update` now retries briefly when Windows reports that another program, such as a virus scanner, has a file open.
+
+### Pause and resume
+
+- **`workctl block` sets a task aside while you wait for an answer.** Others can then claim its files, and your edits stay in its folder. Stop editing there until you have claimed the task again.
+
+  `workctl block <ID> --agent <NAME> --claim <IDENTITY> --reason "Question: Which currency?"`
+
+  Once you have the answer, run `workctl reopen <ID> --reason "Use euros"`. Then `workctl recover <ID>` shows the answer and how to go on.
+- **`workctl next` says what to do now.** Run it anywhere in a task checkout. It suggests a next step without changing anything. For a claimed task, it also shows who holds it and any answer recorded when it was reopened.
+- If `workctl init` needs to run in another folder because the target branch is checked out there, it now tells you to repeat the same command there. The old advice left out any `--check` you had given.
+
+### Updating from 0.2.0
+
+**You can update while agents are working.** Claims, reviews and blocked tasks carry over without a ledger migration. Agents that share an installed copy use the new version the next time they run it.
+
+- **If you used the installer**, run `workctl update` for the latest version once 0.2.1 is on the [releases page](https://github.com/mohamedrchalal/workctl/releases). If you pinned a version, run `workctl update --unpin` first. To install 0.2.1 and stay on it, use `workctl update --to 0.2.1` instead. See [Updating](docs/installing.md#update).
+- **If you built workctl yourself**, use `--tag v0.2.1` in the [build command](README.md#installing) once the release is available. `workctl update` does not change such a copy.
+
+If both versions work in one repository for a while, clean up and reopen blocked tasks only with 0.2.1. The old one has the faults above, lacks `block` and `next`, and can reopen a blocked task without an answer.
 
 ## 0.2.0 (2027-01-02)
 
