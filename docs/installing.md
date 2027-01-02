@@ -1,7 +1,5 @@
 # Installing and updating
 
-> **There is no download yet.** The commands on this page work from the moment when the first version is on the [releases page](https://github.com/mohamedrchalal/workctl/releases). Until then, build workctl as described in the [README](../README.md#quickstart).
-
 ## Install
 
 The installer downloads the binary for your system, checks it against the release's `SHA256SUMS`, starts it once, and puts it in `~/.workctl/bin`. You need neither Rust nor a compiler.

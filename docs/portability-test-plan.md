@@ -4,25 +4,25 @@ This page says what has run where, which gaps the first review found, and what h
 
 ## Verdict
 
-**Tested on three systems, new on two.** A release has programs for five. On macOS, the debug and release tests pass on Apple silicon, in [a later run on GitHub](https://github.com/mohamedrchalal/workctl/actions/runs/52458640269) at `9e7f787`. For Linux on arm64 and for Intel Macs there is no run from before 0.2.0. The workflow that builds a release is the first to compile and test workctl there. Its run for a version tag has the results, and nobody has tried those two by hand.
+**The [0.2.0 release run](https://github.com/mohamedrchalal/workctl/actions/runs/53253793718) passed on all five platforms.** On Windows and Linux on x86_64 and on macOS on Apple silicon, both the debug and release tests passed. The release workflow also ran the release tests on Linux on arm64 and on Intel Macs for the first time.
 
 The tests are scheduled on Linux, macOS and Windows for every pull request and every change to `main`. Sometimes GitHub has no Mac free, and then those on macOS do not run. GitHub shows the state of the latest run. This page does not follow it.
 
-| Platform | Evidence at `86bc171`, on 2026-12-29 |
+| Platform | Evidence at `7f70f81`, on 2026-12-29 |
 |---|---|
 | Windows 11 x86_64, Git 2.51.1 | Debug build: 401 of 401 tests pass. Release build: 284 of 284. Formatting, clippy, `spec-check`, `config --check` and the recovery demo pass |
 | The same with Git 2.56.1 and the temp folder under an 8.3 short name, as on GitHub | Debug build: 401 of 401. Release build: 284 of 284 |
 | Linux x86_64, Git 2.39.5: Debian 12 in a local container, as a normal user | Debug build: 399 of 399 tests pass. Release build: 283 of 283 |
 | The same with Git 2.56.1 | Debug build: 399 of 399. Release build: 283 of 283. Formatting, clippy, `spec-check`, `config --check` and the recovery demo pass, in a checkout like the one on GitHub: one commit, no local branch and no Git identity |
 | The same with the temp folder behind a link, as on macOS, once with each Git | Debug build: 399 of 399. Release build: 283 of 283 |
-| Ubuntu 24.04 x86_64, macOS 15 on Apple silicon and Windows Server 2025 x86_64, all on GitHub | At `9e7f787`: debug and release tests pass on all three. The [first run](#the-first-run-on-github), at `5d8068f`, failed |
+| Ubuntu 24.04 x86_64, macOS 15 on Apple silicon and Windows Server 2025 x86_64, all on GitHub | At `0b7285c`: debug and release tests pass on all three. The [first run](#the-first-run-on-github), at `54c433d`, failed |
 | Linux on arm64, macOS on Intel | None at that commit |
 
-All used Rust 1.100. `86bc171` is the last commit that changed code, tests or the workflow. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
+All used Rust 1.100. `7f70f81` is the last commit that changed code, tests or the workflow. Only documents changed after it, up to the commit that brought this table. A commit with other code has this evidence only if somebody runs the [commands](#commands-for-each-platform) again.
 
 ### The first run on GitHub
 
-On 2026-12-29, CI ran for the first time, for a pull request at `5d8068f`. All three systems had Git 2.56.1 and Rust 1.100. workctl compiled on all of them, and formatting and clippy passed. Then tests of the debug build failed, so the steps after them did not run: the tests of the release build, `spec-check`, `config --check` and the recovery demo.
+On 2026-12-29, CI ran for the first time, for a pull request at `54c433d`. All three systems had Git 2.56.1 and Rust 1.100. workctl compiled on all of them, and formatting and clippy passed. Then tests of the debug build failed, so the steps after them did not run: the tests of the release build, `spec-check`, `config --check` and the recovery demo.
 
 | System | Passed | Failed |
 |---|---|---|
@@ -35,13 +35,13 @@ Every failure was a fault in a test, not in workctl:
 - Git 2.56.1 has other words than 2.51.1 for a `.git` file that leads nowhere. Two tests knew only the old ones. They failed on all three systems.
 - The temp folder has two names there. On Windows, `%TEMP%` is an 8.3 short name. On macOS, `/var` is a link to `/private/var`. Git answers with the resolved name, and three tests expected the other one: two failed on Windows, one on macOS.
 
-Each of these failures also appeared on the machine or in the container above once it had the same conditions, and `86bc171` ended them. Since then, a check that fails no longer keeps the later ones from running.
+Each of these failures also appeared on the machine or in the container above once it had the same conditions, and `7f70f81` ended them. Since then, a check that fails no longer keeps the later ones from running.
 
 ### Tests of simultaneous commands
 
-Several agents that claim at the same moment were tested separately, at `58f899c`. `simultaneous_claims_on_overlapping_tasks_have_one_winner` passed 2000 of 2000 times in the container, started 24 at a time, and 240 of 240 times on Windows, 4 at a time. Before the fix, at `7425660`, 28 of 1600 runs in the container failed. Both Linux suites and 1000 more repetitions also passed while the container was busy with other work.
+Several agents that claim at the same moment were tested separately, at `b2772bc`. `simultaneous_claims_on_overlapping_tasks_have_one_winner` passed 2000 of 2000 times in the container, started 24 at a time, and 240 of 240 times on Windows, 4 at a time. Before the fix, at `37528b5`, 28 of 1600 runs in the container failed. Both Linux suites and 1000 more repetitions also passed while the container was busy with other work.
 
-Commands that create the ledger of a new clone at the same moment were measured at `0bb6c13`, 16 at a time, with the commit before the fix, `c2eb829`, for comparison. A round counts as failed if one `init` or `add` failed. The mix has four each of `init`, `add`, `ready` and `summary`.
+Commands that create the ledger of a new clone at the same moment were measured at `2798cb5`, 16 at a time, with the commit before the fix, `2c70789`, for comparison. A round counts as failed if one `init` or `add` failed. The mix has four each of `init`, `add`, `ready` and `summary`.
 
 | System | Commands | Rounds with a failure before | Rounds with a failure now |
 |---|---|---|---|
@@ -52,17 +52,17 @@ Commands that create the ledger of a new clone at the same moment were measured 
 
 Before, `ready` and `summary` also often answered `no such table: tasks` in the mix. That never happened again. In the container, `init` was also killed at a random moment, 3100 times. The next `init` completed the ledger every time.
 
-Until `c76f74d`, two tests in `tests/hook.rs` failed in a release build. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire, and a release build ignores that variable on purpose. Now they change the time in their own ledger, and both run completely in either build.
+Until `81625ee`, two tests in `tests/hook.rs` failed in a release build. They set the test clock with `WORKCTL_FIXTURE_NOW` to let a lease expire, and a release build ignores that variable on purpose. Now they change the time in their own ledger, and both run completely in either build.
 
 A release build runs fewer tests, because many need the clock or the fault points. `claim_checks.rs`, `config.rs`, `handoff.rs` and `recovery.rs` are left out completely, and most of `update.rs` (G6).
 
 ## The first review
 
-Branch `milestone-2-portable-config` at `a9d7e99`, on 2026-12-21, on Windows only. Three things blocked a release then. G1 and G2 are fixed. The third was that workctl had run on no other system.
+Branch `milestone-2-portable-config` at `efccb13`, on 2026-12-21, on Windows only. Three things blocked a release then. G1 and G2 are fixed. The third was that workctl had run on no other system.
 
-Later, at `8a7dd4f` on Windows, 151 of 151 tests passed normally, behind a junction, under an 8.3 short name, in a Unicode temp folder and with `core.autocrlf=true`. Since then, only the short name and a temp folder behind a link have been repeated, as the table above says.
+Later, at `27ee676` on Windows, 151 of 151 tests passed normally, behind a junction, under an 8.3 short name, in a Unicode temp folder and with `core.autocrlf=true`. Since then, only the short name and a temp folder behind a link have been repeated, as the table above says.
 
-The runs below are from `a9d7e99`. They used Git 2.51.1, Rust 1.100, two build jobs, `--locked --offline`, and temporary repositories.
+The runs below are from `efccb13`. They used Git 2.51.1, Rust 1.100, two build jobs, `--locked --offline`, and temporary repositories.
 
 | Run | Stands in for | Result | Time |
 |---|---|---|---|
@@ -140,7 +140,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 **G5 (fixed). The Unix launcher was not executable.** `scripts/workctl` was stored with mode `100644`. A file with that mode, checked out on Linux, gave `Permission denied`, exit 126. Git now has it as `100755`. `tests/own_repository.rs` starts it with arguments that contain spaces, without an installed copy, from outside a repository, and in a checkout that Git cannot read. On Windows it does the same with `scripts/workctl.cmd` as well. On Linux it uses the script as Git checked it out, so a wrong mode would fail.
 
-**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `86bc171` on Linux, 283 tests run instead of 399, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
+**G6 (reduced). The release build has little test coverage.** Tests that need the clock or the fault points are not compiled with `--release`, and the rest still reports success. At `7f70f81` on Linux, 283 tests run instead of 399, and all pass. A flow from claim to publication, a recovery and a check that the test switches are absent run in the release build.
 
 **G7 (tested). Recovery while another program holds the lease file open.** On Windows, `recover --resume` stopped with `Access is denied`. The owner stayed the same, the work survived, and the same command succeeded once the file was closed. This is safe, and has a test now. A `heartbeat` was unaffected.
 
@@ -156,7 +156,7 @@ The fix treats any message from Git during an inspection as an incomplete answer
 
 ## Test plan
 
-"Done" means that it ran on the systems named, at `86bc171`.
+"Done" means that it ran on the systems named, at `7f70f81`.
 
 | # | Priority | Test to add or run | Closes | Where | Passes when |
 |---|---|---|---|---|---|
@@ -192,7 +192,6 @@ Repeat the debug tests once with the temp folder behind a link (`TMPDIR` on Unix
 - Steps 1 to 5 and 7 to 10 pass at one commit on every platform that the release claims to support.
 - A platform without that evidence is described as untested.
 
-## Decisions for the owner
+## Before the next release
 
-1. Which platforms the first release claims. Windows alone removes steps 7 and 8, but not 1 or 2.
-2. Whether Linux on arm64 and Intel Macs need tests before a release. CI covers neither. The release workflow would build for both and try the result.
+Regular CI still covers three platforms. To catch failures on Linux on arm64 and on Intel Macs before tagging a release, run the tests there separately.

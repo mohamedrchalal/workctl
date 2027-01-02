@@ -1,8 +1,8 @@
 # Hardening record
 
-In December 2026, workctl was reviewed at `1606b4d` and `a89e9e9`, together with the setup and update work that followed. The question was whether workctl does what it says. This page lists every finding, what became of it and where to look, the decisions behind the fixes, and [what is still open](#still-open).
+In December 2026, workctl was reviewed at `b02e481` and `6e28adc`, together with the setup and update work that followed. The question was whether workctl does what it says. This page lists every finding, what became of it and where to look, the decisions behind the fixes, and [what is still open](#still-open).
 
-Every line was compared with the code at `b2e2f1e`. F14, F24 and what this page says about release builds and the hook were compared again at `eab2f4a`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
+Every line was compared with the code at `7116c0e`. F14, F24 and what this page says about release builds and the hook were compared again at `97d817c`. IDs such as WCTL-INT-005 are in the [specification](intent/workctl/workctl-specs.md). `// @spec` comments with the same ID mark the code and its tests. `workctl spec-check` finds a comment whose ID does not exist, but not an ID without a comment. File names without a folder are in `crates/workctl/src`.
 
 *Fixed* means that the fault is gone and that tests cover it. *Limit* means that workctl cannot prevent it, and that the README says so.
 
@@ -63,7 +63,6 @@ One rule is behind all of them: refuse first, and let somebody override with an 
 Needs the owner:
 
 - **There is no signing key.** `crates/workctl/release-key.pub` is empty. Until that changes, an update detects damage but not a forged release, and automatic updates are refused. [Releasing](releasing.md#the-signing-key) has the steps. The installers never check a signature, also with a key.
-- **The first release has to be published.** The steps are under [Every release](releasing.md#every-release), and the [releases page](https://github.com/mohamedrchalal/workctl/releases) shows whether it has happened.
 - **Look at CI before you rely on a platform.** It runs on Linux, macOS and Windows, and GitHub shows the state of the latest run. The first one compiled workctl on all three and then failed because of faults in the tests: 397 of 399 debug tests passed on Linux, 396 of 399 on macOS and 397 of 401 on Windows. It did not reach the release build. See the [portability plan](portability-test-plan.md#the-first-run-on-github). The release workflow is the only one that covers Linux on arm64 and Intel Macs.
 
 Work that is left:
