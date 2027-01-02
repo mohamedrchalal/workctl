@@ -51,3 +51,25 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
       - run: cargo run --locked --example recovery_demo
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+
+  # Task braids runs only on Windows. check.mjs fails if a test is skipped.
+  braids:
+    name: Test Task braids on Windows
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner comes with several versions of Node. The newest 24 is used.
+      - name: Choose Node 24
+        id: install
+        run: |
+          node="$(ls -d "$(cygpath -u "$RUNNER_TOOL_CACHE")"/node/24.*/x64 | sort -V | tail -n 1)"
+          test -x "$node/node.exe"
+          cygpath -w "$node" >> "$GITHUB_PATH"
+      - run: node braids/check.mjs
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}

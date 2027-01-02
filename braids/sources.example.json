@@ -1,0 +1,7 @@
+{
+  "projects": [
+    { "name": "Web shop", "root": "C:/code/web-shop" },
+    { "name": "Garden diary", "root": "C:/code/garden-diary" }
+  ],
+  "hide": []
+}
