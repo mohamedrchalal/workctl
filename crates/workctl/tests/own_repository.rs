@@ -224,6 +224,87 @@ fn launchers(repo: &Path) -> Result<Vec<(String, Vec<String>)>> {
 }
 
 // @spec WCTL-SELF-001
+#[cfg(windows)]
+#[test]
+fn a_mixed_windows_path_uses_the_inner_checkout() -> Result<()> {
+    let bench = Bench::new()?;
+    let middle = bench.repo.join("a/b");
+    let inner = middle.join("inner");
+    fs::create_dir_all(inner.join("scripts"))?;
+    bench.ok("git", &inner, &["init", "-q", "-b", "main"])?;
+    let file = inner.join("scripts").join("workctl");
+    program::copy(&bench.repo.join("scripts/workctl"), &file)?;
+    fs::create_dir_all(inner.join(".git/bin"))?;
+    program::copy(WORKCTL.as_ref(), &inner.join(".git/bin/workctl.exe"))?;
+    // Only the inner repository has a program. Splitting on just '/' would run in the outer one.
+    let mixed = format!(
+        r"{}\inner\scripts\workctl",
+        middle.to_str().context("folder")?.replace('\\', "/")
+    );
+    for (shell, first) in launchers(&bench.repo)? {
+        if first.is_empty() {
+            continue;
+        }
+        for name in [
+            &mixed[..],
+            file.to_str().context("script")?,
+            r"..\project\a\b\inner\scripts\workctl",
+        ] {
+            let out = bench.ok(&shell, &bench.outside, &[name, "--version"])?;
+            ensure!(out.starts_with("workctl "), "{out}");
+        }
+    }
+    Ok(())
+}
+
+// @spec WCTL-SELF-001
+#[test]
+fn the_shell_launcher_needs_only_git_on_path_outside_a_repository() -> Result<()> {
+    let bench = Bench::new()?;
+    bench.install()?;
+    let script = bench.repo.join("scripts").join("workctl");
+    #[cfg(unix)]
+    let script = {
+        // Here a backslash is a literal part of the script's name.
+        let literal = bench.repo.join(r"scripts/a\workctl");
+        program::copy(&script, &literal)?;
+        literal
+    };
+    #[cfg(windows)]
+    let (shells, path) = {
+        let place = PathBuf::from(bench.ok("git", &bench.repo, &["--exec-path"])?.trim());
+        let git = place.ancestors().nth(3).context("layout of Git")?;
+        (
+            ["sh.exe", "dash.exe"].map(|s| git.join("usr/bin").join(s)),
+            git.join("cmd"),
+        )
+    };
+    #[cfg(unix)]
+    let (shells, path) = {
+        let path = bench.root.join("tools");
+        fs::create_dir(&path)?;
+        let git = bench.ok("/bin/sh", &bench.outside, &["-c", "command -v git"])?;
+        std::os::unix::fs::symlink(git.trim(), path.join("git"))?;
+        ([PathBuf::from("/bin/sh"), PathBuf::from("/bin/dash")], path)
+    };
+    ensure!(shells[0].is_file());
+    for shell in shells.iter().filter(|s| s.is_file()) {
+        let out = command::at(Some(&bench.outside), shell.to_str().context("shell")?)
+            .arg(&script)
+            .arg("--version")
+            .env_remove("OS")
+            .env("PATH", &path)
+            .env("GIT_CEILING_DIRECTORIES", &*bench.root)
+            .output()?;
+        ensure!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("workctl "),
+            "{out:?}"
+        );
+    }
+    Ok(())
+}
+
+// @spec WCTL-SELF-001
 #[test]
 fn the_launcher_finds_the_copy_from_anywhere_or_says_how_to_make_one() -> Result<()> {
     const BUILD: &str = "cargo run --locked --example self_install -- <target branch>";
