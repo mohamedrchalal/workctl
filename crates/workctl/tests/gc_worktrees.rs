@@ -59,6 +59,10 @@ fn temp_repo(ignore_lease_file: bool, test: impl FnOnce(&Path) -> Result<()>) ->
 
 fn create_repo(repo: &Path, ignore_lease_file: bool) -> Result<()> {
     repository::create(repo, "main", "")?;
+    fill_repo(repo, ignore_lease_file)
+}
+
+fn fill_repo(repo: &Path, ignore_lease_file: bool) -> Result<()> {
     if ignore_lease_file {
         fs::write(repo.join(".gitignore"), ".worktree-lease.json\n")?;
     }
@@ -540,6 +544,109 @@ fn ignored_files_keep_a_checkout_until_someone_includes_them() -> Result<()> {
     })
 }
 
+// @spec WCTL-GC-002, WCTL-LEASE-009
+#[test]
+fn a_tracked_file_named_like_the_temporary_lease_is_cleaned_up_like_any_other() -> Result<()> {
+    const TEMP: &str = ".worktree-lease.json.tmp";
+    temp_repo(true, |repo| {
+        // Where the disk ignores letter case, the tracked name can have other letters.
+        for (id, tracked) in [("T-1", TEMP.to_owned()), ("T-2", TEMP.to_uppercase())] {
+            let branch = format!("task/{}", id.to_lowercase());
+            let tree = add_and_claim(repo, id)?;
+            fs::write(tree.join(&tracked), "committed\n")?;
+            if !tree.join(TEMP).exists() {
+                return Ok(());
+            }
+            ok(&tree, "git", &["add", "-f", &tracked])?;
+            commit_task_file(&tree, id, "work\n")?;
+            finish_merge_and_mark_done(repo, id)?;
+            fs::rename(tree.join(&tracked), tree.join(TEMP))?;
+            fs::write(tree.join(TEMP), "edited\n")?;
+
+            let kept = |reason: &str| -> Result<()> {
+                for args in [&["gc-worktrees"][..], &["gc-worktrees", "--apply"]] {
+                    let out = ok(repo, WORKCTL, args)?;
+                    ensure_kept(&out, &branch, reason)?;
+                    ensure!(fs::read(tree.join(TEMP))? == b"edited\n");
+                    ensure!(tree.join(".worktree-lease.json").is_file());
+                }
+                Ok(())
+            };
+            kept("uncommitted")?;
+            for flag in ["assume-unchanged", "skip-worktree"] {
+                let (set, unset) = (format!("--{flag}"), format!("--no-{flag}"));
+                ok(&tree, "git", &["update-index", &set, &tracked])?;
+                kept("(assume-unchanged or skip-worktree)")?;
+                ok(&tree, "git", &["update-index", &unset, &tracked])?;
+            }
+
+            ok(&tree, "git", &["checkout", "--", &tracked])?;
+            let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+            ensure!(entry(&out, &branch)[0].starts_with("REMOVED"), "{out}");
+            ensure!(!tree.exists(), "{out}");
+            // The next checkout must not get the file from the target branch.
+            ok(repo, "git", &["rm", "-q", &tracked])?;
+            ok(repo, "git", &["commit", "-qm", "take it out"])?;
+        }
+        Ok(())
+    })
+}
+
+/// Where the disk ignores letter case and Git was told that it does not, Git calls a tracked file
+/// ignored once its name has other letters on disk. It does not mention a hidden change then.
+// @spec WCTL-GC-006, WCTL-LEASE-009
+#[test]
+fn a_hidden_change_is_found_under_a_name_that_git_ignores() -> Result<()> {
+    temp_repo(true, |repo| {
+        ignore(repo, &[".WORKTREE-LEASE.JSON.TMP", "NOTES.TXT", "TARGET/"])?;
+        ok(repo, "git", &["config", "core.ignorecase", "false"])?;
+        let flags = ["--assume-unchanged", "--skip-worktree"];
+        // The second one is in a folder that counts as disposable. No claim works after the last one.
+        let names = ["notes.txt", "target/notes.txt", ".worktree-lease.json.tmp"];
+        land_rules(
+            repo,
+            "schema_version = 1\nprofile = \"generic\"\ndisposable_files = [\"TARGET/**\"]\n",
+        )?;
+        for (at, name) in names.iter().enumerate() {
+            let id = format!("T-{at}");
+            let tree = add_and_claim(repo, &id)?;
+            put(&tree, name, "committed\n")?;
+            let shown = tree.join(name.to_uppercase());
+            if !shown.exists() {
+                return Ok(());
+            }
+            ok(&tree, "git", &["add", "-f", name])?;
+            commit_task_file(&tree, &id, "work\n")?;
+            finish_merge_and_mark_done(repo, &id)?;
+            // One after the other, because a rename that only changes letters may do nothing.
+            let first = name.split('/').next().unwrap_or(name);
+            fs::rename(tree.join(first), tree.join("aside"))?;
+            fs::rename(tree.join("aside"), tree.join(first.to_uppercase()))?;
+            fs::write(&shown, "edited\n")?;
+            for flag in flags {
+                ok(&tree, "git", &["update-index", flag, name])?;
+                ensure!(ok(&tree, "git", &["status", "--porcelain"])?.is_empty());
+                for args in [
+                    &[][..],
+                    &["--include-ignored"],
+                    &["--include-ignored", "--apply"],
+                ] {
+                    let out = ok(repo, WORKCTL, &[&["gc-worktrees"], args].concat())?;
+                    let branch = format!("task/t-{at}");
+                    ensure_kept(&out, &branch, "(assume-unchanged or skip-worktree)")?;
+                }
+                ensure!(fs::read(&shown)? == b"edited\n", "{name}");
+                ok(
+                    &tree,
+                    "git",
+                    &["update-index", &flag.replace("--", "--no-"), name],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
 // @spec WCTL-GC-005, WCTL-CFG-012
 #[test]
 fn only_the_rules_in_force_say_which_ignored_files_are_disposable() -> Result<()> {
@@ -829,6 +936,145 @@ fn a_symbolic_link_does_not_keep_a_checkout() -> Result<()> {
     })
 }
 
+/// Git can set edits aside for a merge. The files then look clean, and only a reference of that
+/// checkout still names the edits.
+// @spec WCTL-GC-002
+#[test]
+fn edits_that_git_set_aside_keep_the_checkout() -> Result<()> {
+    temp_repo(true, set_edits_aside)
+}
+
+/// Git has a second format for references, in which none has a file of its own.
+// @spec WCTL-GC-002
+#[test]
+fn edits_set_aside_keep_the_checkout_with_reftable_too() -> Result<()> {
+    let root = folder::create("workctl-gc")?;
+    let init = ["init", "-q", "-b", "main", "--ref-format=reftable", "repo"];
+    let out = run(&root, "git", &init)?;
+    if out.status.code() == Some(129) {
+        unreadable::skipped("this Git does not know the option for reftable");
+        return Ok(());
+    }
+    let repo = root.join("repo");
+    for (name, value) in [("name", "Test"), ("email", "test@example.invalid")] {
+        ok(&repo, "git", &["config", &format!("user.{name}"), value])?;
+    }
+    ok(&repo, "git", &["config", "commit.gpgsign", "false"])?;
+    fill_repo(&repo, true)?;
+    ensure!(ok(&repo, "git", &["rev-parse", "--show-ref-format"])? == "reftable");
+    set_edits_aside(&repo)
+}
+
+/// Runs the commands that a report names for a branch, as it says: each only after the one before
+/// succeeded, and what follows two IDs only if they are the same. Returns whether it got to the end.
+fn follow(report: &str, branch: &str, tree: &Path) -> Result<bool> {
+    let line = entry(report, branch).swap_remove(0);
+    let commands = line.split('`').skip(1).step_by(2);
+    for command in commands.filter(|text| text.starts_with("git ")) {
+        let words: Vec<&str> = command.split(' ').collect();
+        let out = run(tree, words[0], &words[1..])?;
+        let shown = String::from_utf8(out.stdout)?;
+        let ids: Vec<&str> = shown.lines().collect();
+        if !out.status.success() || (words[1] == "rev-parse" && ids[0] != ids[1]) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn set_edits_aside(repo: &Path) -> Result<()> {
+    let sweep = |branch: &str, reason: &str| -> Result<()> {
+        for args in [&["gc-worktrees"][..], &["gc-worktrees", "--apply"]] {
+            ensure_kept(&ok(repo, WORKCTL, args)?, branch, reason)?;
+        }
+        Ok(())
+    };
+    ok(repo, "git", &["checkout", "-q", "-b", "side"])?;
+    fs::write(repo.join("side.txt"), "side\n")?;
+    ok(repo, "git", &["add", "side.txt"])?;
+    ok(repo, "git", &["commit", "-qm", "side"])?;
+    ok(repo, "git", &["checkout", "-q", "main"])?;
+    for (id, reference) in [
+        ("T-1", ""),
+        ("T-2", "MERGE_AUTOSTASH"),
+        ("T-3", "CHECKOUT_AUTOSTASH_HEAD"),
+    ] {
+        let tree = finished(repo, id)?;
+        let branch = format!("task/{}", id.to_lowercase());
+        fs::write(tree.join("base.txt"), format!("{id} staged\n"))?;
+        ok(&tree, "git", &["add", "base.txt"])?;
+        fs::write(tree.join("base.txt"), format!("{id} not staged\n"))?;
+        if reference.is_empty() {
+            let merge = ["merge", "--autostash", "--no-commit", "-s", "ours", "side"];
+            ok(&tree, "git", &merge)?;
+        } else {
+            // What `git merge --squash --autostash` leaves since Git 2.38 if nothing changes, and
+            // what a newer Git leaves if `git switch --merge` is interrupted.
+            let aside = ok(&tree, "git", &["stash", "create"])?;
+            ok(&tree, "git", &["update-ref", reference, aside.trim()])?;
+            let undo = ["restore", "--staged", "--worktree", "base.txt"];
+            ok(&tree, "git", &undo)?;
+        }
+        ensure!(ok(&tree, "git", &["status", "--porcelain"])?.is_empty());
+        sweep(&branch, "Git has set edits aside")?;
+
+        // Somebody follows the message while Git cannot write the stash.
+        let said = ok(repo, WORKCTL, &["gc-worktrees"])?;
+        if !repo.join(".git/reftable").exists() {
+            let lock = put(repo, ".git/refs/stash.lock", "")?;
+            ensure!(!follow(&said, &branch, &tree)?, "{said}");
+            fs::remove_file(lock)?;
+            sweep(&branch, "Git has set edits aside")?;
+        }
+        ensure!(follow(&said, &branch, &tree)?, "{said}");
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure!(entry(&out, &branch)[0].starts_with("REMOVED"), "{out}");
+        for (at, expected) in [("stash@{0}", "not staged"), ("stash@{0}^2", "staged")] {
+            let kept = ok(repo, "git", &["show", &format!("{at}:base.txt")])?;
+            ensure!(
+                kept.trim_end() == format!("{id} {expected}"),
+                "{at}: {kept}"
+            );
+        }
+    }
+    // The files can also be clean in an operation that has set nothing aside.
+    let tree = finished(repo, "T-4")?;
+    for (name, reason) in [
+        ("CHERRY_PICK_HEAD", "a cherry-pick is in progress"),
+        ("REVERT_HEAD", "a revert is in progress"),
+        ("NOTES_MERGE_PARTIAL", "a merge of notes is in progress"),
+        ("CHECKOUT_AUTOSTASH_HEAD", "for a change of branch"),
+    ] {
+        ok(&tree, "git", &["update-ref", name, "HEAD"])?;
+        sweep("task/t-4", reason)?;
+        ok(&tree, "git", &["update-ref", "-d", name])?;
+    }
+    // The reference is there, although it leads nowhere.
+    let name = "MERGE_AUTOSTASH";
+    ok(&tree, "git", &["symbolic-ref", name, "refs/heads/none"])?;
+    sweep("task/t-4", "Git has set edits aside")?;
+    ok(&tree, "git", &["symbolic-ref", "-d", name])?;
+    let git_dir = ok(&tree, "git", &["rev-parse", "--absolute-git-dir"])?;
+    let damaged = Path::new(git_dir.trim()).join("MERGE_AUTOSTASH");
+    fs::write(&damaged, "")?;
+    sweep("task/t-4", "Git has set edits aside")?;
+    fs::remove_file(&damaged)?;
+
+    // Git writes these files before it makes a reference.
+    let notes = Path::new(git_dir.trim()).join("NOTES_MERGE_WORKTREE");
+    put(&notes, "0123", "resolved by hand\n")?;
+    sweep("task/t-4", "merge of notes left files")?;
+    let said = ok(repo, WORKCTL, &["gc-worktrees"])?;
+    ensure!(follow(&said, "task/t-4", &tree)? && notes.is_dir());
+
+    // Branches and tags belong to every checkout, whatever their names are.
+    ok(repo, "git", &["tag", "MERGE_AUTOSTASH"])?;
+    ok(repo, "git", &["branch", "CHERRY_PICK_HEAD"])?;
+    let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+    ensure!(entry(&out, "task/t-4")[0].starts_with("REMOVED"), "{out}");
+    Ok(())
+}
+
 /// `git status` is silent about a file that it was told not to compare.
 // @spec WCTL-GC-002
 #[test]
@@ -1007,6 +1253,86 @@ fn a_branch_that_cannot_be_deleted_does_not_hide_the_removal() -> Result<()> {
         ensure!(!tree.exists() && branch_exists(repo, "task/t-1")?);
         let context = ok(repo, WORKCTL, &["context", "T-1"])?;
         ensure!(context.contains("worktree_gc"), "{context}");
+        Ok(())
+    })
+}
+
+/// Keeps Git from deleting what it knows about a checkout, but not from reading it.
+#[cfg(windows)]
+fn hold_record(git_dir: &Path) -> Result<Vec<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    ["gitdir", "HEAD", "commondir", "index"]
+        .iter()
+        .map(|name| {
+            let mut options = fs::OpenOptions::new();
+            options.read(true).share_mode(FILE_SHARE_READ_WRITE);
+            Ok(options.open(git_dir.join(name))?)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn hold_record(git_dir: &Path) -> Result<Held> {
+    hold(git_dir)
+}
+
+/// Git deletes the folder first and its own record of the checkout after that.
+// @spec WCTL-GC-003
+#[test]
+fn a_checkout_that_git_still_lists_is_not_reported_as_removed() -> Result<()> {
+    temp_repo(true, |repo| {
+        let tree = finished(repo, "T-1")?;
+        let tip = ok(repo, "git", &["rev-parse", "task/t-1"])?;
+        // With the target checked out, Git itself would refuse to delete the branch.
+        ok(repo, "git", &["switch", "-qc", "elsewhere"])?;
+        let git_dir = ok(&tree, "git", &["rev-parse", "--absolute-git-dir"])?;
+        let guard = hold_record(Path::new(&git_dir))?;
+        let out = run(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        drop(guard);
+        if cfg!(unix) && !Path::new(&git_dir).exists() {
+            unreadable::skipped("this user can delete everything, as root can");
+            return Ok(());
+        }
+        let report = String::from_utf8(out.stdout)?;
+        ensure!(out.status.code() == Some(1) && !tree.exists(), "{report}");
+        let failed = entry(&report, "task/t-1");
+        ensure!(
+            failed[0].starts_with("FAILED") && failed[0].contains("Git still lists the checkout"),
+            "{report}"
+        );
+        ensure!(ok(repo, "git", &["rev-parse", "task/t-1"])? == tip);
+        let context = ok(repo, WORKCTL, &["context", "T-1"])?;
+        ensure!(context.contains(r#""incomplete":true"#), "{context}");
+
+        // As the message says.
+        let path = tree.to_str().context("path")?;
+        ok(repo, "git", &["worktree", "remove", path])?;
+        ok(repo, "git", &["branch", "-d", "task/t-1"])?;
+        Ok(())
+    })
+}
+
+/// Git keeps the index of a checkout, and what leads to it, outside of its folder. While the folder
+/// is moved or its drive is not there, Git could drop them.
+// @spec WCTL-GC-003
+#[test]
+fn a_checkout_that_is_missing_for_now_can_still_be_repaired() -> Result<()> {
+    temp_repo(true, |repo| {
+        finished(repo, "T-1")?;
+        let tree = add_and_claim(repo, "T-2")?;
+        fs::write(tree.join("t-2.txt"), "staged\n")?;
+        ok(&tree, "git", &["add", "t-2.txt"])?;
+        let moved = tree.with_file_name("moved");
+        fs::rename(&tree, &moved)?;
+
+        let out = ok(repo, WORKCTL, &["gc-worktrees", "--apply"])?;
+        ensure!(entry(&out, "task/t-1")[0].starts_with("REMOVED"), "{out}");
+        ensure!(entry(&out, "task/t-2")[0].starts_with("SKIPPED"), "{out}");
+
+        fs::rename(&moved, &tree)?;
+        let staged = ok(&tree, "git", &["diff", "--cached", "--name-only"])?;
+        ensure!(staged.trim() == "t-2.txt", "{staged}");
         Ok(())
     })
 }

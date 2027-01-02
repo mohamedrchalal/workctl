@@ -222,7 +222,7 @@ The expected checkout is the recorded path, or `worktree_path` resolved from the
 
 Identity is established with `git rev-parse` before `git status` runs, so configuration from an unrelated repository is never exercised. A failed check produces a specific code and an unsafe checkout cannot be claimed or resumed.
 
-A path that Git still has registered but that is missing from disk also fails closed, since it may be a moved directory or an unmounted drive. `git worktree repair` or `git worktree prune` is the operator's explicit answer. When Git has no record of the path either, there is nothing left to protect and an ordinary claim recreates the checkout from the task branch.
+A path that Git still has registered but that is missing from disk also fails closed, since it may be a moved directory or an unmounted drive. The operator's explicit answer is to move it back and run `git worktree repair` in it, or `git worktree remove` for that path. The second one also deletes the index of the checkout, with work that is only staged there, so the message first shows how to look at it. `git worktree prune` would drop every missing checkout at once. When Git has no record of the path either, there is nothing left to protect and an ordinary claim recreates the checkout from the task branch.
 
 ### Sequence
 
@@ -311,7 +311,7 @@ The queue coordinates trusted integrators who share this repository's Git common
 
 - Default execution (without `--apply`) operates strictly read-only: it opens `workctl.db` in read-only query mode (when present), enumerates worktrees via `git worktree list --porcelain -z`, inspects working-tree status via `git status --porcelain=v1 -z`, checks merge ancestry via `git merge-base --is-ancestor`, and prints every eligible and skipped worktree with its exact skip reason while making zero filesystem, Git, or database mutations.
 - A worktree is eligible for removal only when every safety invariant holds: it is a linked (non-primary) unlocked non-prunable worktree, it is not the active current working tree and not checked out on the target branch, `main` or `master`, its checked-out `task/<slug>` branch matches a registered task in `workctl.db` with `state = 'done'`, that task has no open integration lease (`phase IN ('claimed', 'checking', 'verified')`) in `integration_leases`, its working tree has no uncommitted or untracked changes other than `.worktree-lease.json`, and its branch commit is already an ancestor of the target branch.
-- Apply mode (`--apply`) removes `.worktree-lease.json` if present, removes the worktree via `git -c core.longpaths=true worktree remove <path>` (without `--force`; the setting keeps Git on Windows from stopping halfway in a deep folder), deletes the merged local branch via `git branch -d <branch>` (or, when the target branch is not checked out anywhere and `branch -d` would compare with the wrong branch, an atomic ref deletion at the commit that was just found merged), appends a `worktree_gc` event to `events` inside `BEGIN IMMEDIATE` recording the removed path and branch, and runs `git worktree prune` once at the end if any worktrees were removed.
+- Apply mode (`--apply`) removes `.worktree-lease.json` if present, removes the worktree via `git -c core.longpaths=true worktree remove <path>` (without `--force`; the setting keeps Git on Windows from stopping halfway in a deep folder), deletes the merged local branch via `git branch -d <branch>` (or, when the target branch is not checked out anywhere and `branch -d` would compare with the wrong branch, an atomic ref deletion at the commit that was just found merged), appends a `worktree_gc` event to `events` inside `BEGIN IMMEDIATE` recording the removed path and branch. It does not run `git worktree prune`, which would also drop the records of other checkouts that are only missing for now.
 
 Cleanup deletes files, so it needs more than a clean `git status`:
 
@@ -328,7 +328,8 @@ One checkout that cannot be removed does not stop the others. The report calls i
 | --- | --- | --- |
 | the second inspection | Nothing changed. | Run it again. |
 | the lease file was deleted | The checkout and the branch. The task is `done`, so nobody needs the lease file. | Run it again. |
-| part of the files was deleted | What is left of the checkout. Git may still list it. | Look at what is left and delete it by hand, then `git worktree prune`. |
+| part of the files was deleted | What is left of the checkout. Git may still list it. | Look at what is left and delete it by hand, then run `git worktree remove` for its path if Git still lists it. |
+| the folder was deleted | The merged branch and Git's record of the checkout. | Run `git worktree remove` for its path, then delete the branch with `git branch -d`. |
 | the worktree was removed | The merged branch without a checkout, and no event. | Delete the branch with `git branch -d`. |
 | the branch was deleted | No `worktree_gc` event. | Nothing. |
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `gc-worktrees` keeps checkouts with unfinished Git operations, including edits Git set aside and files from an interrupted merge of notes.
+- Cleanup leaves other missing checkouts registered so you can repair them. If Git still lists a checkout after removal, workctl reports the failure and keeps its branch.
+- When a checkout is missing, workctl tells you how to inspect staged work before removing that one checkout. Retrying setup keeps the check you chose.
+- Claims and recovery leave a tracked `.worktree-lease.json.tmp` alone. Cleanup checks for hidden edits even when Git ignores the name on disk.
+- On Windows, updates retry briefly when another program has a file open.
 - **Task braids**, a read-only view of your projects as a tree with a strand for every claim. It opens in a browser and as a plugin in Orca, and runs only on Windows. It is in [`braids/`](braids/README.md) and not part of the program or its releases.
 
 ## 0.2.0 (2027-01-02)

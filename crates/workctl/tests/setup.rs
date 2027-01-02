@@ -6,6 +6,8 @@ mod command;
 mod executable;
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/identity.rs"]
+mod identity;
 #[path = "support/program.rs"]
 mod program;
 #[path = "support/resolved.rs"]
@@ -590,7 +592,8 @@ fn a_project_without_a_check_is_told_how_to_name_one() -> Result<()> {
     let out = place.run(&tree, WORKCTL, &["init", "--check", "git log"])?;
     let error = text(&out.stderr);
     ensure!(
-        error.contains("`main` is checked out in ") && error.contains("shop. Run"),
+        error.contains("`main` is checked out in ")
+            && error.contains("shop. Run the same command there"),
         "{error}"
     );
 
@@ -613,17 +616,132 @@ fn a_project_without_a_check_is_told_how_to_name_one() -> Result<()> {
     place.git(&["branch", "-m", "main", "master"])?;
     place.ok(&["init"])?;
     ensure!(place.ok(&["guide"])?.contains(hint));
+    Ok(())
+}
 
-    // The target branch is held by a folder that somebody deleted.
+/// The shells in which people paste a command here, with the options that make each run one.
+fn shells() -> Result<Vec<Vec<String>>> {
+    if !cfg!(windows) {
+        return Ok(vec![vec!["sh".to_owned(), "-c".to_owned()]]);
+    }
+    // Git for Windows brings its shell along, but only Git itself is sure to be on `PATH`.
+    let out = command::at(None, "git").arg("--exec-path").output()?;
+    let git = PathBuf::from(text(&out.stdout).trim());
+    let git = git.ancestors().nth(3).context("layout of Git")?;
+    let sh = git.join("usr/bin/sh.exe");
+    let sh = sh.to_str().context("path")?;
+    let power = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+    ];
+    let both = [&[sh, "-c"][..], &power];
+    Ok(both
+        .map(|words| words.iter().map(|word| (*word).to_owned()).collect())
+        .into())
+}
+
+/// Finds the command in a message that has `part` in it.
+fn printed<'a>(message: &'a str, part: &str) -> Result<&'a str> {
+    let mut commands = message.split('`').skip(1).step_by(2);
+    let found = commands.find(|command| command.contains(part));
+    found.with_context(|| format!("no command with `{part}` in: {message}"))
+}
+
+impl Place {
+    /// Runs a command exactly as it was printed.
+    fn paste(&self, shell: &[String], dir: &Path, command: &str) -> Result<String> {
+        let words: Vec<&str> = shell.iter().map(String::as_str).collect();
+        let out = self.run(dir, words[0], &[&words[1..], &[command]].concat())?;
+        ensure!(out.status.success(), "{command}: {}", text(&out.stderr));
+        Ok(text(&out.stdout))
+    }
+
+    fn stage(&self, dir: &Path, contents: &str) -> Result<()> {
+        fs::write(dir.join("new.txt"), contents)?;
+        self.git_in(dir, &["add", "new.txt"])?;
+        Ok(())
+    }
+}
+
+/// The folder in which the command runs has another checkout registered at the same relative path.
+// @spec WCTL-REC-004
+#[test]
+fn the_advice_about_a_missing_checkout_touches_that_checkout_alone() -> Result<()> {
+    let settings = "schema_version = 1\nprofile = \"generic\"\nworktree_path = \"../wt {id}\"\n";
+    for shell in shells()? {
+        let place = Place::with_project(&[("workctl.toml", settings)])?;
+        place.ok(&["init"])?;
+        place.add_and_claim()?;
+        let claim = identity::of(&place.dir, "APP-1")?;
+        let finish = ["finish", "APP-1", "--agent", "ada", "--summary", "s"];
+        place.ok(&[&finish[..], &["--allow-empty", "--claim", &claim]].concat())?;
+        place.ok(&["reopen", "APP-1"])?;
+        let (tree, aside) = (place.root.join("wt app-1"), place.root.join("aside"));
+        place.stage(&tree, "only staged\n")?;
+        let deep = place.dir.join("deep");
+        fs::create_dir(&deep)?;
+        let other = place.dir.join("wt app-1");
+        place.git(&["worktree", "add", "-q", "-b", "other", "wt app-1"])?;
+        place.stage(&other, "of somebody else\n")?;
+        fs::rename(&other, place.root.join("other"))?;
+
+        // It was moved.
+        fs::rename(&tree, &aside)?;
+        let shown = place.ok(&["recover", "APP-1"])?;
+        ensure!(shown.contains("move it back and run"), "{shown}");
+        fs::rename(&aside, &tree)?;
+        place.paste(&shell, &tree, printed(&shown, "repair")?)?;
+        ensure!(!place.ok(&["recover", "APP-1"])?.contains("is missing"));
+
+        // It is gone for good.
+        fs::remove_dir_all(&tree)?;
+        let shown = place.ok(&["recover", "APP-1"])?;
+        let staged = place.paste(&shell, &deep, printed(&shown, "--cached")?)?;
+        ensure!(staged.contains("+only staged"), "{staged}");
+        place.paste(&shell, &deep, printed(&shown, "worktree remove")?)?;
+        ensure!(!place.ok(&["recover", "APP-1"])?.contains("is missing"));
+        fs::rename(place.root.join("other"), &other)?;
+        let staged = place.git_in(&other, &["diff", "--cached"])?;
+        ensure!(staged.contains("+of somebody else"), "{staged}");
+    }
+    Ok(())
+}
+
+/// The folder that has the target branch was deleted, and a shell could read its name differently.
+// @spec WCTL-SETUP-009
+#[test]
+fn a_shell_does_not_change_the_name_of_a_missing_checkout() -> Result<()> {
+    let init = ["init", "--check", "git log"];
+    for shell in shells()? {
+        let place = Place::with_project(&[])?;
+        place.ok(&["init"])?;
+        place.git(&["switch", "-q", "-c", "topic"])?;
+        // Without the variable, the first name turns into the second one.
+        for (name, branch) in [("gone $WCTL_NONE-x", "main"), ("gone -x", "other")] {
+            place.git(&["branch", "-f", "other"])?;
+            place.git(&["worktree", "add", "-q", &format!("../{name}"), branch])?;
+            fs::remove_dir_all(place.root.join(name))?;
+        }
+        let out = place.run(&place.dir, WORKCTL, &init)?;
+        let error = text(&out.stderr);
+        place.paste(&shell, &place.dir, printed(&error, "worktree remove")?)?;
+        let left = place.git(&["worktree", "list"])?;
+        ensure!(left.contains("gone -x") && !left.contains("NONE"), "{left}");
+        // The message does not leave the check out.
+        ensure!(error.contains("run the same command again"), "{error}");
+        place.git(&["switch", "-q", "main"])?;
+        place.ok(&init)?;
+        ensure!(place.dir.join("workctl.toml").is_file());
+    }
+    // No quotation marks suit both shells, so there is nothing to paste.
     let place = Place::with_project(&[])?;
     place.ok(&["init"])?;
     place.git(&["switch", "-q", "-c", "topic"])?;
-    place.git(&["worktree", "add", "-q", "../gone", "main"])?;
-    fs::remove_dir_all(place.root.join("gone"))?;
-    place.refused(&["init", "--check", "git log"], "git worktree prune")?;
-    place.git(&["worktree", "prune"])?;
-    place.git(&["switch", "-q", "main"])?;
-    place.ok(&["init", "--check", "git log"])?;
+    place.git(&["worktree", "add", "-q", "../it's $5", "main"])?;
+    fs::remove_dir_all(place.root.join("it's $5"))?;
+    place.refused(&init, "use `git worktree remove` with its full path")?;
     Ok(())
 }
 

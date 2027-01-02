@@ -12,9 +12,9 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::Connection;
 use serde_json::Value;
 
-use crate::checkout::operation_at;
+use crate::checkout::{advice_when_missing, operation_at};
 use crate::config::{CONFIG_FILE, Checks, Config, Profile, show_command};
-use crate::git::{git_bytes, run_git, run_git_with_input, show_path};
+use crate::git::{git_bytes, git_common_dir, run_git, run_git_with_input, show_path};
 use crate::integration_git::{pending_publication, target_checkouts};
 use crate::lease::LeaseLock;
 use crate::output::{complain, say};
@@ -352,25 +352,28 @@ fn obstacle(root: &Path, target: &Target) -> Result<Option<String>> {
     if current != target.branch {
         // Git lets only one checkout have the branch, so switching would fail in the others.
         if let Some(path) = target_checkouts(root, &target.branch)?.first() {
+            let place = show_path(path);
             let advice = if path.is_dir() {
-                "Run `workctl init` there"
+                "Run the same command there".to_owned()
             } else {
-                "That folder is gone. Run `git worktree prune`, switch to the branch here, then run `workctl init` again"
+                format!(
+                    "That folder is missing. {}. After that, switch to the branch here and run the same command again",
+                    advice_when_missing(&git_common_dir()?, path)
+                )
             };
             return Ok(Some(format!(
-                "`{}` is checked out in {}. {advice}",
-                target.branch,
-                show_path(path)
+                "`{}` is checked out in {place}. {advice}",
+                target.branch
             )));
         }
         return Ok(Some(format!(
-            "`{}` is not checked out here. Switch to it, then run `workctl init` again",
+            "`{}` is not checked out here. Switch to it, then run the same command again",
             target.branch
         )));
     }
     if operation_at(root)?.is_some() || pending_publication(root)? {
         return Ok(Some(
-            "Git is in the middle of something in this repository. Finish that, then run `workctl init` again"
+            "Git is in the middle of something in this repository. Finish that, then run the same command again"
                 .to_owned(),
         ));
     }

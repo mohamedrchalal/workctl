@@ -311,20 +311,20 @@ impl Search<'_> {
             });
             return Ok(());
         }
-        if parent.disposable || is_own_file(path.as_bytes()) {
-            return Ok(());
-        }
-        if ignored {
-            if !is_in_scope(&path, self.disposable) {
-                self.found.push(path);
-            }
-            return Ok(());
-        }
+        // The index comes first. A project can track a file named like a lease, and Git can call a
+        // tracked file ignored if the disk has its name in other letters.
         match self.index.find(&path)? {
             Some(true) => Ok(()),
             Some(false) => bail!(
                 "Git was told not to compare `{path}` (assume-unchanged or skip-worktree), so a change may be hidden"
             ),
+            None if parent.disposable || is_own_file(path.as_bytes()) => Ok(()),
+            None if ignored => {
+                if !is_in_scope(&path, self.disposable) {
+                    self.found.push(path);
+                }
+                Ok(())
+            }
             None => bail!("contains `{path}`, which Git reports neither as tracked nor as ignored"),
         }
     }

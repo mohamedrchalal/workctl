@@ -12,7 +12,9 @@ use super::{
     Cleanup, EligibleWorktree, EvalContext, FailedWorktree, GcReport, RemovedWorktree, Skip,
     SkippedWorktree, classify_worktree,
 };
-use crate::checkout::{OWN_FILES, paused_user, same_branch};
+use crate::checkout::{
+    LEASE_TEMP_FILE, OWN_FILES, TempFile, find_temp_file, paused_user, same_branch,
+};
 use crate::db::{append_event, begin, check_format, now_epoch_secs};
 use crate::git::run_git;
 use crate::lease::LeaseLock;
@@ -20,16 +22,14 @@ use crate::worktrees::list_worktrees;
 
 /// Removes every eligible worktree of `report` and moves it to where it belongs in the report. One
 /// that fails does not stop the others.
+///
+/// `git worktree remove` takes the checkout off Git's list. `git worktree prune` would do that to
+/// every other one too whose folder was moved or is on a drive that is not there.
 // @spec WCTL-GC-003, WCTL-GC-007
 pub fn apply(cleanup: &Cleanup, conn: &mut Connection, report: &mut GcReport) {
     report.applied = true;
     for item in std::mem::take(&mut report.eligible) {
         remove_one(cleanup, conn, item, report);
-    }
-    if !report.removed.is_empty()
-        && let Err(error) = run_git(Some(&cleanup.current_root), &["worktree", "prune"])
-    {
-        report.notes.push(format!("{error:#}"));
     }
 }
 
@@ -150,8 +150,17 @@ fn remove_checkout(
 /// unregisters it, even if a file could not be deleted.
 fn what_is_left(missing: bool, listed: Result<bool>, lease_deleted: bool) -> (Extent, String) {
     if missing {
-        let finding = "the checkout is gone, but Git reported";
-        return (Extent::Gone, finding.to_owned());
+        return match listed {
+            Ok(false) => (Extent::Gone, "the checkout is gone, but Git reported".to_owned()),
+            Ok(true) => (
+                Extent::Part,
+                "the folder is gone, but Git still lists the checkout, so the branch was kept; run `git worktree remove` for its path, then `git branch -d` for the branch. Git reported".to_owned(),
+            ),
+            Err(why) => (
+                Extent::Unknown,
+                format!("the folder is gone, but it is not known whether Git still lists the checkout ({why:#}), so the branch was kept. Git reported"),
+            ),
+        };
     }
     let (extent, finding) = match listed {
         Ok(true) if lease_deleted => (
@@ -178,6 +187,10 @@ fn what_is_left(missing: bool, listed: Result<bool>, lease_deleted: bool) -> (Ex
 fn delete_lease_files(checkout: &Path, deleted: &mut bool) -> Result<()> {
     for name in OWN_FILES {
         let lease_path = checkout.join(name);
+        // Git deletes a file of the project itself, unless it has changes.
+        if name == LEASE_TEMP_FILE && find_temp_file(checkout)? != TempFile::Own {
+            continue;
+        }
         match fs::remove_file(&lease_path) {
             Ok(()) => *deleted = true,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -358,7 +371,12 @@ mod tests {
         assert!(extent == Extent::Untouched && text.contains("only its lease file"));
         let (extent, text) = what_is_left(false, Ok(true), false);
         assert!(extent == Extent::Untouched && !text.contains("lease file"));
-        let (extent, _) = what_is_left(true, Err(anyhow::anyhow!("no answer")), true);
+        // The branch goes only with the last trace of the checkout.
+        let (extent, text) = what_is_left(true, Err(anyhow::anyhow!("no answer")), true);
+        assert!(extent == Extent::Unknown && text.contains("not known"));
+        let (extent, text) = what_is_left(true, Ok(true), true);
+        assert!(extent == Extent::Part && text.contains("still lists"));
+        let (extent, _) = what_is_left(true, Ok(false), true);
         assert_eq!(extent, Extent::Gone);
     }
 
