@@ -63,4 +63,4 @@ scripts/workctl integrate publish <ID> --agent <you> --review <identity>
 - Tests start programs only with `command::at` from `tests/support/command.rs`, which hides your claim and your repository from them.
 - Never run `gc-worktrees --apply`, an installer or `workctl update` against real directories.
 - Every behavior has a `WCTL-…` ID in `docs/intent/workctl/workctl-specs.md` and a `// @spec` comment at its code and test.
-- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --no-fail-fast` and `cargo run --locked -- spec-check` must pass. A new check belongs in `workctl.toml`, in `ci.yml` and here.
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --no-fail-fast`, `cargo run --locked -- spec-check` and `node braids/check.mjs` must pass. The last one tests Task braids, needs Node 24 or newer, and on other systems than Windows only says that it ran nothing. A new check belongs in `workctl.toml`, in `ci.yml` and here.
