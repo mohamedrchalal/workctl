@@ -4,6 +4,7 @@
 
 - **Task braids**, a read-only view of your projects as a tree with a strand for every claim. It opens in a browser and as a plugin in Orca, and runs only on Windows. It is in [`braids/`](braids/README.md) and not part of the program or its releases.
 - `workctl recover` now warns before you resume if a task awaiting review overlaps yours. It names the task and the overlapping paths in both text and JSON.
+- The commit hook and `workctl verify-write` check whether an expired lease can be renewed before suggesting `workctl heartbeat`. If renewal is blocked, they tell you why.
 
 ## 0.2.1
 

@@ -288,6 +288,49 @@ fn blocking_fences_the_old_writer_immediately_and_after_reclaim() -> Result<()> 
     Ok(())
 }
 
+// @spec WCTL-HOOK-002, WCTL-LEASE-005
+#[test]
+fn an_expired_commit_only_suggests_a_heartbeat_that_can_work() -> Result<()> {
+    let (shop, tree) = Shop::claimed()?;
+    let claim = identity::of(&shop.repo, "APP-1")?;
+    let holder = Some(claim.as_str());
+    shop.stage(&tree, "a/x.txt", "keep this change\n")?;
+    shop.ok(&[
+        "add",
+        "APP-2",
+        "--segment",
+        "a",
+        "--title",
+        "T",
+        "--scope",
+        "a/x.txt",
+    ])?;
+    shop.while_expired(|| {
+        shop.refused(&tree, holder, &[], &["workctl heartbeat APP-1 --agent ada"])?;
+        shop.ok(&["claim", "APP-2", "--agent", "ben"])?;
+        let before = shop.head(&tree)?;
+        let out = shop.commit(&tree, holder, &[])?;
+        let message = shown(&out);
+        ensure!(
+            !out.status.success() && shop.head(&tree)? == before,
+            "{message}"
+        );
+        ensure!(!message.contains("heartbeat"), "{message}");
+        for part in [
+            "lease expired for `APP-1`",
+            "[scope] APP-2",
+            "agent=ben",
+            "ttl=",
+            "a/** overlaps a/x.txt",
+            "workctl recover APP-1",
+        ] {
+            ensure!(message.contains(part), "{part} missing: {message}");
+        }
+        ensure!(shop.git_in(&tree, &["show", ":a/x.txt"])?.trim() == "keep this change");
+        Ok(())
+    })
+}
+
 // @spec WCTL-HOOK-001, WCTL-HOOK-002, WCTL-LEASE-004, WCTL-SCOPE-003
 #[test]
 fn a_commit_in_a_task_checkout_is_checked_whatever_way_it_is_made() -> Result<()> {

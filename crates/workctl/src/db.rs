@@ -859,6 +859,7 @@ fn merged_from_target(root: &Path, target: &rules::Target) -> Result<Option<Stri
     Ok(landed.then_some(merged))
 }
 
+// @spec WCTL-LEASE-005, WCTL-HOOK-002
 fn validate_active_lease(
     conn: &Connection,
     lease: &WorktreeLease,
@@ -903,6 +904,13 @@ fn validate_active_lease(
         );
     }
     if !is_active_task_claim(&task, now) {
+        if let Some(blocker) = blockers_since_expiry(conn, &task, now)?.first() {
+            bail!(
+                "lease expired for `{}`. Stop writing. Renewal is blocked by {}",
+                task.id,
+                crate::output::visible(&format_blocker_line(blocker))
+            );
+        }
         bail!(
             "lease expired for `{}`; renew it with `workctl heartbeat {} --agent {}`",
             task.id,
